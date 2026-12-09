@@ -1,4 +1,4 @@
-**Record status:** Proposed patch (pending owner review).
+**Record status:** Accepted as the current standing version (owner approval 2026-12-09).
 **Version:** 2.6.0. **Responsible owner:** Harper Sanford.
 **Created:** 2026-11-14. **Last updated:** 2026-12-09.
 **Scope:** Conversational register for assistant replies.
