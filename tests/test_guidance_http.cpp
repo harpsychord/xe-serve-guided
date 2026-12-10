@@ -337,8 +337,7 @@ static void test_anthropic_and_responses_routes_inject() {
         PreparedChat prep;
         PrepError err;
         CHECK(prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, /*count_only=*/false, prep, err,
-                                     nullptr, /*allow_prompt_ids=*/true, /*allow_empty_prompt=*/false,
-                                     /*strict_sampling_types=*/true));
+                                     nullptr, /*allow_prompt_ids=*/true, /*allow_empty_prompt=*/false));
         CHECK(prep.greq.system_prefix_tokens > 0);
     }
     (void)injection;
