@@ -140,6 +140,11 @@ SUITES = [
     cpp("test_nemotron_h_config_cpu"),
     cpp("test_nemotron_h_layout_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_nemotron_h_ref_cpu"),
+    # Guidance injection and validation suites.
+    cpp("test_guidance_injection", srcs=["src/guidance.cpp"], flags=GC + PTHREAD),
+    cpp("test_guidance_http", srcs=["src/guidance.cpp"], flags=GC + PTHREAD),
+    cpp("test_guidance_validate", srcs=["src/guidance.cpp"], flags=GC + PTHREAD),
+    cpp("test_tool_call_header_check", srcs=["src/guidance.cpp"], flags=GC + PTHREAD),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve

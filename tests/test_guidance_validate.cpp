@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only tests for server-side guidance response validation.
 //
 // `--enforce-guidance` and `--strict-guidance` are parsed and printed at startup, but nothing

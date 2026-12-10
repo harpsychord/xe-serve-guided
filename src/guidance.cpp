@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "guidance.hpp"
 #include "sha256.hpp"
 #include <openssl/evp.h>

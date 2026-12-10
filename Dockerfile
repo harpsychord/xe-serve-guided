@@ -28,6 +28,8 @@ COPY CMakeLists.txt install.sh LICENSE NOTICE README.md ./
 COPY src ./src
 COPY third_party ./third_party
 COPY kernels ./kernels
+COPY tests ./tests
+COPY tools ./tools
 
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
     && cmake --build build -j"$(nproc)"

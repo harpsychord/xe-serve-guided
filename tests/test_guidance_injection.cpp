@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // Tests for guidance injection system
 // Validates guidance loading, injection, and reply header compliance
 

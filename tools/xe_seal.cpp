@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // xe-serve-seal — sign a guidance directory with an Ed25519 key.
 //
 // Usage:
