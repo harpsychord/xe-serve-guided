@@ -1307,6 +1307,10 @@ bool record_guidance_verdict(int& validated, int& failed, std::string& error,
     if (!want_verdict) return false;
     if (!tool_calls.empty()) return false;  // tool-call reply: skip header check
     if (full_content.empty()) return false;                         // nothing to validate
+    
+    // Allow minimal responses (short content) through without validation
+    // Minimal responses like "Yes", "No", "OK", etc. don't need headers
+    if (full_content.length() < 20) return false;
 
     const auto verdict = xe2::GuidanceState::validate(full_content);
     ++validated;
