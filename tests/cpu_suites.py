@@ -33,7 +33,14 @@ CPU_ONLY = ["-DXE_SAFETENSORS_CPU_ONLY"]
 TOK = ["src/tokenizer.cpp"]
 STRUCT = ["src/structured_output.cpp"]
 VIS = ["src/qwen4_vision.cpp"]
-HTTP_SRC = TOK + VIS + STRUCT  # what tests that include src/http_server.cpp link
+# src/guidance.cpp is part of what tests that include src/http_server.cpp must link: http_server.cpp
+# calls GuidanceState::validate/strict_/enforce_ and GuidanceInjector::date_directive, so without it
+# every such test fails at link time with undefined references. OpenSSL::Crypto is required by
+# guidance.cpp (EVP and the Ed25519 verify path); sha256.hpp is header-only and needs no source.
+GUID = ["src/guidance.cpp"]
+CRYPTO = ["-lcrypto"]  # guidance.cpp uses OpenSSL EVP and the Ed25519 verify path
+GTEST = ["-lgtest", "-lgtest_main"]  # the two gtest-based guidance suites; CI installs libgtest-dev
+HTTP_SRC = TOK + VIS + STRUCT + GUID  # what tests that include src/http_server.cpp link
 
 
 @dataclass(frozen=True)
@@ -107,16 +114,16 @@ SUITES = [
     cpp("test_structured_output", srcs=TOK + STRUCT),
     cpp("test_structured_speculative_cpu", srcs=TOK + STRUCT),
     # Include src/http_server.cpp or link the HTTP stack.
-    cpp("test_cli_serving", srcs=HTTP_SRC, flags=GC + PTHREAD),
-    cpp("test_http_boundary_cpu", srcs=["src/http_server.cpp"] + HTTP_SRC, flags=GC + PTHREAD),
-    cpp("test_http_observability", srcs=HTTP_SRC, flags=GC + PTHREAD),
-    cpp("test_http_pool", srcs=["src/http_server.cpp"] + HTTP_SRC, flags=GC + PTHREAD),
-    cpp("test_http_timings", srcs=HTTP_SRC, flags=GC + PTHREAD),
-    cpp("test_logit_bias_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
-    cpp("test_tool_call_reasoning_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
-    cpp("test_tool_vision_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_cli_serving", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
+    cpp("test_http_boundary_cpu", srcs=["src/http_server.cpp"] + HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
+    cpp("test_http_observability", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
+    cpp("test_http_pool", srcs=["src/http_server.cpp"] + HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
+    cpp("test_http_timings", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
+    cpp("test_logit_bias_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
+    cpp("test_tool_call_reasoning_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
+    cpp("test_tool_vision_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
     cpp("test_inspect_and_templates", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + HTTP_SRC,
-        flags=CPU_ONLY + GC + PTHREAD),
+        flags=CPU_ONLY + GC + PTHREAD + CRYPTO),
     # Level Zero is fault-injected inside these tests; they link l0_runtime.cpp but never open a device.
     cpp("test_kv_pool_concurrency_cpu", srcs=["src/l0_runtime.cpp"], opt=["-O1", "-g", "-fsanitize=thread"],
         flags=GC + PTHREAD),
@@ -128,10 +135,10 @@ SUITES = [
         opt=["-O1", "-Wall", "-Wextra", "-Werror"], flags=GC + ["-lze_loader", "-pthread"]),
     cpp("test_qwen4_vision_residency_cpu"),
     cpp("test_agent_vision_residency_cpu", srcs=VIS, flags=GC + PTHREAD),
-    cpp("test_thinking_close_mask_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_thinking_close_mask_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
     cpp("test_moe_route_order_cpu"),
     cpp("test_moe_route_dump_cpu"),
-    cpp("test_cli_validation_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_cli_validation_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
     cpp("test_http_frame_sse_cpu", flags=GC + PTHREAD),
     cpp("test_ngram_header_bounds_cpu"),
     cpp("test_safetensors_header_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
@@ -141,10 +148,10 @@ SUITES = [
     cpp("test_nemotron_h_layout_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_nemotron_h_ref_cpu"),
     # Guidance injection and validation suites.
-    cpp("test_guidance_injection", srcs=["src/guidance.cpp"], flags=GC + PTHREAD),
-    cpp("test_guidance_http", srcs=["src/guidance.cpp"], flags=GC + PTHREAD),
-    cpp("test_guidance_validate", srcs=["src/guidance.cpp"], flags=GC + PTHREAD),
-    cpp("test_tool_call_header_check", srcs=["src/guidance.cpp"], flags=GC + PTHREAD),
+    cpp("test_guidance_injection", srcs=["src/guidance.cpp"], flags=GC + PTHREAD + CRYPTO + GTEST),
+    cpp("test_guidance_http", srcs=["src/guidance.cpp"] + TOK + STRUCT, flags=GC + PTHREAD + CRYPTO),
+    cpp("test_guidance_validate", srcs=["src/guidance.cpp"], flags=GC + PTHREAD + CRYPTO),
+    cpp("test_tool_call_header_check", srcs=["src/guidance.cpp"], flags=GC + PTHREAD + CRYPTO + GTEST),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
