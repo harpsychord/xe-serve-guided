@@ -1305,7 +1305,7 @@ bool record_guidance_verdict(int& validated, int& failed, std::string& error,
     const bool want_verdict = xe2::GuidanceState::enforce_enabled() ||
                               xe2::GuidanceState::strict_enabled();
     if (!want_verdict) return false;
-    if (!tool_calls.empty() && full_content.empty()) return false;  // tool-call reply
+    if (!tool_calls.empty()) return false;  // tool-call reply: skip header check
     if (full_content.empty()) return false;                         // nothing to validate
 
     const auto verdict = xe2::GuidanceState::validate(full_content);
