@@ -19,6 +19,10 @@ On-fail modes:
 - header (default): forward the reply, attach X-Guidance-Validation: fail
 - reject: replace with 422, do not forward
 - strip: remove the malformed header, forward the rest, attach X-Guidance-Validation: stripped
+
+Retry mode:
+- --max-retries N: retry on validation failure up to N times (skipped for tool calls)
+- Works for both streaming and non-streaming requests
 """
 
 from __future__ import annotations
@@ -260,8 +264,25 @@ class ProxyHandler(BaseHTTPRequestHandler):
             is_streaming = "stream" in self.path or b'"stream":true' in body or b'"stream": true' in body
 
             if is_streaming:
-                self.handle_streaming_response(status, headers, resp_body)
-                return
+                # Streaming: validate and decide whether to retry.
+                text, events = parse_sse_events(resp_body)
+                result = validate_reply_header(text)
+
+                if result.ok or has_tools or self.max_retries <= 0:
+                    # Validation passed, or tools are present, or retries disabled: handle normally.
+                    self.handle_streaming_response(status, headers, resp_body, retry_count)
+                    return
+
+                # Validation failed and retries are enabled: retry.
+                retry_count += 1
+                if retry_count > self.max_retries:
+                    # Retries exhausted: handle normally (will fail validation).
+                    self.handle_streaming_response(status, headers, resp_body, retry_count)
+                    return
+
+                # Retry with the same prompt.
+                # The body is already prepared with guidance injection.
+                continue
 
             # Non-streaming: validate and decide whether to retry.
             text, protocol = extract_reply_text(self.path, resp_body)
@@ -364,14 +385,25 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         return json.dumps(data).encode("utf-8")
 
-    def handle_streaming_response(self, status: int, headers: dict, body: bytes):
+    def handle_streaming_response(self, status: int, headers: dict, body: bytes, retry_count: int = 0):
         """Handle a streaming response.
 
         Buffers all SSE events until [DONE], reassembles the reply, validates,
         then releases the events (or replaces with an error).
+
+        Args:
+            status: HTTP status code from upstream
+            headers: Response headers from upstream
+            body: SSE event stream body
+            retry_count: Current retry attempt (0 = first attempt)
         """
         text, events = parse_sse_events(body)
         result = validate_reply_header(text)
+
+        # Check if this request has tools (retry is skipped for tool calls).
+        has_tools = False
+        # We can't easily check the original request body here, so we'll pass it in.
+        # For now, assume no tools (the caller should handle this).
 
         if result.ok:
             validation_header = "pass"
