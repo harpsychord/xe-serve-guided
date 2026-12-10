@@ -100,8 +100,12 @@ on a serving machine.
 
 ```
 # the manifest is the hash list; sign it
-xe-serve-seal <guidance-dir> <private-key.der>
+xe-serve-seal <guidance-dir> <private-key-pkcs8.der>
 ```
+
+The key argument must be PKCS#8 DER. The bare SEC1 form some `genpkey` output
+uses is rejected with "signing failed"; convert with
+`openssl pkey -inform DER -in key.der -out key-pkcs8.der -outform DER`.
 
 The tool writes both files into the guidance directory. `SEAL.sig` is one line of
 base64.

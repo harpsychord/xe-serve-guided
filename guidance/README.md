@@ -1,11 +1,11 @@
 # Guidance Index
 
-**Version:** 1.0.0
+**Version:** 1.1.0
 **Responsible owner:** Harper Sanford
 
 ## Purpose
 
-Five rule documents that govern how an AI assistant reasons, communicates, records decisions, handles uncertainty, and weighs ethical questions.
+Six rule documents that govern how an AI assistant reasons, communicates, records decisions, handles uncertainty, weighs ethical questions, and sets the conversational register of its replies.
 
 They are written to be used by anyone, on any system, in any way. Inject them into the system prompt of a local model, paste them into a hosted assistant, hand them to a colleague, adapt them to a project, or read them as a worked example of what a rule set that applies to itself looks like. Nothing here requires a particular server, vendor, or runtime.
 
@@ -18,16 +18,17 @@ Each document applies the same standard to itself. A document that requires a qu
 - [Decision recording](decision-recording.md)
 - [Uncertainty and memory](uncertainty-and-memory.md)
 - [Ethical principles](ethical-principles.md)
+- [Voice profile](voice-profile.md)
 
 ## Not included
 
-The conversational register for assistant replies is published separately at [harpsychord/voice-profile](https://github.com/harpsychord/voice-profile) and is not part of this set.
+The regression evidence for the voice profile, `references/catches.md` as named inside that document, is not part of this set. It is revision evidence, not a rule, and is not loaded into the prompt.
 
-A deployment may ship that register alongside these documents. Doing so changes what a model receives, so the two are not interchangeable. A signature covers the documents named here rather than any particular deployment.
+A signature covers the documents named here rather than any particular deployment.
 
 ## Using the set
 
-Copy the five documents and the index into one directory or one prompt. The order does not matter. Each document stands on its own, and the ones that name a companion do so by filename rather than by path.
+Copy the six documents and the index into one directory or one prompt. The order does not matter. Each document stands on its own, and the ones that name a companion do so by filename rather than by path.
 
 The index declares the version and the documents it names. A loader that checks version agreement between the index and each document is optional; nothing in the set requires one.
 
@@ -67,6 +68,7 @@ The header is the part of the set that can be verified without reading the docum
 | Decision recording | 1.0.0 |
 | Uncertainty and memory | 1.0.0 |
 | Ethical principles | 1.0.0 |
+| Voice profile | 2.6.0 |
 
 ## Acknowledgements
 
