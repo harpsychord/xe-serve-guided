@@ -50,6 +50,18 @@ The proxy detects tool calls by checking for the `tools` field in the request bo
 
 3. **Streaming requests:** Retry mode currently applies only to non-streaming requests. Streaming requests are validated and forwarded as-is, without retries.
 
+## Streaming requests
+
+Retry mode works for both streaming and non-streaming requests. For streaming requests, the proxy:
+
+1. Buffers SSE events until `[DONE]`
+2. Reassembles the reply text
+3. Validates the reply
+4. If validation fails and retries remain, retries the request
+5. Forwards the final reply (compliant or best attempt)
+
+Retry is skipped for streaming requests with tools.
+
 ## Testing
 
 To test retry mode:
