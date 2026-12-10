@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 
 #include "http_server.hpp"
@@ -28,6 +31,7 @@ class HttpMetricsRegistry {
 
     std::atomic<uint64_t> running_{0}, waiting_{0};
     std::atomic<uint64_t> live_generated_{0};
+    std::atomic<uint64_t> failed_{0};
     mutable std::mutex totals_mu_;
     Totals totals_;
     std::function<uint64_t()> cache_bytes_;
@@ -67,6 +71,12 @@ public:
 
     void record_live_token() {
         live_generated_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // A request that ended with a backend error (HTTP 500, or an error event inside a stream that
+    // already answered 200). Counted so a failure that a stream hides from the status code is still visible.
+    void record_failure() {
+        failed_.fetch_add(1, std::memory_order_relaxed);
     }
 
     void record(const GenerateStats& s) {
@@ -112,6 +122,8 @@ public:
         };
         append("xe_serve_num_requests_running", "gauge", "Generation requests admitted to a model slot.", running_.load());
         append("xe_serve_num_requests_waiting", "gauge", "Generation requests waiting for a model slot.", waiting_.load());
+        append("xe_serve_requests_failed_total", "counter", "Requests that ended with a backend error, including errors reported inside an SSE stream.",
+               failed_.load(std::memory_order_relaxed));
         append("xe_serve_prompt_tokens_total", "counter", "Prompt tokens in backend-accounted requests, including cache hits.", totals.prompt);
         append("xe_serve_cached_tokens_total", "counter", "Prompt tokens reused from the prefix cache.", totals.cached);
         append("xe_serve_prefill_tokens_total", "counter", "Prompt tokens computed in prefill, excluding cache hits.", totals.prefilled);
