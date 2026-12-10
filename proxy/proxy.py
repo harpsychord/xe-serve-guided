@@ -32,6 +32,7 @@ import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
 from validate import validate_reply_header, strip_header, ValidationResult
+from guidance import load_guidance, inject_guidance
 
 # SSE event parsing helpers
 SSE_DONE = "[DONE]"
@@ -181,6 +182,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
     upstream_host: str = "127.0.0.1"
     upstream_port: int = 8000
     on_fail: str = "header"  # header, reject, strip
+    guidance_set = None  # Set by main()
 
     def log_message(self, format, *args):
         """Suppress default logging; use our own."""
@@ -199,6 +201,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # Read request body if present.
         content_length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(content_length) if content_length > 0 else b""
+
+        # Inject guidance into chat completions requests.
+        if method == "POST" and "/chat/completions" in self.path and body:
+            try:
+                data = json.loads(body)
+                if "messages" in data and self.guidance_set:
+                    data["messages"] = inject_guidance(data["messages"], self.guidance_set)
+                    body = json.dumps(data).encode("utf-8")
+            except (json.JSONDecodeError, KeyError):
+                pass  # If parsing fails, forward as-is.
 
         # Build upstream request.
         url = f"http://{self.upstream_host}:{self.upstream_port}{self.path}"
@@ -365,6 +377,8 @@ def main():
     parser.add_argument("--listen", default="127.0.0.1:8080", help="Listen host:port (default: 127.0.0.1:8080)")
     parser.add_argument("--on-fail", choices=["header", "reject", "strip"], default="header",
                         help="Action on validation failure (default: header)")
+    parser.add_argument("--guidance-dir", help="Directory containing guidance set (README.md + documents)")
+    parser.add_argument("--guidance-text", help="Inline guidance text (overrides --guidance-dir)")
     args = parser.parse_args()
 
     # Parse upstream.
@@ -388,9 +402,21 @@ def main():
     ProxyHandler.upstream_port = port
     ProxyHandler.on_fail = args.on_fail
 
+    # Load guidance.
+    ProxyHandler.guidance_set = load_guidance(
+        guidance_dir=args.guidance_dir,
+        guidance_text=args.guidance_text
+    )
+
     # Start the server.
     server = ThreadingHTTPServer((listen_host, listen_port), ProxyHandler)
     print(f"Proxy listening on {listen_host}:{listen_port}, upstream {host}:{port}, on-fail {args.on_fail}")
+    if args.guidance_dir:
+        print(f"Guidance loaded from {args.guidance_dir}")
+    elif args.guidance_text:
+        print("Guidance loaded from inline text")
+    else:
+        print("Using default minimal guidance")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
