@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
 """
 Test that the guidance set SEAL.sig and SEAL.manifest are present and verify correctly.
 

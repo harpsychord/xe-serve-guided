@@ -188,6 +188,7 @@ SUITES = [
     py("test_xe_census"),
     py("test_xe_release_bench"),
     py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
+    py("test_guidance_seal"),  # validates SEAL.manifest and SEAL.sig integrity for the guidance set
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_mxfp4_census", "py-torch"),  # numpy only; runs in the job that installs numpy
