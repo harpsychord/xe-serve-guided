@@ -8,9 +8,9 @@
 #include "qwen4_step_graph.hpp"
 #include "spin_wait.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <string>
-#include <thread>
 #include <unordered_map>
 
 static int g_fail = 0;
@@ -18,8 +18,11 @@ static int g_fail = 0;
 
 using namespace xe2;
 
+// Indexer geometry of every shipped Qwen4 checkpoint. Other compress ratios: tests/test_qwen4_qsa_chunk_shape_cpu.cpp.
+static constexpr Q4QsaIndexGeometry kIdx{4, 2048};
+
 static int bucket_of(int pos_max) {
-    return pos_max < 128 ? 0 : pos_max < 2051 ? 1 : pos_max < 8192 ? 2 : pos_max < 32768 ? 3 : pos_max < 65536 ? 4 : 5;
+    return pos_max < 128 ? 0 : pos_max < kIdx.first_sparse_pos() ? 1 : pos_max < 8192 ? 2 : pos_max < 32768 ? 3 : pos_max < 65536 ? 4 : 5;
 }
 
 // Replays a --tp prefill of `n_prompt` tokens through a step-graph cache and checks that every list a chunk replays
@@ -33,7 +36,7 @@ static int replay_prompt(std::unordered_map<Q4StepGraphKey, Q4QsaChunkShape, Q4S
         const int M = std::min(chunk, n_prompt - pos);
         const int pos_max = pos + M - 1;
         const int bucket = bucket_of(pos_max);
-        const Q4QsaChunkShape exact = q4_qsa_chunk_shape(M, 8, pos_max, max_groups);
+        const Q4QsaChunkShape exact = q4_qsa_chunk_shape(M, 8, pos_max, max_groups, kIdx);
         const Q4QsaChunkShape replay = q4_qsa_replay_shape(exact, bucket, max_groups);
         const int stage_bank = (pos / chunk) & 1; // the prefetch alternates the host staging bank every chunk
         const Q4StepGraphKey key{M, slot, bucket, pos + M == n_prompt, false, replay, stage_bank};
@@ -57,16 +60,16 @@ static int replay_prompt(std::unordered_map<Q4StepGraphKey, Q4QsaChunkShape, Q4S
 static void test_step_graph_keys() {
     const int max_groups = 262144; // max_seq 1M
     // Two chunks of one bucket need different strides: (M, bucket, lm_head, verify) alone cannot key the list.
-    const Q4QsaChunkShape a = q4_qsa_chunk_shape(2048, 8, 4095, max_groups);
-    const Q4QsaChunkShape b = q4_qsa_chunk_shape(2048, 8, 6143, max_groups);
+    const Q4QsaChunkShape a = q4_qsa_chunk_shape(2048, 8, 4095, max_groups, kIdx);
+    const Q4QsaChunkShape b = q4_qsa_chunk_shape(2048, 8, 6143, max_groups, kIdx);
     CHECK(bucket_of(4095) == bucket_of(6143));
     CHECK(a.score_stride == 1024 && b.score_stride == 1536);
 
     // A decode or verify step has the default shape.
-    CHECK(q4_qsa_chunk_shape(8, 8, 100000, max_groups) == Q4QsaChunkShape{});
+    CHECK(q4_qsa_chunk_shape(8, 8, 100000, max_groups, kIdx) == Q4QsaChunkShape{});
     // The chunk that straddles 2051 keeps its dense rows, in multiples of 8.
-    CHECK(q4_qsa_chunk_shape(512, 8, 2047 + 256, max_groups).m_dense == 256);
-    CHECK(q4_qsa_chunk_shape(512, 8, 2047 + 256, max_groups).m_dense % 8 == 0);
+    CHECK(q4_qsa_chunk_shape(512, 8, 2047 + 256, max_groups, kIdx).m_dense == 256);
+    CHECK(q4_qsa_chunk_shape(512, 8, 2047 + 256, max_groups, kIdx).m_dense % 8 == 0);
 
     for (int chunk : {512, 1024, 2048, 4096}) {
         std::unordered_map<Q4StepGraphKey, Q4QsaChunkShape, Q4StepGraphKeyHash> cache;
@@ -88,34 +91,47 @@ static void test_step_graph_keys() {
 }
 
 static void test_host_profile() {
-    HostProfile& p = HostProfile::local();
-    p.reset();
-    const HostPhase outer = p.enter(HostPhase::Commit);
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    const HostPhase inner = p.enter(HostPhase::Sync);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    p.leave(inner);
-    p.leave(outer);
+    using namespace std::chrono_literals;
+    const HostProfile::Clock::time_point start{};
+    HostProfile p;
+    p.reset(start);
+    const HostPhase outer = p.enter(HostPhase::Commit, start + 4ms);
+    const HostPhase inner = p.enter(HostPhase::Sync, start + 6ms);
+    p.leave(inner, start + 26ms);
+    p.leave(outer, start + 29ms);
     CHECK(p.count(HostPhase::Commit) == 1 && p.count(HostPhase::Sync) == 1);
-    CHECK(p.ms(HostPhase::Sync) >= 19.0);
-    CHECK(p.ms(HostPhase::Commit) >= 1.5 && p.ms(HostPhase::Commit) < 19.0); // the nested wait is not counted twice
-    const std::string s = p.summary();
-    CHECK(s.find("sync=") != std::string::npos && s.find("commit=") != std::string::npos);
-    CHECK(s.find("other=") != std::string::npos && s.rfind("wall=", 0) == 0);
+    CHECK(p.ms(HostPhase::Sync) == 20.0);
+    CHECK(p.ms(HostPhase::Commit) == 5.0); // 2ms before Sync, 3ms after it
+    const std::string s = p.summary(start + 35ms);
+    CHECK(s.find("sync=20.00ms/1") != std::string::npos && s.find("commit=5.00ms/1") != std::string::npos);
+    CHECK(s.find("other=10.00ms") != std::string::npos && s.rfind("wall=35.00ms |", 0) == 0);
 }
 
+struct SpinTestClock {
+    static inline std::chrono::microseconds elapsed{};
+    static auto now() { return elapsed; }
+};
+
 static void test_spin_wait() {
-    using std::chrono::microseconds;
+    using namespace std::chrono_literals;
     int queries = 0, blocks = 0;
     auto block = [&] { ++blocks; return 7; };
-    // Completes while polling.
-    CHECK(spin_then_block(1, microseconds(1000), microseconds(100000), [&] { return ++queries < 5 ? 1 : 0; }, block) == 0);
+    auto query = [&](int result) {
+        ++queries;
+        SpinTestClock::elapsed += 10us;
+        return result;
+    };
+    // Completes while polling, across the spin-to-yield transition.
+    SpinTestClock::elapsed = 0us;
+    CHECK(spin_then_block<SpinTestClock>(1, 20us, 100us, [&] { return query(queries < 4 ? 1 : 0); }, block) == 0);
     CHECK(queries == 5 && blocks == 0);
     // Still busy at the limit: blocks once and returns the blocking result.
-    CHECK(spin_then_block(1, microseconds(50), microseconds(500), [] { return 1; }, block) == 7);
-    CHECK(blocks == 1);
+    queries = 0;
+    SpinTestClock::elapsed = 0us;
+    CHECK(spin_then_block<SpinTestClock>(1, 20us, 50us, [&] { return query(1); }, block) == 7);
+    CHECK(queries == 5 && blocks == 1);
     // An error from the query comes straight back.
-    CHECK(spin_then_block(1, microseconds(1000), microseconds(100000), [] { return -3; }, block) == -3);
+    CHECK(spin_then_block<SpinTestClock>(1, 20us, 100us, [] { return -3; }, block) == -3);
     CHECK(blocks == 1);
 }
 

@@ -177,8 +177,11 @@ public:
     ze_kernel_handle_t k_fwht128_actq16_ = nullptr;
     ze_kernel_handle_t k_fwht64_actq16_ = nullptr;
     ze_kernel_handle_t k_dpas_m8_sk4_128_ = nullptr;
+    ze_kernel_handle_t k_dpas_m8_sk8_128_ = nullptr;
     ze_kernel_handle_t k_dpas_m16_sk4_128_ = nullptr;
+    ze_kernel_handle_t k_dpas_m16_sk8_128_ = nullptr;
     ze_kernel_handle_t k_dpas_m32_sk4_128_ = nullptr;
+    ze_kernel_handle_t k_dpas_m32_sk8_128_ = nullptr;
     ze_kernel_handle_t k_dpas_m32_sk4_ = nullptr;
     ze_kernel_handle_t k_dpas_m64_ = nullptr;
     ze_kernel_handle_t k_dpas_m128_wg8_ = nullptr;
@@ -187,8 +190,12 @@ public:
     ze_kernel_handle_t k_x3_dec128_m1_ = nullptr;
     ze_kernel_handle_t k_x3_dec64_m1_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m8_128_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m8_sk8_128_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m16_128_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m16_sk8_128_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m32_128_ = nullptr;
+    ze_kernel_handle_t k_x3_dpas_m32_sk8_128_ = nullptr;
+    bool use_sk8_wgn1_ = true; // XE_NO_SK8_WGN1=1 forces sk4 fallback for A/B
     ze_kernel_handle_t k_x3_dpas_m32_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m64_ = nullptr;
     ze_kernel_handle_t k_x3_dpas_m128_wg8_ = nullptr;
@@ -366,8 +373,11 @@ public:
     void enable_aux_taps(const std::vector<int>& layer_ids);
     void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
     void read_all_logits(float* dst, int rows);
+    // Scores rows [row0, row0 + rows) of the latest non-verify prefill forward.
+    void read_prefill_logits_rows(int row0, int rows, float* dst);
 
 private:
+    int eval_prefill_rows_ = 0; // rows in d_hidden_ from the latest successful non-verify forward
     friend class Qwen3HybridTPGroup;
     friend class Qwen3DFlash2Drafter;
     uint16_t* h_draft_input_ = nullptr;

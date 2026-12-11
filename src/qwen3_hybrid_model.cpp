@@ -496,8 +496,11 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     k_fwht128_actq16_ = l0_.get_kernel(mod_dec_, "fused_fwht128_actq16");
     k_fwht64_actq16_  = l0_.get_kernel(mod_dec_, "fused_fwht64_actq16");
     k_dpas_m8_sk4_128_  = l0_.get_kernel(mod_dec_, "hf_dpas_m8_sk4");
+    k_dpas_m8_sk8_128_  = l0_.get_kernel(mod_dec_, "hf_dpas_m8_sk8_wgn1");
     k_dpas_m16_sk4_128_ = l0_.get_kernel(mod_dec_, "hf_dpas_m16_sk4");
+    k_dpas_m16_sk8_128_ = l0_.get_kernel(mod_dec_, "hf_dpas_m16_sk8_wgn1");
     k_dpas_m32_sk4_128_ = l0_.get_kernel(mod_dec_, "hf_dpas_m32_sk4");
+    k_dpas_m32_sk8_128_ = l0_.get_kernel(mod_dec_, "hf_dpas_m32_sk8_wgn1");
     k_dpas_m32_sk4_ = l0_.get_kernel(mod_xmx_, "hf_dpas_m32_sk4");
     k_dpas_m64_     = l0_.get_kernel(mod_xmx_, "hf_dpas_m64_n16_wg16");
     k_dpas_m128_wg8_ = l0_.get_kernel(mod_xmx_, "hf_dpas_m128_n16_wg8");
@@ -507,9 +510,13 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     mod_x3_xmx_ = l0_.load_module(kernel_dir, "xebit3_kernels", "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
     k_x3_dec128_m1_    = l0_.get_kernel(mod_x3_dec_, "xebit3_decode_fused_m1");
     k_x3_dec64_m1_     = l0_.get_kernel(mod_x3_dec_, "xebit3_decode_fused_had64_m1");
-    k_x3_dpas_m8_128_  = l0_.get_kernel(mod_x3_dec_, "xebit3_dpas_m8_sk4");
-    k_x3_dpas_m16_128_ = l0_.get_kernel(mod_x3_dec_, "xebit3_dpas_m16_sk4");
-    k_x3_dpas_m32_128_ = l0_.get_kernel(mod_x3_dec_, "xebit3_dpas_m32_sk4");
+    k_x3_dpas_m8_128_      = l0_.get_kernel(mod_x3_dec_, "xebit3_dpas_m8_sk4");
+    k_x3_dpas_m8_sk8_128_  = l0_.get_kernel(mod_x3_dec_, "xebit3_dpas_m8_sk8_wgn1");
+    k_x3_dpas_m16_128_     = l0_.get_kernel(mod_x3_dec_, "xebit3_dpas_m16_sk4");
+    k_x3_dpas_m16_sk8_128_ = l0_.get_kernel(mod_x3_dec_, "xebit3_dpas_m16_sk8_wgn1");
+    k_x3_dpas_m32_128_     = l0_.get_kernel(mod_x3_dec_, "xebit3_dpas_m32_sk4");
+    k_x3_dpas_m32_sk8_128_ = l0_.get_kernel(mod_x3_dec_, "xebit3_dpas_m32_sk8_wgn1");
+    use_sk8_wgn1_ = !env_flag_on("XE_NO_SK8_WGN1");
     k_x3_dpas_m32_     = l0_.get_kernel(mod_x3_xmx_, "xebit3_dpas_m32_sk4");
     k_x3_dpas_m64_     = l0_.get_kernel(mod_x3_xmx_, "xebit3_dpas_m64_n16_wg16");
     k_x3_dpas_m128_wg8_= l0_.get_kernel(mod_x3_xmx_, "xebit3_dpas_m128_n16_wg8");
@@ -630,51 +637,13 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
     c_qkv_ = local_.c_qkv();
 
     // Fail-closed quantization_config validation (DNR-014 + ADR-006 + ADR-007 XeBit3/XeBit3.6m)
-    if (!root.has("quantization_config")) {
-        throw std::runtime_error("Missing quantization_config (fail-closed). xe-serve Qwen3Hybrid runs XeBit4 / XeBit3.6m / XeBit3 checkpoints; for raw BF16 or GGUF use vLLM or llama.cpp.");
-    }
+    const Q3QuantHeader qh = q3_validate_quant_config(root);
     const auto& qc = root.at("quantization_config");
-    std::string qm = qc.at("quant_method").as_str();
-    std::string layout = qc.at("layout").as_str();
-    std::string fv = qc.has("format_version") ? qc.at("format_version").as_str() : "";
-    int default_bits = 4;
-    bool require_sign_sha = false;
-    if (layout == "xe2_dpas_native_v1" && (qm == "hf_int4_g16" || qm == "xebit4" || qm == "xebit")) {
-        default_bits = 4;
-        xebit_tier_ = qc.has("xebit_tier") ? qc.at("xebit_tier").as_str() : "XeBit4";
-        require_sign_sha = (fv == "hf_int4_g16/2");
-    } else if (layout == "xebit3_g16_v1" && (qm == "xebit3" || qm == "xebit")) {
-        default_bits = 3;
-        xebit_tier_ = qc.has("xebit_tier") ? qc.at("xebit_tier").as_str() : "XeBit3";
-        require_sign_sha = true;
-    } else if (layout == "xebit_mixed_v1" && qm == "xebit") {
-        default_bits = 0; // must come from quantized_modules[mod].bits
-        xebit_tier_ = qc.has("xebit_tier") ? qc.at("xebit_tier").as_str() : "XeBitMixed";
-        require_sign_sha = true;
-    } else {
-        throw std::runtime_error("Unsupported quant_method/layout (fail-closed): " + qm + " / " + layout);
-    }
-    if (qc.at("group_size").as_int() != 16) {
-        throw std::runtime_error("Unsupported group_size (require 16)");
-    }
-    std::string rot = qc.at("rotation").as_str();
-    if (rot != "Had128NoPerm" && rot != "HadAutoNoPerm") {
-        throw std::runtime_error("Unsupported rotation (require Had128NoPerm or HadAutoNoPerm): " + rot);
-    }
-    if (require_sign_sha && !qc.has("sign_sha256_by_k")) {
-        throw std::runtime_error("Fail-closed: format " + fv + " requires sign_sha256_by_k");
-    }
-    int default_hb = 128;
-    if (qc.has("hadamard_block")) {
-        if (fv == "hf_int4_g16/2") {
-            throw std::runtime_error("Fail-closed: hf_int4_g16/2 must use per-module had_block, not legacy hadamard_block");
-        }
-        default_hb = (int)qc.at("hadamard_block").as_int();
-        if (default_hb != 128 && default_hb != 64) {
-            throw std::runtime_error("Unsupported hadamard_block (require 128 or 64)");
-        }
-    }
-    cfg_.had_seed = (uint64_t)qc.at("had_seed").as_int(101);
+    const int default_bits = qh.default_bits;
+    const int default_hb = qh.default_had_block;
+    const bool require_sign_sha = qh.require_sign_sha;
+    xebit_tier_ = qh.xebit_tier;
+    cfg_.had_seed = qh.had_seed;
 
     std::unordered_map<std::string, Q3ModMeta> manifest;
     if (qc.has("quantized_modules") && qc.at("quantized_modules").type == JsonVal::Object) {
@@ -1316,9 +1285,18 @@ void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, 
     ze_kernel_handle_t k_dpas;
     int wg_n = 2; // 16-column sub-tiles of N per work-group
     if (M <= max_decode_batch_) {
-        if (plan.tile_rows == 8)       k_dpas = b3 ? k_x3_dpas_m8_128_ : k_dpas_m8_sk4_128_;
-        else if (plan.tile_rows == 16) k_dpas = b3 ? k_x3_dpas_m16_128_ : k_dpas_m16_sk4_128_;
-        else                           k_dpas = b3 ? k_x3_dpas_m32_128_ : k_dpas_m32_sk4_128_;
+        const bool sk8 = use_sk8_wgn1_ && q3_use_sk8_wgn1(lin.N, lin.K, lin.bits);
+        wg_n = sk8 ? 1 : 2;
+        if (plan.tile_rows == 8) {
+            k_dpas = sk8 ? (b3 ? k_x3_dpas_m8_sk8_128_ : k_dpas_m8_sk8_128_)
+                         : (b3 ? k_x3_dpas_m8_128_     : k_dpas_m8_sk4_128_);
+        } else if (plan.tile_rows == 16) {
+            k_dpas = sk8 ? (b3 ? k_x3_dpas_m16_sk8_128_ : k_dpas_m16_sk8_128_)
+                         : (b3 ? k_x3_dpas_m16_128_     : k_dpas_m16_sk4_128_);
+        } else {
+            k_dpas = sk8 ? (b3 ? k_x3_dpas_m32_sk8_128_ : k_dpas_m32_sk8_128_)
+                         : (b3 ? k_x3_dpas_m32_128_     : k_dpas_m32_sk4_128_);
+        }
     } else if (plan.tile_rows == 32) {
         k_dpas = b3 ? k_x3_dpas_m32_ : k_dpas_m32_sk4_;
     } else if (plan.tile_rows == 64) {
@@ -1331,7 +1309,7 @@ void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, 
         k_dpas = b3 ? k_x3_dpas_m128_ : k_dpas_m128_;
         wg_n = 16;
     }
-    const uint32_t lx = wg_n == 2 ? 128u : (uint32_t)(wg_n * 16); // the split-K tiles hold 4 K splits x 2 N
+    const uint32_t lx = (wg_n <= 2) ? 128u : (uint32_t)(wg_n * 16); // split-K tiles: 4x2 or 8x1 = 8 subgroups = 128 threads
     const uint32_t gx = (uint32_t)((lin.N + wg_n * 16 - 1) / (wg_n * 16));
     const uint32_t gy = (uint32_t)((plan.rows + plan.tile_rows - 1) / plan.tile_rows);
     const int dump = a16 ? 2 : 0; // 2: the kernel recombines the two digit rows of each token
@@ -1959,6 +1937,7 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
                                       int* out_next_tokens, bool compute_lm_head,
                                       float* dump_last_logits, bool is_verify) {
     drain_deferred();
+    eval_prefill_rows_ = 0;
     if (M < 1 || M > max_batch_) {
         throw std::runtime_error("Qwen3HybridEngine::forward_batch M out of range [1.." + std::to_string(max_batch_) + "]");
     }
@@ -2034,6 +2013,7 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
     enqueue_step_body(M, q3_bucket_splits(kv_quant_, bucket), compute_lm_head, is_verify);
 
     if (!compute_lm_head) {
+        if (!is_verify) eval_prefill_rows_ = M;
         if (l0_.ts_enabled_) { l0_.sync(); imm_dirty_ = false; ts_report(); }
         return;
     }
@@ -2436,6 +2416,25 @@ void Qwen3HybridEngine::read_all_logits(float* dst, int rows) {
         return;
     }
     read_logits_rows(dst, 0, rows);
+}
+
+void Qwen3HybridEngine::read_prefill_logits_rows(int row0, int rows, float* dst) {
+    if (shard_.size != 1 || !peers_.empty()) {
+        throw std::runtime_error("Fail-closed: prefill all-row logits require a single Qwen3Hybrid engine");
+    }
+    if (row0 < 0 || rows < 1 || row0 + rows > eval_prefill_rows_) {
+        throw std::runtime_error("Fail-closed: prefill logits row range is outside the latest compute_lm_head=false forward");
+    }
+    if (rows > max_decode_batch_) {
+        throw std::runtime_error("Fail-closed: prefill logits row slice exceeds the decode-sized logits buffer");
+    }
+    void* hid = static_cast<uint16_t*>(d_hidden_) + (size_t)row0 * local_.H;
+    l0_.launch(k_rmsnorm_1pw_, (uint32_t)rows, 1, 1, 256, 1, 1,
+               hid, final_norm_, d_norm_, local_.H, cfg_.rms_norm_eps);
+    project_head(d_norm_, d_logits_, rows);
+    l0_.d2h(dst, d_logits_, (size_t)rows * vocab_.count * sizeof(float));
+    l0_.sync();
+    imm_dirty_ = false;
 }
 
 void Qwen3HybridEngine::draft_candidates(void* hidden, void* local_logits, int rows, int k, void* vals, void* ids) {

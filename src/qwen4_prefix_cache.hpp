@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "qwen4_gdn_state.hpp"
 #include "sha256.hpp"
 
 #include <algorithm>
@@ -110,6 +111,7 @@ struct Q4CowBuf {
 struct Q4RankSnapshot {
     int len = 0;
     bool has_mtp = false;
+    GdnStateDtype gdn_state_dtype = GdnStateDtype::F32;
     std::vector<uint8_t> ple_conv_ring;
     std::vector<std::vector<uint8_t>> S_state;        // [num_layers] (non-empty for linear layers)
     std::vector<std::vector<uint8_t>> conv_ring;      // [num_layers]
@@ -157,6 +159,7 @@ struct Q4PrefixEntry {
     std::vector<Qwen4ImageKey> images;
     bool has_mtp = false;
     bool has_dflash = false;
+    GdnStateDtype gdn_state_dtype = GdnStateDtype::F32;
     // System-boundary split (Tier2CheckpointPlan) that was in force when this state was computed, 0 when
     // the captured rows were all processed as plain 64-row blocks. Restoring is only bit-exact for a
     // request that groups the GDN rows the same way below the restore point (q4_split_compatible).
@@ -184,12 +187,34 @@ struct Q4PrefixEntry {
     }
 };
 
+// Fail-closed validation before restoring a rank snapshot into device buffers: FP32 and BF16 S_state
+// snapshots must never mix (prevents half-garbage restore or 2x DMA overflow).
+inline void validate_q4_rank_snapshot_gdn_dtype(const Q4RankSnapshot& snap,
+                                                GdnStateDtype expected_dtype,
+                                                size_t expected_layer_bytes) {
+    if (snap.gdn_state_dtype != expected_dtype) {
+        throw std::runtime_error(
+            std::string("Fail-closed: Q4RankSnapshot GDN S_state dtype mismatch (snapshot=") +
+            gdn_sstate_dtype_name(snap.gdn_state_dtype) + ", engine=" +
+            gdn_sstate_dtype_name(expected_dtype) + ")");
+    }
+    for (size_t l = 0; l < snap.S_state.size(); ++l) {
+        if (!snap.S_state[l].empty() && snap.S_state[l].size() != expected_layer_bytes) {
+            throw std::runtime_error(
+                "Fail-closed: Q4RankSnapshot GDN S_state byte size mismatch at layer " + std::to_string(l) +
+                " (got " + std::to_string(snap.S_state[l].size()) + ", expected " +
+                std::to_string(expected_layer_bytes) + ")");
+        }
+    }
+}
+
 // Tracks the exact committed token sequence currently resident in a live GPU slot (Tier-1 zero-copy reuse).
 struct Q4LiveSlotState {
     std::vector<int32_t> tokens;
     std::vector<Qwen4ImageKey> images;
     bool has_mtp = false;
     bool has_dflash = false;
+    GdnStateDtype gdn_state_dtype = GdnStateDtype::F32;
     bool valid = false;
     uint64_t last_used_tick = 0;
 
@@ -198,13 +223,16 @@ struct Q4LiveSlotState {
         images.clear();
         has_mtp = false;
         has_dflash = false;
+        gdn_state_dtype = GdnStateDtype::F32;
         valid = false;
     }
 
     // Returns exact strict-prefix match length (always < prompt.size() so >= 1 fresh token runs for logits), or 0.
     int match_strict_prefix(const std::vector<int>& prompt, bool need_mtp, bool need_dflash,
-                            std::span<const Qwen4ImageKey> requested = {}) const {
+                            std::span<const Qwen4ImageKey> requested = {},
+                            GdnStateDtype need_gdn_dtype = GdnStateDtype::F32) const {
         if (!valid || tokens.empty()) return 0;
+        if (gdn_state_dtype != need_gdn_dtype) return 0;
         if (need_mtp && !has_mtp) return 0;
         if (need_dflash && !has_dflash) return 0;
         const size_t n = tokens.size();
@@ -256,6 +284,40 @@ struct Q4CaptureRefusalStats {
     uint64_t count = 0;            // put() calls declined for exceeding the budget
     uint64_t max_bytes = 0;        // largest refused snapshot, in bytes
     uint64_t max_tokens = 0;       // prefix length of that largest refusal
+};
+
+// Telemetry snapshot for the opt-in Tier-3 NVMe prefix spillover store (qwen4_nvme_prefix_cache.hpp).
+struct Q4Tier3Stats {
+    uint64_t tier3_hits = 0;
+    uint64_t tier3_spills = 0;
+    uint64_t tier3_bytes_read = 0;
+    uint64_t tier3_bytes_written = 0;
+    uint64_t tier3_corrupt_rejects = 0;
+    uint64_t tier3_evictions = 0;
+    uint64_t tier3_oversized_refusals = 0;
+    uint64_t cur_disk_bytes = 0;
+    uint64_t max_disk_bytes = 0;
+    uint64_t entry_count = 0;
+};
+
+// Optional Tier-3 NVMe spillover backend plugged into Q4PrefixCache. Implemented by NvmePrefixStore
+// in src/qwen4_nvme_prefix_cache.hpp so callers that only need Tier-1/Tier-2 incur zero POSIX/disk
+// headers, zero filesystem I/O, and zero background threads.
+class Q4PrefixTier3 {
+public:
+    virtual ~Q4PrefixTier3() = default;
+    virtual bool spill(std::shared_ptr<const Q4PrefixEntry> entry) = 0;
+    virtual std::shared_ptr<Q4PrefixEntry> find_and_load(
+        const std::vector<int>& prompt, bool need_mtp, bool need_dflash, int req_split,
+        std::span<const Qwen4ImageKey> requested, GdnStateDtype need_gdn_dtype,
+        size_t min_len_exclusive) = 0;
+    virtual bool diagnose_miss(
+        const std::vector<int>& prompt, bool need_mtp, bool need_dflash, int req_split,
+        std::span<const Qwen4ImageKey> requested, GdnStateDtype need_gdn_dtype,
+        int best_ram_pos, int& out_miss_pos, std::string& out_reason) const = 0;
+    virtual Q4Tier3Stats stats() const = 0;
+    virtual void flush() = 0;
+    virtual void clear() = 0;
 };
 
 inline bool q4_natural_boundary(int len, int split) {
@@ -453,6 +515,8 @@ class Q4PrefixCache {
     uint64_t tick_ = 0;
     std::vector<std::shared_ptr<Q4PrefixEntry>> entries_;
     std::unordered_map<const void*, size_t> block_refs_;
+    std::shared_ptr<Q4PrefixTier3> tier3_owned_;
+    Q4PrefixTier3* tier3_ = nullptr;
 
     // Snapshots the cache declined or evicted, kept as (length, token hash) only. The Cache-Miss Inspector
     // uses them to say a chat's own snapshot is gone. Without them a chat whose snapshot was dropped is
@@ -558,7 +622,8 @@ class Q4PrefixCache {
         };
 
         for (const auto& ex : entries_) {
-            if (ex->split_len != entry.split_len || ex->ranks.size() != entry.ranks.size()) continue;
+            if (ex->split_len != entry.split_len || ex->gdn_state_dtype != entry.gdn_state_dtype ||
+                ex->ranks.size() != entry.ranks.size()) continue;
             const int lim_tok = std::min(n_tok, (int)ex->tokens.size());
             int common = 0;
             while (common < lim_tok && ex->tokens[common] == entry.tokens[common]) ++common;
@@ -680,11 +745,13 @@ public:
 
     // Exact-key lookup: an entry whose first `len` tokens are `tokens` and whose flags match is stored.
     bool contains(const std::vector<int32_t>& tokens, int len, bool with_mtp, bool with_dflash,
-                  std::span<const Qwen4ImageKey> requested = {}) const {
+                  std::span<const Qwen4ImageKey> requested = {},
+                  GdnStateDtype gdn_dtype = GdnStateDtype::F32) const {
         std::lock_guard<std::mutex> lk(mu_);
         if (len <= 0 || (size_t)len > tokens.size()) return false;
         for (const auto& e : entries_) {
-            if (e->has_mtp == with_mtp && e->has_dflash == with_dflash && (int)e->tokens.size() == len &&
+            if (e->gdn_state_dtype == gdn_dtype && e->has_mtp == with_mtp && e->has_dflash == with_dflash &&
+                (int)e->tokens.size() == len &&
                 std::memcmp(e->tokens.data(), tokens.data(), (size_t)len * sizeof(int32_t)) == 0 &&
                 q4_match_prefix_images(e->images, requested, len, with_mtp)) {
                 return true;
@@ -693,138 +760,275 @@ public:
         return false;
     }
 
+    void attach_tier3(std::shared_ptr<Q4PrefixTier3> store) {
+        std::lock_guard<std::mutex> lk(mu_);
+        tier3_owned_ = std::move(store);
+        tier3_ = tier3_owned_.get();
+    }
+    void set_tier3(Q4PrefixTier3* store) {
+        std::lock_guard<std::mutex> lk(mu_);
+        tier3_owned_.reset();
+        tier3_ = store;
+    }
+    bool has_tier3() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return tier3_ != nullptr;
+    }
+    Q4Tier3Stats tier3_stats() const {
+        std::shared_ptr<Q4PrefixTier3> owned;
+        Q4PrefixTier3* ptr = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            owned = tier3_owned_;
+            ptr = tier3_;
+        }
+        return ptr ? ptr->stats() : Q4Tier3Stats{};
+    }
+    void flush_tier3() {
+        std::shared_ptr<Q4PrefixTier3> owned;
+        Q4PrefixTier3* ptr = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            owned = tier3_owned_;
+            ptr = tier3_;
+        }
+        if (ptr) ptr->flush();
+    }
+    static uint64_t hash_prefix_tokens(const int32_t* tokens, size_t n) {
+        return hash_tokens(tokens, n);
+    }
+
     // Longest stored entry whose tokens are a strict prefix of `prompt` and that `req_split` (the
     // request's Tier2CheckpointPlan::system_len, 0 when none) may restore bit-exactly.
+    // When Tier-3 NVMe spillover is attached and holds a strictly longer verified match than Tier-2 RAM,
+    // promote it from NVMe into Tier-2 RAM and return it.
     std::shared_ptr<const Q4PrefixEntry> find_best(const std::vector<int>& prompt,
                                                    bool need_mtp, bool need_dflash, int req_split = 0,
-                                                   std::span<const Qwen4ImageKey> requested = {}) {
+                                                   std::span<const Qwen4ImageKey> requested = {},
+                                                   GdnStateDtype need_gdn_dtype = GdnStateDtype::F32) {
         if (!enabled_ || max_bytes_ == 0 || prompt.size() < 2) return nullptr;
-        std::lock_guard<std::mutex> lk(mu_);
         std::shared_ptr<Q4PrefixEntry> best;
         size_t best_len = 0;
-        for (auto& e : entries_) {
-            if (need_mtp && !e->has_mtp) continue;
-            if (need_dflash && !e->has_dflash) continue;
-            const size_t n = e->tokens.size();
-            if (n == 0 || n >= prompt.size() || n <= best_len) continue;
-            if (!q4_split_compatible((int)n, e->split_len, req_split)) continue;
-            if (std::memcmp(e->tokens.data(), prompt.data(), n * sizeof(int32_t)) == 0 &&
-                q4_match_prefix_images(e->images, requested, static_cast<int>(n), need_mtp)) {
-                best_len = n;
-                best = e;
+        std::shared_ptr<Q4PrefixTier3> t3_owned;
+        Q4PrefixTier3* t3 = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& e : entries_) {
+                if (e->gdn_state_dtype != need_gdn_dtype) continue;
+                if (need_mtp && !e->has_mtp) continue;
+                if (need_dflash && !e->has_dflash) continue;
+                const size_t n = e->tokens.size();
+                if (n == 0 || n >= prompt.size() || n <= best_len) continue;
+                if (!q4_split_compatible((int)n, e->split_len, req_split)) continue;
+                if (std::memcmp(e->tokens.data(), prompt.data(), n * sizeof(int32_t)) == 0 &&
+                    q4_match_prefix_images(e->images, requested, static_cast<int>(n), need_mtp)) {
+                    best_len = n;
+                    best = e;
+                }
+            }
+            t3_owned = tier3_owned_;
+            t3 = tier3_;
+            if (best && !t3) best->lru_tick = ++tick_;
+        }
+        if (t3) {
+            auto promoted = t3->find_and_load(prompt, need_mtp, need_dflash, req_split, requested,
+                                              need_gdn_dtype, best_len);
+            if (promoted) {
+                put_impl(promoted, /*count_refusal=*/false);
+                return promoted;
+            }
+            if (best) {
+                std::lock_guard<std::mutex> lk(mu_);
+                best->lru_tick = ++tick_;
             }
         }
-        if (best) best->lru_tick = ++tick_;
         return best;
+    }
+
+    // Alias for find_best() matching the Tier-2/Tier-3 longest-prefix terminology.
+    std::shared_ptr<const Q4PrefixEntry> find_longest_prefix(const std::vector<int>& prompt,
+                                                             bool need_mtp, bool need_dflash, int req_split = 0,
+                                                             std::span<const Qwen4ImageKey> requested = {},
+                                                             GdnStateDtype need_gdn_dtype = GdnStateDtype::F32) {
+        return find_best(prompt, need_mtp, need_dflash, req_split, requested, need_gdn_dtype);
     }
 
     // Cache-Miss Inspector: finds the closest stored prefix and explains why a miss occurred.
     void diagnose_miss(const std::vector<int>& prompt, bool need_mtp, bool need_dflash, int req_split,
                        std::span<const Qwen4ImageKey> requested,
-                       int& out_miss_pos, std::string& out_reason) const {
+                       int& out_miss_pos, std::string& out_reason,
+                       GdnStateDtype need_gdn_dtype = GdnStateDtype::F32) const {
         out_miss_pos = 0;
         if (!enabled_) { out_reason = "disabled"; return; }
         if (max_bytes_ == 0) { out_reason = "budget_zero"; return; }
-        std::lock_guard<std::mutex> lk(mu_);
-        if (entries_.empty()) { out_reason = "empty"; return; }
+        std::shared_ptr<Q4PrefixTier3> t3_owned;
+        Q4PrefixTier3* t3 = nullptr;
+        bool ram_empty = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            t3_owned = tier3_owned_;
+            t3 = tier3_;
+            ram_empty = entries_.empty();
+            if (ram_empty) {
+                out_reason = "empty";
+            } else {
+                int best_common = -1;
+                std::string best_reason = "token_mismatch";
+                for (const auto& e : entries_) {
+                    const int lim = (int)std::min(e->tokens.size(), prompt.size());
+                    int c = 0;
+                    while (c < lim && e->tokens[c] == prompt[c]) ++c;
+                    std::string r = "token_mismatch";
+                    if (c == (int)e->tokens.size() && e->tokens.size() < prompt.size()) {
+                        if (e->gdn_state_dtype != need_gdn_dtype) r = "mode_mismatch_gdn_sstate";
+                        else if (need_mtp && !e->has_mtp) r = "mode_mismatch_mtp";
+                        else if (need_dflash && !e->has_dflash) r = "mode_mismatch_dflash";
+                        else if (!q4_split_compatible((int)e->tokens.size(), e->split_len, req_split)) r = "split_mismatch";
+                        else if (!q4_match_prefix_images(e->images, requested, (int)e->tokens.size(), need_mtp)) r = "image_mismatch";
+                    } else if (c == (int)prompt.size()) {
+                        r = "prompt_shorter_than_cached";
+                    }
+                    if (c > best_common) {
+                        best_common = c;
+                        best_reason = std::move(r);
+                    }
+                }
+                out_miss_pos = std::max(0, best_common);
+                out_reason = best_reason;
 
-        int best_common = -1;
-        std::string best_reason = "token_mismatch";
-        for (const auto& e : entries_) {
-            const int lim = (int)std::min(e->tokens.size(), prompt.size());
-            int c = 0;
-            while (c < lim && e->tokens[c] == prompt[c]) ++c;
-            std::string r = "token_mismatch";
-            if (c == (int)e->tokens.size() && e->tokens.size() < prompt.size()) {
-                if (need_mtp && !e->has_mtp) r = "mode_mismatch_mtp";
-                else if (need_dflash && !e->has_dflash) r = "mode_mismatch_dflash";
-                else if (!q4_split_compatible((int)e->tokens.size(), e->split_len, req_split)) r = "split_mismatch";
-                else if (!q4_match_prefix_images(e->images, requested, (int)e->tokens.size(), need_mtp)) r = "image_mismatch";
-            } else if (c == (int)prompt.size()) {
-                r = "prompt_shorter_than_cached";
-            }
-            if (c > best_common) {
-                best_common = c;
-                best_reason = std::move(r);
+                // A snapshot of this very prompt prefix that was refused or evicted explains the miss better than
+                // the stored entry that merely shares a header with it, as long as it reaches further.
+                const DroppedPrefix* dropped = nullptr;
+                for (const auto& d : dropped_) {
+                    if (d.len >= prompt.size() || (int)d.len <= std::max(0, best_common)) continue;
+                    if ((need_mtp && !d.has_mtp) || (need_dflash && !d.has_dflash)) continue;
+                    if (dropped && d.len <= dropped->len) continue;
+                    if (hash_tokens(prompt.data(), d.len) == d.hash) dropped = &d;
+                }
+                if (dropped) {
+                    out_miss_pos = (int)dropped->len;
+                    out_reason = dropped->reason;
+                }
             }
         }
-        out_miss_pos = std::max(0, best_common);
-        out_reason = best_reason;
-
-        // A snapshot of this very prompt prefix that was refused or evicted explains the miss better than
-        // the stored entry that merely shares a header with it, as long as it reaches further.
-        const DroppedPrefix* dropped = nullptr;
-        for (const auto& d : dropped_) {
-            if (d.len >= prompt.size() || (int)d.len <= std::max(0, best_common)) continue;
-            if ((need_mtp && !d.has_mtp) || (need_dflash && !d.has_dflash)) continue;
-            if (dropped && d.len <= dropped->len) continue;
-            if (hash_tokens(prompt.data(), d.len) == d.hash) dropped = &d;
-        }
-        if (dropped) {
-            out_miss_pos = (int)dropped->len;
-            out_reason = dropped->reason;
+        if (t3) {
+            int t3_pos = 0;
+            std::string t3_reason;
+            if (t3->diagnose_miss(prompt, need_mtp, need_dflash, req_split, requested, need_gdn_dtype,
+                                  ram_empty ? -1 : out_miss_pos, t3_pos, t3_reason)) {
+                out_miss_pos = t3_pos;
+                out_reason = std::move(t3_reason);
+            }
         }
     }
 
-    bool put(std::shared_ptr<Q4PrefixEntry> entry) {
+private:
+    bool put_impl(std::shared_ptr<Q4PrefixEntry> entry, bool count_refusal) {
         if (!enabled_ || max_bytes_ == 0 || !entry || entry->tokens.empty()) return false;
         entry->recompute_bytes();
-        std::lock_guard<std::mutex> lk(mu_);
-        if (entry->total_bytes > max_bytes_) {
-            // Refuse this capture. Deliberately NOT recorded as a length floor: snapshot bytes are
-            // not monotonic in the prefix length. Qwen4DFlash2Drafter::kv_ring_bytes clamps at
-            // ring_cap_, so the DFlash K/V contribution is flat beyond the window, and the rank
-            // KV is COW-shared with whatever is already resident. A capture refused at length N
-            // therefore says nothing about length N+k, and an earlier floor permanently suppressed
-            // every longer capture for that (has_mtp, has_dflash) pair. Callers compute the exact
-            // estimate themselves (prefix_snapshot_bytes plus the drafter's kv_snapshot_bytes) and
-            // compare it against max_bytes() before attempting a capture; that estimate is pure
-            // arithmetic with no device sync, so no length hint is needed to avoid the work.
-            ++capture_refused;
-            if (entry->total_bytes > capture_refused_max_bytes) {
-                capture_refused_max_bytes = entry->total_bytes;
-                capture_refused_max_tokens = (uint64_t)entry->tokens.size();
+        std::shared_ptr<Q4PrefixTier3> t3_owned;
+        Q4PrefixTier3* t3 = nullptr;
+        std::vector<std::shared_ptr<Q4PrefixEntry>> evicted_to_spill;
+        bool stored = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (entry->total_bytes > max_bytes_) {
+                if (count_refusal) {
+                    // Refuse this capture. Deliberately NOT recorded as a length floor: snapshot bytes are
+                    // not monotonic in the prefix length. Qwen4DFlash2Drafter::kv_ring_bytes clamps at
+                    // ring_cap_, so the DFlash K/V contribution is flat beyond the window, and the rank
+                    // KV is COW-shared with whatever is already resident. A capture refused at length N
+                    // therefore says nothing about length N+k, and an earlier floor permanently suppressed
+                    // every longer capture for that (has_mtp, has_dflash) pair. Callers compute the exact
+                    // estimate themselves (prefix_snapshot_bytes plus the drafter's kv_snapshot_bytes) and
+                    // compare it against max_bytes() before attempting a capture; that estimate is pure
+                    // arithmetic with no device sync, so no length hint is needed to avoid the work.
+                    ++capture_refused;
+                    if (entry->total_bytes > capture_refused_max_bytes) {
+                        capture_refused_max_bytes = entry->total_bytes;
+                        capture_refused_max_tokens = (uint64_t)entry->tokens.size();
+                    }
+                    remember_dropped_locked(drop_key(*entry, "capture_refused"));
+                }
+                return false;
             }
-            remember_dropped_locked(drop_key(*entry, "capture_refused"));
-            return false;
-        }
-        // Distinct image bytes can share all token IDs, including the image placeholders.
-        for (size_t i = 0; i < entries_.size(); ++i) {
-            const auto& e = entries_[i];
-            if (e->has_mtp == entry->has_mtp && e->has_dflash == entry->has_dflash &&
-                e->tokens.size() == entry->tokens.size() && e->images == entry->images &&
-                std::memcmp(e->tokens.data(), entry->tokens.data(), e->tokens.size() * sizeof(int32_t)) == 0) {
-                account_remove_locked(*e);
-                entries_.erase(entries_.begin() + (ptrdiff_t)i);
-                break;
+            // Distinct image bytes can share all token IDs, including the image placeholders.
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                const auto& e = entries_[i];
+                if (e->gdn_state_dtype == entry->gdn_state_dtype &&
+                    e->has_mtp == entry->has_mtp && e->has_dflash == entry->has_dflash &&
+                    e->tokens.size() == entry->tokens.size() && e->images == entry->images &&
+                    std::memcmp(e->tokens.data(), entry->tokens.data(), e->tokens.size() * sizeof(int32_t)) == 0) {
+                    account_remove_locked(*e);
+                    entries_.erase(entries_.begin() + (ptrdiff_t)i);
+                    break;
+                }
+            }
+            // Deduplicate immutable 1024-token QSA KV & indexer prefix blocks against stored siblings (#50).
+            deduplicate_cow_locked(*entry);
+            t3_owned = tier3_owned_;
+            t3 = tier3_;
+            // Evict LRU entries until the entry's deduplicated new bytes fit within max_bytes_.
+            while (!entries_.empty() && cur_bytes_ + entry_new_bytes_locked(*entry) > max_bytes_) {
+                size_t victim = 0;
+                for (size_t i = 1; i < entries_.size(); ++i) {
+                    if (entries_[i]->lru_tick < entries_[victim]->lru_tick) victim = i;
+                }
+                std::shared_ptr<Q4PrefixEntry> victim_entry = std::move(entries_[victim]);
+                account_remove_locked(*victim_entry);
+                entries_.erase(entries_.begin() + (ptrdiff_t)victim);
+                if (t3) {
+                    evicted_to_spill.push_back(std::move(victim_entry));
+                } else {
+                    remember_dropped_locked(drop_key(*victim_entry, "evicted_by_budget"));
+                }
+            }
+            if (cur_bytes_ + entry_new_bytes_locked(*entry) <= max_bytes_) {
+                entry->lru_tick = ++tick_;
+                account_add_locked(*entry);
+                forget_dropped_locked(drop_key(*entry, ""));
+                entries_.push_back(std::move(entry));
+                stored = true;
             }
         }
-        // Deduplicate immutable 1024-token QSA KV & indexer prefix blocks against stored siblings (#50).
-        deduplicate_cow_locked(*entry);
-        // Evict LRU entries until the entry's deduplicated new bytes fit within max_bytes_.
-        while (!entries_.empty() && cur_bytes_ + entry_new_bytes_locked(*entry) > max_bytes_) {
-            size_t victim = 0;
-            for (size_t i = 1; i < entries_.size(); ++i) {
-                if (entries_[i]->lru_tick < entries_[victim]->lru_tick) victim = i;
+        // Hand evicted cold entries off to Tier-3 outside mu_ so NVMe spillover never blocks RAM lookups.
+        if (t3 && !evicted_to_spill.empty()) {
+            for (auto& ev : evicted_to_spill) {
+                if (!t3->spill(ev)) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    remember_dropped_locked(drop_key(*ev, "evicted_by_budget"));
+                }
             }
-            remember_dropped_locked(drop_key(*entries_[victim], "evicted_by_budget"));
-            account_remove_locked(*entries_[victim]);
-            entries_.erase(entries_.begin() + (ptrdiff_t)victim);
         }
-        if (cur_bytes_ + entry_new_bytes_locked(*entry) > max_bytes_) return false;
-        entry->lru_tick = ++tick_;
-        account_add_locked(*entry);
-        forget_dropped_locked(drop_key(*entry, ""));
-        entries_.push_back(std::move(entry));
-        return true;
+        return stored;
     }
 
-    void clear() {
+public:
+    bool put(std::shared_ptr<Q4PrefixEntry> entry) {
+        return put_impl(std::move(entry), /*count_refusal=*/true);
+    }
+
+    void clear_ram_only() {
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
         block_refs_.clear();
         dropped_.clear();
         cur_bytes_ = 0;
+    }
+
+    void clear() {
+        std::shared_ptr<Q4PrefixTier3> t3_owned;
+        Q4PrefixTier3* t3 = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            entries_.clear();
+            block_refs_.clear();
+            dropped_.clear();
+            cur_bytes_ = 0;
+            t3_owned = tier3_owned_;
+            t3 = tier3_;
+        }
+        if (t3) t3->clear();
     }
 };
 

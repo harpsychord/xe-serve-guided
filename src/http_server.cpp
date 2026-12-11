@@ -14,6 +14,7 @@
 #include "http_worker_pool.hpp"
 #include "sampling_filter_json.hpp"
 #include "json_mini.hpp"
+#include "response_history.hpp"
 #include "responses_api.hpp"
 
 #include <arpa/inet.h>
@@ -22,11 +23,13 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -154,9 +157,28 @@ const char* prefix_cache_status_str(PrefixCacheResult r) {
     }
 }
 
-std::string build_cache_headers(const GenerateStats& st) {
-    if (st.prefix_result == PrefixCacheResult::Disabled) return "";
+// Why the served path is outside the greedy parity guarantee, or nullptr when it is covered.
+// Derived from what ran (backend stats + the request's own sampling), never from CLI flags:
+// a drafter flag on a sampled request must not claim exactness.
+const char* response_inexact_reason(const GenerateStats& st, const xe2::SamplingParams& sp) {
+    if (!st.inexact_reason.empty()) return st.inexact_reason.c_str();
+    if (sp.temperature > 0.0f) return "sampling";
+    return nullptr;
+}
+
+// Headers of a completed non-streaming generation: X-Xe-Exact always, X-Xe-Cache-* when the
+// prefix cache is enabled. Streaming responses send their headers before decode starts, so they
+// carry neither.
+std::string build_generation_headers(const GenerateStats& st, const xe2::SamplingParams& sp) {
     std::string h;
+    if (const char* reason = response_inexact_reason(st, sp)) {
+        h += "X-Xe-Exact: false\r\nX-Xe-Exact-Reason: ";
+        h += reason;
+        h += "\r\n";
+    } else {
+        h += "X-Xe-Exact: true\r\n";
+    }
+    if (st.prefix_result == PrefixCacheResult::Disabled) return h;
     h += "X-Xe-Cache-Status: ";
     h += prefix_cache_status_str(st.prefix_result);
     h += "\r\nX-Xe-Cache-Matched: " + std::to_string(st.cached_tokens) + "\r\n";
@@ -916,7 +938,7 @@ bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
                             err = "Chat content part type 'image_url' is not supported (this server is text only)";
                             return false;
                         }
-                        std::string url;
+                        std::string_view url;
                         if (part.has("image_url")) {
                             const auto& iu = part.at("image_url");
                             if (iu.type == JsonVal::String) url = iu.str;
@@ -1056,7 +1078,7 @@ std::string json_number_text(const JsonVal& v) {
 // Applies per-request sampling overrides. Returns false (with a client-facing reason) on values the
 // sampler could not honour, instead of silently substituting a different distribution.
 bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& defaults, xe2::SamplingParams& s,
-                              std::string& err) {
+                              std::string& err, int model_card_top_k = 0) {
     s = defaults;
     for (const char* key : {"temperature", "top_p", "top_k", "seed"}) {
         if (!check_optional_number(body, key, err)) return false;
@@ -1084,12 +1106,17 @@ bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& de
         s.top_p = (float)p;
         if (s.top_p == 0.0f) s.top_p = 0.01f; // 0 keeps only the most likely token; the sampler needs a positive mass
     }
-    if (body.has("top_k") && body.at("top_k").type == JsonVal::Number) {
+    const bool explicit_top_k = body.has("top_k") && body.at("top_k").type == JsonVal::Number;
+    if (explicit_top_k) {
         int64_t k = body.at("top_k").as_int(defaults.top_k);
         // Out-of-int values used to wrap through the (int) cast (2^32 became 0 = "disabled").
         if (k < 0) k = 0;
         if (k > 2147483647LL) k = 2147483647LL;
         s.top_k = (int)k;
+    } else if (s.temperature > 0.0f && s.top_k == 0 && model_card_top_k > 0) {
+        // OpenAI clients omit top_k; inherit the model-card top_k when sampling is enabled and the
+        // server default had top_k=0 (e.g. started with --greedy), never altering explicit top_k=0.
+        s.top_k = model_card_top_k;
     }
     if (!xe2::parse_sampling_filters(body, s, err)) return false;
     if (body.has("typical_p") && body.at("typical_p").type != JsonVal::Null) {
@@ -1260,6 +1287,7 @@ const char* http_status_text(int status) {
         case 404: return "Not Found";
         case 413: return "Payload Too Large";
         case 429: return "Too Many Requests";
+        case 501: return "Not Implemented";
         case 503: return "Service Unavailable";
         default: return "Internal Server Error";
     }
@@ -1318,6 +1346,21 @@ bool record_guidance_verdict(int& validated, int& failed, std::string& error,
     return false;
 }
 
+// A response ID grants access to its continuation. Use unguessable IDs, including on loopback.
+std::string random_response_id() {
+    uint8_t bytes[24];
+    ssize_t n;
+    do { n = ::getrandom(bytes, sizeof(bytes), 0); } while (n < 0 && errno == EINTR);
+    if (n != sizeof(bytes)) throw std::runtime_error("Could not allocate a response ID");
+    const char* hex = "0123456789abcdef";
+    std::string id = "resp_";
+    for (uint8_t b : bytes) {
+        id += hex[b >> 4];
+        id += hex[b & 15];
+    }
+    return id;
+}
+
 struct PreparedChat {
     bool is_chat = true;
     bool stream = false;
@@ -1325,6 +1368,7 @@ struct PreparedChat {
     ChatTemplateOptions chat_opt;
     std::unordered_map<std::string, ToolParamSchema> tool_schemas;
     bool tools_enabled = false;
+    PromptReasoning prompt_reasoning = PromptReasoning::None; // Tokenizer::prompt_reasoning of greq.prompt_ids
     GenerateRequest greq;
 };
 
@@ -1582,26 +1626,23 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         return false;
     }
     greq.max_tokens = (max_tok64 > (int64_t)avail) ? avail : (int)max_tok64;
-    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message) ||
+    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message, cfg.model_card_top_k) ||
         !xe2::parse_logprobs(jbody, is_chat, greq.sampling, e.message)) return false;
     if (!parse_stop_strings(jbody, greq.stop_strings, e.message)) return false;
     greq.stop_on_eos = true;
-    {
-        const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
-        const bool starts_in_thinking = prompt_reasoning == PromptReasoning::Open;
-        Tokenizer::ReasoningSplitter rsplit_tb(cfg.model_family, prompt_reasoning);
-        greq.thinking_token_budget = req_think_budget;
-        greq.starts_in_thinking = starts_in_thinking;
-        greq.thinking_open_id = rsplit_tb.start_tag().empty() ? -1 : tok.token_to_id(rsplit_tb.start_tag());
-        greq.thinking_close_id = rsplit_tb.end_tag().empty() ? -1 : tok.token_to_id(rsplit_tb.end_tag());
-        // Tool requests: a tool call that starts before </think> also ends the reasoning block (#48).
-        greq.thinking_tool_call_id =
-            (p.tools_enabled && rsplit_tb.start_tag() == "<think>") ? tok.token_to_id("<tool_call>") : -1;
-    }
+    // Read from the final prompt ids, so chat, completions, Messages, Responses and tool continuations agree.
+    p.prompt_reasoning = tok.prompt_reasoning(cfg.model_family, greq.prompt_ids,
+                                              is_chat ? tok.chat_tool_choice_prefill(cfg.model_family, p.chat_opt) : "");
+    const PromptReasoning prompt_reasoning = p.prompt_reasoning;
+    const Tokenizer::ReasoningSplitter rsplit(cfg.model_family, prompt_reasoning);
+    greq.thinking_close_id = rsplit.end_tag().empty() ? -1 : tok.token_to_id(rsplit.end_tag());
+    // Tool requests: a tool call that starts before </think> also ends the reasoning block (#48).
+    greq.thinking_tool_call_id =
+        (p.tools_enabled && rsplit.start_tag() == "<think>") ? tok.token_to_id("<tool_call>") : -1;
+    if (!request_thinking_budget(tok, cfg.model_family, prompt_reasoning, req_think_budget, cfg.thinking_budget_enforced,
+                                 greq.thinking_budget, e.message, greq.thinking_tool_call_id)) return false;
     if (vocab_cache) {
-        const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
         const bool starts_in_thinking = prompt_reasoning == PromptReasoning::Open;
-        Tokenizer::ReasoningSplitter rsplit(cfg.model_family, prompt_reasoning);
         try {
             const auto format = xe2::parse_response_format(jbody);
             if (format.grammar) {
@@ -1656,11 +1697,8 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     GenResult r;
     const bool is_chat = p.is_chat;
     const bool tools_enabled = p.tools_enabled;
-    // Open: generation starts inside a reasoning block. Closed: the prompt already closed it (thinking off).
-    const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
-
     Tokenizer::StreamDecoder sdec(tok, /*skip_special=*/false);
-    Tokenizer::ReasoningSplitter rsplit(cfg.model_family, prompt_reasoning);
+    Tokenizer::ReasoningSplitter rsplit(cfg.model_family, p.prompt_reasoning);
     rsplit.set_tool_call_token(p.greq.thinking_tool_call_id);
     StopStringFilter stop_filter(p.greq.stop_strings);
     const bool gemma = (cfg.model_family == "gemma4");
@@ -1836,11 +1874,19 @@ bool is_loopback_host(const std::string& host) {
     return host == "127.0.0.1" || host == "localhost" || host.rfind("127.", 0) == 0;
 }
 
+// "/v1/sessions/{id}/branches" with a non-empty id that contains no '/'.
+bool is_session_branches_path(const std::string& path) {
+    constexpr std::string_view head = "/v1/sessions/", tail = "/branches";
+    if (path.size() <= head.size() + tail.size() || !path.starts_with(head) || !path.ends_with(tail)) return false;
+    const std::string_view id = std::string_view(path).substr(head.size(), path.size() - head.size() - tail.size());
+    return id.find('/') == std::string_view::npos;
+}
+
 std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer& tok) {
     ChatTemplateOptions think_opt;
     think_opt.enable_thinking = true;
     think_opt.effort = ThinkEffort::High;
-    const bool reasoning = tok.chat_prompt_reasoning(cfg.model_family, think_opt) == PromptReasoning::Open;
+    const bool reasoning = default_prompt_reasoning(tok, cfg.model_family, think_opt) == PromptReasoning::Open;
     const bool tools = family_supports_tools(cfg.model_family, tok);
     char idle[32];
     std::snprintf(idle, sizeof(idle), "%.0f", cfg.idle_exit_seconds > 0 ? cfg.idle_exit_seconds : 0.0);
@@ -1849,6 +1895,7 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
         : (is_qwen4 ? "[\"off\",\"low\",\"high\",\"xhigh\"]" : "[\"off\",\"high\"]");
     const ThinkEffort eff_def = (!reasoning || !cfg.default_thinking) ? ThinkEffort::Off : cfg.default_reasoning_effort;
     return std::string("{\"object\":\"capabilities\"") +
+           ",\"schema_version\":" + std::to_string(XE_SERVE_CAPABILITIES_SCHEMA) +
            ",\"protocols\":[\"chat\",\"completions\",\"messages\",\"responses\"]" +
            ",\"endpoints\":[\"/v1/chat/completions\",\"/v1/completions\",\"/v1/messages\",\"/v1/messages/count_tokens\","
            "\"/v1/responses\",\"/v1/models\",\"/v1/capabilities\",\"/health\",\"/metrics\",\"/tokenize\",\"/detokenize\"]" +
@@ -1871,7 +1918,14 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"drafter\":" + json_escape(cfg.drafter.empty() ? "none" : cfg.drafter) +
            ",\"auth\":" + (cfg.api_key.empty() ? "false" : "true") +
            ",\"idle_exit_seconds\":" + idle +
-           ",\"version\":" + json_escape(cfg.version) + "}";
+           ",\"version\":" + json_escape(cfg.version) +
+           ",\"api_version\":\"" XE_SERVE_API_VERSION "\"" +
+           ",\"responses_stability\":\"beta\"" +
+           ",\"exact\":true" +      // non-streaming generations carry X-Xe-Exact
+           ",\"sessions\":false" +  // POST /v1/sessions/{id}/branches answers 501 until COW branching ships
+           ",\"kernel_pack\":{\"version\":\"" XE_SERVE_KERNEL_PACK_VERSION "\",\"schema\":" +
+           std::to_string(XE_SERVE_KERNEL_PACK_SCHEMA) + ",\"sha256\":\"" XE_SERVE_KERNEL_PACK_SHA256 "\"}" +
+           ",\"build\":{\"version\":\"" XE_SERVE_VERSION "\",\"commit\":\"" XE_SERVE_BUILD_COMMIT "\"}}";
 }
 
 } // namespace
@@ -1880,6 +1934,7 @@ int run_openai_http_server(
     const HttpServerConfig& cfg,
     const Tokenizer& tok,
     GenerateFn generate_fn) {
+    check_default_thinking_budget(cfg, tok);
     g_stop_server.store(0, std::memory_order_relaxed);
     ::signal(SIGPIPE, SIG_IGN);
     ::signal(SIGINT, handle_signal);
@@ -1946,12 +2001,24 @@ int run_openai_http_server(
     auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
                                                               cfg.kv_pool_exhausted);
     xe2::GpuRequestGate gpu_gate;
+    const auto& history_limits = cfg.response_history;
+    xe2::responses::ResponseHistory response_history(history_limits);
+    xe2::responses::HistoryAdmission response_admission(history_limits.in_flight_bytes);
+    const size_t workers = (size_t)std::max(8, cfg.max_concurrent * 4);
+    std::cout << "[responses] history=" << (history_limits.enabled() ? "on" : "off")
+              << " bytes=" << history_limits.bytes << " count=" << history_limits.responses
+              << " expanded_bytes=" << history_limits.expanded_bytes
+              << " in_flight_bytes=" << history_limits.in_flight_bytes
+              << " ttl=" << (history_limits.ttl.count() ? std::to_string(history_limits.ttl.count()) + "s" : "off")
+              << " store_default=false http_workers=" << workers
+              << " vision_cache_bytes=" << (cfg.vision_image_cache_stats ? cfg.vision_image_cache_bytes : 0)
+              << '\n' << std::flush;
     std::mutex conn_mu;
     int active_conns = 0;
     // Last time a non-health request finished (guarded by conn_mu); drives --idle-exit.
     auto last_activity = std::chrono::steady_clock::now();
 
-    auto handle_request = [&](int cfd, const HttpRequest& req, bool keep_alive, bool& reused) {
+    auto handle_request = [&](int cfd, HttpRequest& req, bool keep_alive, bool& reused) {
         struct ActivityGuard {
             std::mutex& mu;
             int& count;
@@ -2052,7 +2119,11 @@ int run_openai_http_server(
             }
 
             if (req.method == "GET" && req.path == "/metrics") {
-                reused = send_http_body(cfd, 200, "OK", metrics->prometheus(), cfg.cors_origin,
+                const auto images = cfg.vision_image_cache_stats
+                    ? cfg.vision_image_cache_stats() : xe2::Qwen4ImageCache::Stats{};
+                reused = send_http_body(cfd, 200, "OK",
+                    metrics->prometheus(response_history.stats(), images,
+                                        response_admission.used_bytes(), response_admission.rejected()), cfg.cors_origin,
                                         "text/plain; version=0.0.4; charset=utf-8", keep_alive) && keep_alive;
                 return;
             }
@@ -2391,7 +2462,7 @@ int run_openai_http_server(
                                "\"timings\":" + build_timings_json(stats) + "}";
                     }
                     reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive,
-                                            build_cache_headers(stats)) && keep_alive;
+                                            build_generation_headers(stats, prep.greq.sampling)) && keep_alive;
                 }
                 return;
             }
@@ -2553,7 +2624,7 @@ int run_openai_http_server(
                     send_str(cfd, asm_msg.finish(stop_reason, stop_seq, usage));
                 } else {
                     reused = send_http_json(cfd, 200, "OK", asm_msg.message_json(stop_reason, stop_seq, usage),
-                                            cfg.cors_origin, keep_alive, build_cache_headers(gen.stats)) && keep_alive;
+                                            cfg.cors_origin, keep_alive, build_generation_headers(gen.stats, prep.greq.sampling)) && keep_alive;
                 }
                 return;
             }
@@ -2567,13 +2638,48 @@ int run_openai_http_server(
                     send_openai_error(cfd, 400, std::string("Invalid JSON: ") + e.what(), "invalid_request_error", "", cfg.cors_origin);
                     return;
                 }
+                std::string{}.swap(req.body);
+                // Keep the reservation until history and prepared input are destroyed.
+                std::optional<xe2::responses::HistoryAdmission::Lease> history_lease;
+                xe2::responses::ResponseHistory::Request history;
+                using HistoryError = xe2::responses::ResponseHistory::Error;
+                switch (response_history.resolve(jbody, history)) {
+                    case HistoryError::None:
+                        break;
+                    case HistoryError::UnknownResponse:
+                        send_openai_error(cfd, 404, "Previous response is no longer available.",
+                                          "invalid_request_error", "previous_response_not_found", cfg.cors_origin);
+                        return;
+                    case HistoryError::TooLarge:
+                        send_openai_error(cfd, 413, "Expanded Responses input exceeds the server's memory limit.",
+                                          "invalid_request_error", "request_too_large", cfg.cors_origin);
+                        return;
+                    case HistoryError::InvalidInput:
+                        send_openai_error(cfd, 400, "Invalid input, store, or previous_response_id.",
+                                          "invalid_request_error", "", cfg.cors_origin);
+                        return;
+                }
+                if (history.workspace_bytes) {
+                    history_lease.emplace(response_admission, history.workspace_bytes);
+                    if (!*history_lease) {
+                        send_openai_error(cfd, 503, "Responses history preparation budget is busy.",
+                                          "server_error", "response_history_busy", cfg.cors_origin);
+                        return;
+                    }
+                }
                 JsonVal chat_body;
                 std::string terr;
                 std::vector<std::string> warnings;
                 std::set<std::string> custom_tools;
-                if (!xe2::responses::translate_request(jbody, chat_body, terr, warnings, custom_tools, cfg.vision)) {
+                if (!xe2::responses::translate_request(jbody, chat_body, terr, warnings, custom_tools,
+                                                       cfg.vision, history.input_segments())) {
                     send_openai_error(cfd, 400, terr, "invalid_request_error", "", cfg.cors_origin);
                     return;
+                }
+                jbody = {};
+                if (!history.store) {
+                    history.previous.reset();
+                    std::vector<JsonVal>{}.swap(history.items);
                 }
                 log_warnings("responses", warnings);
                 PreparedChat prep;
@@ -2591,9 +2697,11 @@ int run_openai_http_server(
                     }
                     return;
                 }
+                chat_body = {};
                 const bool stream = prep.stream;
-                xe2::responses::ResponseAssembler asm_resp(xe2::proto::make_id("resp_"), cfg.model_id,
+                xe2::responses::ResponseAssembler asm_resp(random_response_id(), cfg.model_id,
                                                            (long long)std::time(nullptr), custom_tools);
+                asm_resp.history(history.previous_id, history.store);
 
                 auto metric_request = std::make_shared<xe2::HttpMetricsRegistry::Request>(metrics);
                 prep.greq.on_start = [metric_request] { metric_request->start(); };
@@ -2708,13 +2816,26 @@ int run_openai_http_server(
                         (int)tok.encode(gen.full_reasoning, /*add_bos=*/false, /*allow_special=*/false).size());
                 }
                 const bool truncated = (gen.stats.finish_reason == "length");
+                const std::string timings = build_timings_json(gen.stats);
+                const std::string final_items = asm_resp.finish_items();
+                asm_resp.stored(response_history.remember(asm_resp.id(), std::move(history), asm_resp.output_items()));
                 if (stream) {
-                    send_str(cfd, asm_resp.finish(usage, truncated));
+                    send_str(cfd, final_items + asm_resp.finish(usage, truncated, timings));
                 } else {
-                    reused = send_http_json(cfd, 200, "OK",
-                                            asm_resp.response_json(truncated ? "incomplete" : "completed", &usage, truncated),
-                                            cfg.cors_origin, keep_alive) && keep_alive;
+                    const std::string json = asm_resp.response_json(
+                        truncated ? "incomplete" : "completed", &usage, truncated, timings);
+                    reused = send_http_json(cfd, 200, "OK", json,
+                                            cfg.cors_origin, keep_alive,
+                                            build_generation_headers(gen.stats, prep.greq.sampling)) && keep_alive;
                 }
+                return;
+            }
+
+            // Reserved v1 route for copy-on-write session branching. Fails closed until the engine has
+            // a COW KV pool; /v1/capabilities reports "sessions":false meanwhile.
+            if (req.method == "POST" && is_session_branches_path(req.path)) {
+                send_openai_error(cfd, 501, "Session branching is not available in this build",
+                                  "not_implemented_error", "branches_unavailable", cfg.cors_origin);
                 return;
             }
 
@@ -2739,7 +2860,6 @@ int run_openai_http_server(
         }, cfg.keep_alive_idle_seconds);
     };
 
-    const size_t workers = (size_t)std::max(8, cfg.max_concurrent * 4);
     std::unique_ptr<xe2::HttpWorkerPool> pool;
     try {
         pool = std::make_unique<xe2::HttpWorkerPool>(workers, workers, handle_client);
@@ -2749,7 +2869,15 @@ int run_openai_http_server(
         return 1;
     }
 
+    auto next_history_expiry = xe2::responses::ResponseHistory::Clock::now();
     while (!stop_requested()) {
+        if (history_limits.enabled() && history_limits.ttl.count()) {
+            const auto now = xe2::responses::ResponseHistory::Clock::now();
+            if (now >= next_history_expiry) {
+                response_history.stats(now);
+                next_history_expiry = now + std::chrono::seconds(1);
+            }
+        }
         if (cfg.idle_exit_seconds > 0) {
             std::lock_guard<std::mutex> lk(conn_mu);
             const double idle_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - last_activity).count();

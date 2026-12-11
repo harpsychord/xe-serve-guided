@@ -26,6 +26,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -74,7 +75,8 @@ struct MoeColdRow {
 class MoeHostTier {
 public:
     MoeHostTier(int n_keys, int n_slots)
-        : slot_of_key_(n_keys, -1), key_of_slot_(n_slots, -1), prev_(n_slots, -1), next_(n_slots, -1), pin_(n_slots, 0) {
+        : slot_of_key_(n_keys, -1), key_of_slot_(n_slots, -1), prev_(n_slots, -1), next_(n_slots, -1),
+          pin_(n_slots, 0), hold_(n_slots, 0) {
         if (n_keys <= 0 || n_slots <= 0) throw std::invalid_argument("MoeHostTier: needs keys and slots");
         for (int s = 0; s < n_slots; ++s) push_tail(s);
     }
@@ -84,6 +86,7 @@ public:
         std::fill(prev_.begin(), prev_.end(), -1);
         std::fill(next_.begin(), next_.end(), -1);
         std::fill(pin_.begin(), pin_.end(), 0);
+        std::fill(hold_.begin(), hold_.end(), 0);
         resident_ = 0;
         head_ = tail_ = -1;
         for (int s = 0; s < slots(); ++s) push_tail(s);
@@ -93,10 +96,17 @@ public:
     int key_of(int slot) const { return key_of_slot_.at(slot); }
     void touch(int slot) { unlink(slot); push_tail(slot); }
     void pin(int slot, uint64_t epoch) { pin_.at(slot) = epoch; }
-    // Oldest slot not pinned by `epoch`; its previous key is unmapped. -1 when every slot is pinned.
+    void acquire_hold(int slot) { ++hold_.at(slot); }
+    void release_hold(int slot) {
+        uint32_t& h = hold_.at(slot);
+        if (h == 0) throw std::logic_error("MoeHostTier::release_hold: hold underflow");
+        --h;
+    }
+    uint32_t hold_count(int slot) const { return hold_.at(slot); }
+    // Oldest slot not pinned by `epoch` and not externally held; its previous key is unmapped. -1 when every slot is pinned/held.
     int take_victim(uint64_t epoch) {
         for (int s = head_; s >= 0; s = next_[s]) {
-            if (pin_[s] == epoch) continue;
+            if (pin_[s] == epoch || hold_[s] > 0) continue;
             if (key_of_slot_[s] >= 0) { slot_of_key_[key_of_slot_[s]] = -1; key_of_slot_[s] = -1; --resident_; }
             return s;
         }
@@ -139,6 +149,7 @@ public:
 private:
     std::vector<int> slot_of_key_, key_of_slot_, prev_, next_;
     std::vector<uint64_t> pin_;
+    std::vector<uint32_t> hold_;
     int resident_ = 0;
     int head_ = -1, tail_ = -1;
     void unlink(int s) {
@@ -570,6 +581,26 @@ public:
         epoch_ = 0;
     }
 
+    // Pins a resident Tier-2 host slot for asynchronous CPU cold-expert reads so concurrent
+    // prepare_decode() calls cannot evict it until release_tier2_hold(out_slot) is called.
+    // Returns false (without mutating Tier-2) when (layer, expert) is not resident in Tier-2.
+    bool try_acquire_tier2(int layer, int expert, const uint8_t** out, int& out_slot) {
+        const int s = host_.lookup(layer * E_ + expert);
+        if (s < 0) {
+            out_slot = -1;
+            return false;
+        }
+        host_.touch(s);
+        host_.acquire_hold(s);
+        fill_out(layer, expert, slot_base(s), out);
+        out_slot = s;
+        return true;
+    }
+
+    void release_tier2_hold(int slot) {
+        if (slot >= 0) host_.release_hold(slot);
+    }
+
     // Decode prepare: tier-2 hits are valid immediately (`ready[i] = 1`); misses take unpinned victims and their jobs
     // are ready to run as one slice or expert-by-expert. Pinned slots are never victims, so copies queued next stay valid.
     void prepare_decode(int layer, const int* experts, int n, const uint8_t** out, MoeIoPlan& io) {
@@ -668,6 +699,42 @@ public:
         }
     }
 
+    // Async pre-staging from a hot-expert ranking: queues tier-3 reads of `keys` (layer * E + expert, hottest first) into
+    // free tier-2 slots, skipping keys already in tier 2, until no slot is free. The hottest key lands at the LRU tail.
+    // Tier 2 maps the slots at once, so the caller must finish_io() before anything reads tier 2 (the engine finishes
+    // before its first forward call). `io` must outlive the reads. Returns the experts queued.
+    size_t start_prestage(std::span<const int32_t> keys, MoeIoPlan& io) {
+        if (io_pending_) throw std::logic_error("MoeTierStore::start_prestage: tier-3 I/O already pending");
+        io.clear();
+        std::vector<int32_t> pick;
+        const int64_t n_keys = (int64_t)E_ * (int64_t)cold_.size();
+        for (int32_t key : keys) {
+            if ((int)pick.size() >= host_.free_count()) break;
+            if (key < 0 || key >= n_keys) throw std::invalid_argument("MoeTierStore::start_prestage: key " + std::to_string(key) + " out of range");
+            if (host_.lookup(key) < 0) pick.push_back(key);
+        }
+        try {
+            for (size_t i = pick.size(); i-- > 0;) {
+                const int s = host_.take_free();
+                if (s < 0) throw std::logic_error("MoeTierStore::start_prestage: free slot count disagrees with the free list");
+                io.host_mutated = true;
+                io.job_begin.push_back(io.jobs.size());
+                add_jobs(io.jobs, pick[i] / E_, pick[i] % E_, slot_base(s));
+                io.job_end.push_back(io.jobs.size());
+                io.ready.push_back(0);
+                host_.assign(s, pick[i]);
+                ++io.n_t3;
+            }
+            start_io_slice(io, 0, (int)io.ready.size(), pst_);
+        } catch (...) {
+            if (io.host_mutated) { host_.reset(); epoch_ = 0; }
+            io.clear();
+            throw;
+        }
+        return pick.size();
+    }
+    const MoeTierStats& stats_prestage() const { return pst_; }
+
     bool start_decode_io(const MoeIoPlan& io, int first, int last) { return start_io_slice(io, first, last, dec_); }
     bool start_prefill_io(const MoeIoPlan& io, int first, int last) { return start_io_slice(io, first, last, pre_); }
     void finish_io() {
@@ -747,7 +814,7 @@ private:
     MoeIoMode mode_ = MoeIoMode::Buffered;
     std::string note_;
     uint64_t epoch_ = 0;
-    MoeTierStats dec_, pre_;
+    MoeTierStats dec_, pre_, pst_;   // decode, prefill, hot-profile pre-staging
     bool io_pending_ = false;
     MoeTierStats* pending_st_ = nullptr;
     size_t pending_experts_ = 0, pending_bytes_ = 0;

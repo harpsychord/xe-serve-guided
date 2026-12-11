@@ -78,6 +78,7 @@ Every request check that can fail (grammar compile, tool schema, `max_tokens`, p
 
 ### D. Added
 
+- **Stateful Responses.** Builds with this feature retain opted-in turns in memory and accept delta requests with `previous_response_id`. The client opts in with `store: true`. See the [README](../README.md#stateful-responses) for the API behavior and the [CLI reference](CLI-REFERENCE.md#stateful-responses) for retention, workspace, and vision-cache limits.
 - **`--vision-residency vram|ram`** (issue `#81`, `@pamidur`). `ram` keeps the 851.8 MiB of Qwen4 ViT weights in host RAM and streams one group at a time through a 58.5 MiB VRAM arena while an image encodes. `vram` stays the default. Measured on `1× B70` (`XeBit4.9`, `--max-seq 32768`, one 416×288 image, 2 runs): same output tokens (`ndiff = 0`), 795 MiB more free VRAM, about +72 ms per image that reaches the encoder.
 - **Runtime PEFT LoRA on `lm_head`** (issue `#82`, `@vogeligor-oss`). `--lora` now accepts `lm_head.lora_{A,B}`. The delta runs in FP32 logits space after the unchanged head. Without an `lm_head` adapter, the launched kernels are the same as before.
 - **llama-swap-compatible `timings` fields** (PR `#75`, `@celendis`): `cache_n`, `draft_n`, `draft_n_accepted`, `draft_rounds`. `prompt_n` now counts processed tokens (`prompt_tokens - cached_tokens`), so `prompt_n + cache_n == prompt_tokens`.
@@ -134,7 +135,7 @@ The default models, context windows and recommended flags are unchanged. Every f
 | `1× B65 / B70` | Added exact-row aggregate decode: `563.3 tok/s` at `C=32`, `579.6` at `C=16` (`ndiff = 0`) | `v0.13.0`, native `1× B70`, `XeBit4.9`, 256 tok/request, median of 14 / 6 |
 | `1× B70` | `C=32` `688.3 tok/s` stays struck through as retracted | `v0.10.0`, non-exact kernels |
 | `1× B70` | `C=2` DFlash-2 `438.4 tok/s` marked as measured on the pre-`v0.13.0` 16-row verify kernels | `v0.10.0`, not re-measured |
-| `1× B65` | `C=4` MTP `273.5 tok/s` marked the same way | `v0.9.0`, issue `#55`, not re-measured |
+| `1× B65` | `C=4` MTP `273.5 tok/s`, eight-row verify limit | `v0.9.0`, issue `#55`. See the hardware guide for the subsequent native `v0.13.0` run. |
 | All other rows | No change; each figure keeps its original version and receipt | B570, B580, B50, B60 and 2-card figures were not re-measured on `v0.13.0` |
 
 Full table: [`AGENTS.md`](../AGENTS.md), [`README.md`](../README.md), [`HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md).
@@ -145,10 +146,12 @@ Full table: [`AGENTS.md`](../AGENTS.md), [`README.md`](../README.md), [`HARDWARE
 
 - Rebuild or re-fetch the kernel pack. A `v0.12.0` pack is refused.
 - Scripts that set `XE_*` variables to values other than the accepted spellings will stop at startup. Fix the value rather than unsetting the check.
-- Batched speculative figures published before `v0.13.0` (`C=2` DFlash-2 at `K=7`, `C>=3` MTP at `K=3`) ran 9–16 verify rows on the old kernels. They were not re-measured on `v0.13.0`.
+- Older speculative measurements that used 9–16 verify rows ran on the pre-`v0.13.0` kernels. Stock v0.9.0 native MTP had an eight-row cap, including the B65 `C=4` result with `K=3` configured. The hardware guide lists the version for each measurement.
 - Greedy speculative decoding and batched decode are expected to match serial greedy exactly (`ndiff = 0`).
 
 ## 7. Not Tested in This Release
+
+After release, the native B65 follow-up measured `C=4` MTP throughput and checked HTTP output parity. See the [hardware guide](HARDWARE-SETUP-GUIDE.md) for the results.
 
 - No native B570, B580, B50, B60 or B65 run of `v0.13.0`. Card figures in the Quick Card Picker keep the version and receipt they were measured on.
 - The cost of the exact 9–16-row verify on DFlash-2 `C=2` and MTP `C=4` throughput was not measured.

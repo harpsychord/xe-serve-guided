@@ -4,14 +4,22 @@
 Single binary · zero Python runtime · zero PyTorch · Docker optional · OpenAI-compatible HTTP/SSE server · 3.6–9 s warm NVMe model load.
 
 <p align="center">
-  <img src="docs/assets/xe-serve-hero-benchmarks.png" alt="xe-serve v0.2.0 single Intel Arc Pro B70 benchmarks across Qwen3.8-27B, Gemma-4-26B-A4B, Inkling-2-Mini, and Nanbeige4.3-33B" width="100%">
+  <img src="assets/v014-release-overview.png" alt="xe-serve v0.14.0 release highlights on 1x Intel Arc Pro B70 (100% real model-card sampling)" width="100%">
+</p>
+
+<p align="center">
+  <img src="assets/v014-context-scaling-curve.png" alt="xe-serve v0.14.0 full context-depth scaling curve (4K to 505K live on 1x Arc Pro B70: Qwen4-35B and 180B Flash-Next under real sampling)" width="100%">
+</p>
+
+<p align="center">
+  <img src="assets/v014-cards-and-quality.png" alt="xe-serve v0.14.0 Battlemage card picker (native vs VRAM-cap sim) and KV/weight quality trade-offs" width="100%">
 </p>
 
 ---
 
 ## Quick Start (3 Commands)
 
-**Requirements:** Linux with Intel GPU compute runtime (`intel-level-zero-gpu` / `libze-dev`), `cmake >= 3.20`, and `g++` (C++20). `./install.sh` compiles all 25 Xe2 kernel modules locally with `ocloc` + `python3` (0-spill verified) or automatically downloads the SHA-256-verified prebuilt kernel pack (`bmg_g21`, `bmg_g31`, and portable `.spv`) from the GitHub Release.
+**Requirements:** Linux with Intel GPU compute runtime (`intel-level-zero-gpu` / `libze-dev`), `cmake >= 3.20`, and `g++` (C++20). `./install.sh` compiles all 26 required Xe2 kernel modules (78 files) locally with `ocloc` + `python3` (0-spill verified) or automatically downloads the SHA-256-verified prebuilt kernel pack (`bmg_g21`, `bmg_g31`, and portable `.spv`) from the GitHub Release.
 
 ```bash
 # 1. Clone and build (checks dependencies, prepares kernels, builds Release binary, checks GPUs)
@@ -43,13 +51,13 @@ Or run a quick single-turn CLI chat without starting a server:
 
 ---
 
-> **Receipt key & archive boundary:** This file is an archival benchmark ledger, not a current-release matrix. Tags below use `xe-serve vX.Y.Z @ hardware`; external incumbent numbers are cookbook controls, not xe-serve measurements. `v0.6.0`-through-`v0.12.0` per-card receipts are maintained in [`HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md) instead of being backfilled here without the original benchmark shapes.
+> **Receipt key & archive boundary:** This file is an archival benchmark ledger, not a current-release matrix. Tags below use `xe-serve vX.Y.Z @ hardware`; external incumbent numbers are cookbook controls, not xe-serve measurements. `v0.6.0`-through-`v0.14.0` per-card receipts are maintained in [`HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md) and [`AGENT-UPGRADE-v0.14.0.md`](AGENT-UPGRADE-v0.14.0.md) instead of being backfilled here without the original benchmark shapes. To measure before/after real-sampling performance on your own GPU, run `python3 tools/xe_release_bench.py`.
 
 ---
 
 ## `v0.5.0` Quiet-Host `n=3` Verified Matrix (`Qwen4-35B-A3B` 4-Tier + `Looped T=3`)
 
-> These numbers were measured on `v0.5.0`. **Upgrading?** See [`docs/AGENT-UPGRADE-v0.13.0.md`](AGENT-UPGRADE-v0.13.0.md). Newer native per-card receipts are in [`docs/HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md). For GPU fit & context limits across `B570 → 2× B70`, see [`docs/QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md).
+> These numbers were measured on `v0.5.0`. **Upgrading?** See [`docs/AGENT-UPGRADE-v0.14.0.md`](AGENT-UPGRADE-v0.14.0.md). Newer native per-card receipts are in [`docs/HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md). For GPU fit & context limits across `B570 → 2× B70`, see [`docs/QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md).
 
 ### Benchmark Shape (Exact)
 - **Hardware:** `1×` or `2× Intel Arc Pro B70` (`bmg_g31`, 32 GB, 230 W), quiet host.
@@ -72,7 +80,7 @@ Or run a quick single-turn CLI chat without starting a server:
 | **`XeBit8.6`** (`2× B70 TP=2`) | `32.22` (`17.84 GiB/GPU`) | `7,943.1` (`0.17%`) | `7,253.2` (`0.02%`) | `134.40` (`2.28%`) | `121.43` (`2.56%`) | `218.20` (`3.02%`) | `183.62` (`0.56%`) | `96/96 ndiff=0` |
 | **`Looped T=3`** (`XeBit4.9`, `1× B70`) | `+0.2 GiB + 16.5 KiB/tok`* | `695.7` (`0.03%`, 54-tok) | — | `60.19` (`2.72%`) | — | **`123.90`** (`2.36%`) | — | `ndiff=0` |
 
-*\*`Looped T=3` (`sliderforthewin/Looped-Qwen4-35B-A3B`, experimental third-party add-on) adds `+0.2 GiB weights/buffers + 16.5 KiB/tok` KV on `TP=1` (`+2.27 GiB` at `128K`). DFlash-2 (`RadixArk/Qwen4-35B-A3B-Dflash2`) is an optional third-party add-on with no upstream license file and is not bundled with `xe-serve`.*
+*\*`Looped T=3` (`sliderforthewin/Looped-Qwen4-35B-A3B`, experimental third-party add-on) adds `+0.2 GiB weights/buffers + 16.5 KiB/tok` KV on `TP=1` (`+2.27 GiB` at `128K`). DFlash-2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, Apache-2.0) is an optional third-party add-on and is not bundled with `xe-serve`.*
 
 ### Runtime-Faithful 4-Tier Quality (`v0.5.0` W8A16-HC + W8A16 `lm_head` Default)
 
@@ -257,7 +265,7 @@ All `xe-serve v0.2.0` rates below were measured live on **1× Intel Arc Pro B70 
 XeBit (`XeBit4`, `XeBit3.6m`, `XeBit3`) is a family of **Hadamard-rotated, group-size-16 (`G16`)** weight formats packed specifically for Intel Xe2 2D block reads and XMX DPAS instructions. Instead of dequantizing weights into a temporary BF16 buffer in VRAM, `xe-serve` unpacks weights directly inside registers via bit-exact SWAR arithmetic and feeds them straight into XMX systolic arrays.
 
 <p align="center">
-  <img src="docs/assets/xebit-tiers-and-gpus.png" alt="XeBit4 vs XeBit3.6m vs XeBit3 quantization tiers and Intel Arc Pro B50, B60, B65, B70 compatibility guide" width="100%">
+  <img src="assets/v014-cards-and-quality.png" alt="xe-serve v0.14.0 Battlemage cards, VRAM reductions, and KV/weight quality trade-offs" width="100%">
 </p>
 
 ### Tier Comparison (`Qwen3.8-27B`, 64-layer true-causal evaluation vs BF16)

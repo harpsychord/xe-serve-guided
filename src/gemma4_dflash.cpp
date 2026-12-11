@@ -2,6 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 #include "gemma4_dflash.hpp"
+#include "draft_head_blocks.hpp"
+#include "env_num.hpp"
 #include "json_mini.hpp"
 #include "safetensors.hpp"
 
@@ -64,7 +66,26 @@ float bf16_round(float f) {
     return f;
 }
 
+bool g4df_env_switch(const char* name) {
+    const char* e = std::getenv(name);
+    if (!e || e[0] == '\0') return false;
+    const std::string v(e);
+    if (v == "0") return false;
+    if (v == "1") return true;
+    g4df_fail(std::string(name) + " must be 0 or 1 (got '" + v + "')");
+}
+
 } // namespace
+
+Gemma4DFlashDrafter::~Gemma4DFlashDrafter() {
+    for (auto& cl : graph_ingest_) {
+        if (cl) { l0_.destroy_recorded(cl); cl = nullptr; }
+    }
+    for (auto& kv : graph_propose_) {
+        if (kv.second) { l0_.destroy_recorded(kv.second); kv.second = nullptr; }
+    }
+    graph_propose_.clear();
+}
 
 Gemma4DFlashDrafter::Gemma4DFlashDrafter(Gemma4Engine& target, const std::string& kernel_dir,
                                          const std::string& draft_dir)
@@ -74,7 +95,20 @@ Gemma4DFlashDrafter::Gemma4DFlashDrafter(Gemma4Engine& target, const std::string
         g4df_fail("the drafter needs a dense Gemma-4 target (got " + gemma4_model_label(target_.cfg_) + ")");
     }
     load_config(draft_dir);
-    load_kernels(kernel_dir);
+    const DspineEnv ds_env = dspine_env();
+    b16_ = ds_env.b16;
+    kv_i8_ = ds_env.kv_i8;
+    m16_proj_ = dspine_m16_proj_enabled();
+    use_graph_ = !g4df_env_switch("XE_DFLASH_NO_GRAPH") && !g4df_env_switch("XE_NO_GRAPH");
+    if (const char* e = std::getenv("XE_G4DF_NO_XMX_ATTN")) {
+        const std::string v(e);
+        if (v.empty() || v == "0") use_xmx_attn_ = true;
+        else if (v == "1") use_xmx_attn_ = false;
+        else g4df_fail("XE_G4DF_NO_XMX_ATTN must be 0 or 1 (got '" + v + "')");
+    }
+    if (kv_i8_ && !use_xmx_attn_) {
+        g4df_fail("XE_DF_KV_INT8=1 requires XMX block attention (cannot combine with XE_G4DF_NO_XMX_ATTN=1)");
+    }
     if (const char* e = std::getenv("XE_G4DF_BLOCK")) {
         const std::string v(e);
         const bool digits = !v.empty() && v.size() <= 2 && std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; });
@@ -83,9 +117,26 @@ Gemma4DFlashDrafter::Gemma4DFlashDrafter(Gemma4Engine& target, const std::string
             g4df_fail("XE_G4DF_BLOCK must be 0 (anchor + K) or 2.." + std::to_string(std::min(kMaxBlock, cfg_.block_size)));
         }
     }
+    if (b16_) {
+        // The draft head reads rows 1..K <= 7 (8-row target verify); the rest of the block only shapes attention.
+        const int full = std::min(kMaxBlock, cfg_.block_size);
+        if (draft_block_ != 0 && draft_block_ != full) {
+            g4df_fail("XE_DF_B16=1 drafts the full " + std::to_string(full) + "-row block, XE_G4DF_BLOCK=" +
+                      std::to_string(draft_block_) + " asks for another");
+        }
+        draft_block_ = full;
+    }
+    compact_v_ = (int)env_int("XE_G4DF_COMPACT_V", 0, 0, cfg_.vocab_size);
+    if (compact_v_ != 0 && (compact_v_ < kHeadBlockRows || compact_v_ % kHeadBlockRows != 0)) {
+        g4df_fail("XE_G4DF_COMPACT_V must be 0 or a multiple of 16 in [16, " + std::to_string(cfg_.vocab_size) +
+                  "] (got " + std::to_string(compact_v_) + ")");
+    }
+    if (compact_v_ != 0 && cfg_.hidden_size % 64 != 0) g4df_fail("XE_G4DF_COMPACT_V needs hidden_size % 64 == 0");
+    load_kernels(kernel_dir);
     const size_t vram_before = l0_.alloc_device_bytes_;
     load_weights(draft_dir);
     alloc_scratch();
+    if (compact_v_ != 0) build_compact_head();
     target_.enable_dflash_taps(cfg_.target_layer_ids);
 
     std::string taps, kinds;
@@ -96,11 +147,22 @@ Gemma4DFlashDrafter::Gemma4DFlashDrafter(Gemma4Engine& target, const std::string
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::printf("[dflash-g4] %d layers (H=%d I=%d Hq=%d Hkv=%d block=%d mask=%d attn=[%s]) taps=[%s] (output of layer L) "
-                "emb_scale=%.4f softcap=%.1f draft_block=%s proj=int8-vnni head=target-bf16 in %.1f ms | drafter VRAM %.2f GiB\n",
+                "emb_scale=%.4f softcap=%.1f draft_block=%s proj=int8-vnni head=%s replay=%s in %.1f ms | drafter VRAM %.2f GiB\n",
                 cfg_.num_layers, cfg_.hidden_size, cfg_.intermediate_size, cfg_.num_heads, cfg_.num_kv_heads,
                 cfg_.block_size, cfg_.mask_token_id, kinds.c_str(), taps.c_str(), cfg_.input_embedding_scale,
-                cfg_.final_logit_softcapping, draft_block_ ? std::to_string(draft_block_).c_str() : "1+K", ms,
+                cfg_.final_logit_softcapping, draft_block_ ? std::to_string(draft_block_).c_str() : "1+K",
+                compact_v_ ? ("compact-int8 ids [0, " + std::to_string(compact_v_) + ")").c_str() : "target-bf16",
+                use_graph_ ? "graph" : "eager", ms,
                 (l0_.alloc_device_bytes_ - vram_before) / 1073741824.0);
+    if (b16_ || kv_i8_ || !use_xmx_attn_ || !cfg_.dspine_gate_tensor.empty() || draft_block_ > kDraftSliceRows) {
+        const char* kv_mode = kv_i8_ ? "int8-xmx-m16"
+                            : (use_xmx_attn_ && (k_attn_m16_bf16_ != nullptr || k_attn_xmx_bf16_ != nullptr)
+                               ? "bf16-xmx" : "bf16-scalar");
+        std::printf("[dflash-g4] opt-in: b16=%d kv=%s dspine=%s m16_proj=%d\n", b16_ ? 1 : 0,
+                    kv_mode,
+                    cfg_.dspine_gate_tensor.empty() ? "off" : cfg_.dspine_gate_tensor.c_str(),
+                    m16_proj_ ? 1 : 0);
+    }
 }
 
 void Gemma4DFlashDrafter::load_config(const std::string& draft_dir) {
@@ -203,6 +265,7 @@ void Gemma4DFlashDrafter::load_config(const std::string& draft_dir) {
     if (cfg_.mask_token_id < 0 || cfg_.mask_token_id >= cfg_.vocab_size) g4df_fail("mask_token_id outside the vocabulary");
     if (cfg_.block_size < 2) g4df_fail("block_size must be >= 2 (anchor + at least one mask)");
     if (n_taps_ < 1) g4df_fail("target_layer_ids is empty");
+    cfg_.dspine_gate_tensor = parse_dspine_config(root, "DFlash (Gemma-4)").gate_tensor;
     for (int L : cfg_.target_layer_ids) {
         if (L < 0 || L >= tc.num_layers) g4df_fail("target layer id " + std::to_string(L) + " outside the target");
     }
@@ -215,12 +278,13 @@ void Gemma4DFlashDrafter::load_kernels(const std::string& kernel_dir) {
     mod_q4df_     = l0_.load_module(kernel_dir, "qwen4_dflash2", flags);
     mod_q4df_128_ = l0_.load_module(kernel_dir, "qwen4_dflash2_decode128", flags128);
     mod_q4_128_   = l0_.load_module(kernel_dir, "qwen4_ops_decode128", flags128);
-    k_rmsnorm_     = l0_.get_kernel(mod_df2_, "dflash2_rmsnorm_plain_bf16");
-    k_add_rmsnorm_ = l0_.get_kernel(mod_df2_, "dflash2_add_rmsnorm_plain_bf16");
-    k_embed_blk_   = l0_.get_kernel(mod_df2_, "dflash2_embed_block_bf16");
-    k_ctx_kv_      = l0_.get_kernel(mod_df2_, "dflash2_ctx_kv_norm_rope_store_bf16");
-    k_taps_gather_ = l0_.get_kernel(mod_q4df_, "q4df_taps_gather_bf16");
-    k_qkv_rope_    = l0_.get_kernel(mod_q4df_, "q4df_qkv_norm_rope_bf16");
+    k_rmsnorm_         = l0_.get_kernel(mod_df2_, "dflash2_rmsnorm_plain_bf16");
+    k_add_rmsnorm_     = l0_.get_kernel(mod_df2_, "dflash2_add_rmsnorm_plain_bf16");
+    k_ctx_kv_          = l0_.get_kernel(mod_df2_, "dflash2_ctx_kv_norm_rope_store_bf16");
+    k_taps_gather_     = l0_.get_kernel(mod_q4df_, "q4df_taps_gather_bf16");
+    k_taps_gather_dev_ = l0_.get_kernel(mod_q4df_128_, "q4df_taps_gather_dev_bf16");
+    k_ctx_kv_dev_      = l0_.get_kernel(mod_q4df_128_, "q4df_ctx_kv_norm_rope_store_dev_bf16");
+    k_qkv_rope_        = l0_.get_kernel(mod_q4df_, "q4df_qkv_norm_rope_bf16");
     k_attn_split_  = l0_.get_kernel(mod_q4df_, "q4df_block_attn_split_bf16");
     k_attn_merge_  = l0_.get_kernel(mod_q4df_, "q4df_attn_merge_bf16");
     k_i8_nosplit_  = l0_.get_kernel(mod_q4df_128_, "q4df_i8_dpas_m8_nosplit");
@@ -228,6 +292,39 @@ void Gemma4DFlashDrafter::load_kernels(const std::string& kernel_dir) {
     k_i8_ks16_     = l0_.get_kernel(mod_q4df_128_, "q4df_i8_dpas_m8_ks16");
     k_actq8_       = l0_.get_kernel(mod_q4_128_, "qwen4_actq8_rows");
     k_silu_mul_    = l0_.get_kernel(target_.mod_ops_, "silu_mul_bf16");
+    // Opt-in kernels: looked up only when used, so packs built before them still serve the default path.
+    const auto need = [](ze_kernel_handle_t k, const char* name) {
+        if (k == nullptr) g4df_fail(std::string("kernel pack lacks ") + name + ": rebuild with kernels/build_all.sh");
+    };
+    if (kv_i8_) {
+        k_attn_m16_i8_ = l0_.try_get_kernel(mod_q4df_, "q4df_block_attn_xmx_m16_i8kv");
+        need(k_attn_m16_i8_, "q4df_block_attn_xmx_m16_i8kv");
+        k_ctx_kv_dev_i8_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_ctx_kv_norm_rope_store_dev_i8");
+        need(k_ctx_kv_dev_i8_, "q4df_ctx_kv_norm_rope_store_dev_i8");
+    } else if (use_xmx_attn_) {
+        // Fail-safe lookup: older kernel packs fall back to scalar k_attn_split_ cleanly.
+        k_attn_xmx_bf16_ = l0_.try_get_kernel(mod_q4df_, "q4df_block_attn_xmx_bf16");
+        k_attn_m16_bf16_ = l0_.try_get_kernel(mod_q4df_, "q4df_block_attn_xmx_m16_bf16");
+        if (k_attn_xmx_bf16_ == nullptr && k_attn_m16_bf16_ == nullptr) {
+            use_xmx_attn_ = false;
+        }
+    }
+    if (!cfg_.dspine_gate_tensor.empty()) {
+        k_add_rmsnorm_inj_ = l0_.try_get_kernel(mod_df2_, "dflash2_add_rmsnorm_inj_bf16");
+        need(k_add_rmsnorm_inj_, "dflash2_add_rmsnorm_inj_bf16");
+    }
+    if (compact_v_ != 0) {
+        k_lmh_blk_m8_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_lm_head_inplace_m8");
+        need(k_lmh_blk_m8_, "q4df_i8_lm_head_inplace_m8");
+    }
+    if (m16_proj_ && (b16_ || draft_block_ > kDraftSliceRows || dspine_m16_proj_explicit_on())) {
+        k_i8_m16_nosplit_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_dpas_m16_nosplit");
+        need(k_i8_m16_nosplit_, "q4df_i8_dpas_m16_nosplit");
+        k_i8_m16_ks8_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_dpas_m16_ks8");
+        need(k_i8_m16_ks8_, "q4df_i8_dpas_m16_ks8");
+        k_i8_m16_ks16_ = l0_.try_get_kernel(mod_q4df_128_, "q4df_i8_dpas_m16_ks16");
+        need(k_i8_m16_ks16_, "q4df_i8_dpas_m16_ks16");
+    }
 }
 
 void Gemma4DFlashDrafter::load_weights(const std::string& draft_dir) {
@@ -238,7 +335,7 @@ void Gemma4DFlashDrafter::load_weights(const std::string& draft_dir) {
     constexpr int kRingRewindSlack = 256; // +4 MiB: preserves sliding ring across multi-turn Tier-1 live prefix rewinds
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const int cap = cfg_.is_sliding[l] ? std::min(target_.max_seq_, cfg_.sliding_window + kRingRewindSlack) : target_.max_seq_;
-        want += (size_t)cap * Hkv * D * 2 * 2;
+        want += 2 * (size_t)(draft_kv_ring_bytes(cap, (int)Hkv, (int)D, kv_i8_) + draft_kv_scale_bytes(cap, (int)Hkv, kv_i8_));
     }
     l0_.check_vram_budget(want, "DFlash (Gemma-4) drafter");
 
@@ -269,6 +366,9 @@ void Gemma4DFlashDrafter::load_weights(const std::string& draft_dir) {
         lw.gate_up = int8_rows(l0_, {&expect_bf16(st, p + "mlp.gate_proj.weight", {I, H}),
                                      &expect_bf16(st, p + "mlp.up_proj.weight", {I, H})}, H);
         lw.down = int8_rows(l0_, {&expect_bf16(st, p + "mlp.down_proj.weight", {H, I})}, I);
+        if (!cfg_.dspine_gate_tensor.empty()) {
+            lw.inj_gate = upload_bf16(l0_, expect_bf16(st, dspine_gate_name(cfg_.dspine_gate_tensor, l), {H}));
+        }
 
         lw.causal = cfg_.is_causal[l] ? 1 : 0;
         if (cfg_.is_sliding[l]) {
@@ -278,11 +378,18 @@ void Gemma4DFlashDrafter::load_weights(const std::string& draft_dir) {
             lw.window = target_.max_seq_ + 64; // every context key
             lw.ring_cap = target_.max_seq_;
         }
-        const size_t kv_bytes = (size_t)lw.ring_cap * Hkv * D * 2;
+        const size_t kv_bytes = (size_t)draft_kv_ring_bytes(lw.ring_cap, (int)Hkv, (int)D, kv_i8_);
         lw.k_cache = l0_.alloc_device(kv_bytes, 64);
         lw.v_cache = l0_.alloc_device(kv_bytes, 64);
         l0_.memset_zero(lw.k_cache, kv_bytes);
         l0_.memset_zero(lw.v_cache, kv_bytes);
+        if (kv_i8_) {
+            const size_t sc_bytes = (size_t)draft_kv_scale_bytes(lw.ring_cap, (int)Hkv, true);
+            lw.k_scale = l0_.alloc_device(sc_bytes, 64);
+            lw.v_scale = l0_.alloc_device(sc_bytes, 64);
+            l0_.memset_zero(lw.k_scale, sc_bytes);
+            l0_.memset_zero(lw.v_scale, sc_bytes);
+        }
     }
     l0_.sync();
     st.close_all();
@@ -305,6 +412,12 @@ void Gemma4DFlashDrafter::alloc_scratch() {
     d_ctx_norm_ = l0_.alloc_device(R * H * 2, 64);
     d_ctx_kv_   = l0_.alloc_device(R * 2 * Hkv * D * 2, 64);
     d_h_        = l0_.alloc_device(R * H * 2, 64);
+    if (!cfg_.dspine_gate_tensor.empty()) d_h_alt_ = l0_.alloc_device(R * H * 2, 64);
+    {
+        const size_t slices = std::max<size_t>(1, ((size_t)target_.max_batch_ + kDraftSliceRows - 1) / kDraftSliceRows);
+        d_ing_args_ = l0_.alloc_device(slices * 2 * sizeof(int), 64);
+        h_ing_args_ = static_cast<int*>(l0_.alloc_host(slices * 2 * sizeof(int), 64));
+    }
     d_norm_     = l0_.alloc_device(R * H * 2, 64);
     d_qkv_      = l0_.alloc_device(R * (Hq + 2 * Hkv) * D * 2, 64);
     d_q_        = l0_.alloc_device(R * Hq * D * 2, 64);
@@ -321,6 +434,7 @@ void Gemma4DFlashDrafter::alloc_scratch() {
     d_xi8_      = l0_.alloc_device(R * max_k, 64);
     d_xsx_      = l0_.alloc_device(R * sizeof(float), 64);
     d_anchor_   = l0_.alloc_device(64, 64);
+    d_blk_toks_ = l0_.alloc_device(R * sizeof(int), 64);
     d_logits_   = l0_.alloc_device(8 * V * sizeof(float), 64);
     d_wg_val_   = l0_.alloc_device(R * num_lm_wg_ * sizeof(float), 64);
     d_wg_idx_   = l0_.alloc_device(R * num_lm_wg_ * sizeof(int), 64);
@@ -330,15 +444,52 @@ void Gemma4DFlashDrafter::alloc_scratch() {
     d_tk_val_   = l0_.alloc_device(R * 64 * sizeof(float), 64);
     d_tk_idx_   = l0_.alloc_device(R * 64 * sizeof(int), 64);
     h_anchor_   = static_cast<int*>(l0_.alloc_host(64, 64));
+    h_blk_toks_ = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
+    for (size_t i = 0; i < R; ++i) h_blk_toks_[i] = cfg_.mask_token_id;
     h_out_tok_  = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
     h_tk_val_   = static_cast<float*>(l0_.alloc_host(R * 64 * sizeof(float), 64));
     h_tk_idx_   = static_cast<int*>(l0_.alloc_host(R * 64 * sizeof(int), 64));
 }
 
-// y[B, N] = x[B, K] W^T: row-wise INT8 activations, then XMX i8 DPAS with exact int32 sums, 8 rows per launch.
+// XE_G4DF_COMPACT_V: row-wise INT8 VNNI of the first compact_v_ rows of the tied embedding head (same rounding as
+// every other drafter INT8 weight). The BF16 rows are read back once at load time.
+void Gemma4DFlashDrafter::build_compact_head() {
+    const size_t H = (size_t)cfg_.hidden_size, N = (size_t)compact_v_;
+    l0_.check_vram_budget(N * H + N * sizeof(float) + N / kHeadBlockRows * sizeof(int32_t) + kMaxBlock * N * sizeof(float),
+                          "DFlash (Gemma-4) compact INT8 draft head");
+    std::vector<uint16_t> rows(N * H);
+    l0_.d2h(rows.data(), target_.embed_tokens_, rows.size() * sizeof(uint16_t));
+    l0_.sync();
+    head_i8_ = upload_bf16_rows_as_int8_vnni(l0_, rows.data(), compact_v_, cfg_.hidden_size);
+    const std::vector<int32_t> table = head_block_table({}, compact_v_);
+    d_head_blk_ = l0_.alloc_device(table.size() * sizeof(int32_t), 64);
+    l0_.h2d(d_head_blk_, table.data(), table.size() * sizeof(int32_t));
+    d_head_logits_ = l0_.alloc_device(kMaxBlock * N * sizeof(float), 64);
+    head_lm_wg_ = (compact_v_ + 1023) / 1024;
+    l0_.sync();
+}
+
+// y[B, N] = x[B, K] W^T: row-wise INT8 activations, then XMX i8 DPAS with exact int32 sums.
+// Uses single-pass M=9..16 kernels when B in 9..16 and XE_DF_M16_PROJ != 0, else 8-row slices.
 void Gemma4DFlashDrafter::launch_proj(void* x, const Q4Linear& w, void* y, int B) {
     const int N = w.N, K = w.K;
     l0_.launch(k_actq8_, (uint32_t)B, 1, 1, 256, 1, 1, x, d_xi8_, d_xsx_, K);
+    if (B > 8 && B <= 16 && m16_proj_) {
+        if (k_i8_m16_nosplit_ == nullptr || k_i8_m16_ks8_ == nullptr || k_i8_m16_ks16_ == nullptr) {
+            g4df_fail("kernel pack lacks q4df_i8_dpas_m16_*: rebuild with kernels/build_all.sh");
+        }
+        if (N >= 4096) {
+            l0_.launch(k_i8_m16_nosplit_, (uint32_t)((N + 127) / 128), 1, 1, 128, 1, 1,
+                       d_xi8_, d_xsx_, w.q_pack, w.d_row, y, B, N, K);
+        } else if (N >= 1024) {
+            l0_.launch(k_i8_m16_ks8_, (uint32_t)((N + 31) / 32), 1, 1, 256, 1, 1,
+                       d_xi8_, d_xsx_, w.q_pack, w.d_row, y, B, N, K);
+        } else {
+            l0_.launch(k_i8_m16_ks16_, (uint32_t)(N / 16), 1, 1, 256, 1, 1,
+                       d_xi8_, d_xsx_, w.q_pack, w.d_row, y, B, N, K);
+        }
+        return;
+    }
     for (int s = 0; s < B; s += 8) {
         const int m = std::min(8, B - s);
         void* xi = static_cast<int8_t*>(d_xi8_) + (size_t)s * K;
@@ -354,12 +505,62 @@ void Gemma4DFlashDrafter::launch_proj(void* x, const Q4Linear& w, void* y, int B
     }
 }
 
-void Gemma4DFlashDrafter::ingest_context(int pos0, int n, int r0) {
-    if (n < 1 || r0 < 0 || r0 + n > target_.max_batch_) g4df_fail("ingest_context rows out of range");
-    if (pos0 < 0 || pos0 + n > target_.max_seq_) g4df_fail("ingest_context positions out of range");
+void Gemma4DFlashDrafter::enqueue_ingest_dev(int n) {
     const int H = cfg_.hidden_size;
     const int Hkv = cfg_.num_kv_heads;
     const int tap_rows = target_.max_batch_;
+    l0_.h2d(d_ing_args_, h_ing_args_, 2 * sizeof(int));
+    l0_.launch(k_taps_gather_dev_, (uint32_t)((n_taps_ * H / 8 + 63) / 64), (uint32_t)n, 1, 64, 1, 1,
+               target_.d_tap_buf_, d_ctx_in_, d_ing_args_, H, n_taps_, tap_rows);
+    launch_proj(d_ctx_in_, fc_, d_fc_out_, n);
+    l0_.launch(k_rmsnorm_, (uint32_t)n, 1, 1, 256, 1, 1, d_fc_out_, hidden_norm_w_, d_ctx_norm_, H, cfg_.rms_norm_eps);
+    for (const auto& lw : layers_) {
+        launch_proj(d_ctx_norm_, lw.kv, d_ctx_kv_, n);
+        if (kv_i8_) {
+            l0_.launch(k_ctx_kv_dev_i8_, (uint32_t)Hkv, (uint32_t)n, 1, 64, 1, 1,
+                       d_ctx_kv_, lw.k_norm, d_inv_freq_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
+                       d_ing_args_, Hkv, lw.ring_cap, cfg_.rms_norm_eps);
+        } else {
+            l0_.launch(k_ctx_kv_dev_, (uint32_t)Hkv, (uint32_t)n, 1, 64, 1, 1,
+                       d_ctx_kv_, lw.k_norm, d_inv_freq_, lw.k_cache, lw.v_cache,
+                       d_ing_args_, Hkv, lw.ring_cap, cfg_.rms_norm_eps);
+        }
+    }
+}
+
+ze_command_list_handle_t Gemma4DFlashDrafter::get_or_record_ingest_graph(int n) {
+    ze_command_list_handle_t& cl = graph_ingest_[n];
+    if (cl != nullptr) return cl;
+    cl = l0_.begin_record();
+    enqueue_ingest_dev(n);
+    l0_.end_record(cl);
+    return cl;
+}
+
+void Gemma4DFlashDrafter::ingest_context(int pos0, int n, int r0) {
+    if (n < 1 || r0 < 0 || r0 + n > target_.max_batch_) g4df_fail("ingest_context rows out of range");
+    if (pos0 < 0 || pos0 + n > target_.max_seq_) g4df_fail("ingest_context positions out of range");
+    if (use_graph_ && !l0_.ts_enabled_ && n <= kDraftSliceRows) {
+        if (target_.imm_dirty_) { l0_.sync(); target_.imm_dirty_ = false; }
+        h_ing_args_[0] = pos0;
+        h_ing_args_[1] = r0;
+        l0_.execute_recorded(get_or_record_ingest_graph(n));
+        return;
+    }
+    const int H = cfg_.hidden_size;
+    const int Hkv = cfg_.num_kv_heads;
+    const int tap_rows = target_.max_batch_;
+    if (kv_i8_) {
+        // The INT8 store reads each slice's first position from the device. The pinned args may still feed the H2D
+        // of an earlier ingest on the immediate list: finish it before refilling them.
+        if (target_.imm_dirty_) { l0_.sync(); target_.imm_dirty_ = false; }
+        const int slices = (n + kDraftSliceRows - 1) / kDraftSliceRows;
+        for (int j = 0; j < slices; ++j) {
+            h_ing_args_[2 * j] = pos0 + j * kDraftSliceRows;
+            h_ing_args_[2 * j + 1] = 0;
+        }
+        l0_.h2d(d_ing_args_, h_ing_args_, (size_t)slices * 2 * sizeof(int));
+    }
     for (int s = 0; s < n; s += 8) {
         const int m = std::min(8, n - s);
         l0_.launch(k_taps_gather_, (uint32_t)((n_taps_ * H / 8 + 63) / 64), (uint32_t)m, 1, 64, 1, 1,
@@ -368,12 +569,137 @@ void Gemma4DFlashDrafter::ingest_context(int pos0, int n, int r0) {
         l0_.launch(k_rmsnorm_, (uint32_t)m, 1, 1, 256, 1, 1, d_fc_out_, hidden_norm_w_, d_ctx_norm_, H, cfg_.rms_norm_eps);
         for (const auto& lw : layers_) {
             launch_proj(d_ctx_norm_, lw.kv, d_ctx_kv_, m);
+            if (kv_i8_) {
+                l0_.launch(k_ctx_kv_dev_i8_, (uint32_t)Hkv, (uint32_t)m, 1, 64, 1, 1,
+                           d_ctx_kv_, lw.k_norm, d_inv_freq_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
+                           static_cast<int*>(d_ing_args_) + 2 * (s / kDraftSliceRows), Hkv, lw.ring_cap, cfg_.rms_norm_eps);
+                continue;
+            }
             l0_.launch(k_ctx_kv_, (uint32_t)Hkv, (uint32_t)m, 1, 64, 1, 1,
                        d_ctx_kv_, lw.k_norm, d_inv_freq_, lw.k_cache, lw.v_cache,
                        pos0 + s, Hkv, lw.ring_cap, cfg_.rms_norm_eps);
         }
     }
     target_.imm_dirty_ = true;
+}
+
+void Gemma4DFlashDrafter::enqueue_propose_body(int K, int q_top_k, int splits_sl, int splits_fl) {
+    const int B = std::max(1 + K, draft_block_);
+    const int H = cfg_.hidden_size;
+    const int I = cfg_.intermediate_size;
+    const int Hq = cfg_.num_heads;
+    const int Hkv = cfg_.num_kv_heads;
+    const int G = Hq / Hkv;
+    const int V = cfg_.vocab_size;
+    const float attn_scale = 1.0f / std::sqrt((float)cfg_.head_dim);
+
+    l0_.h2d(d_anchor_, h_anchor_, 2 * sizeof(int));
+    l0_.h2d(d_blk_toks_, h_blk_toks_, (size_t)B * sizeof(int));
+    l0_.launch(target_.k_embed_, (uint32_t)((H + 255) / 256), (uint32_t)B, 1, 256, 1, 1,
+               target_.embed_tokens_, d_blk_toks_, d_h_, H, cfg_.input_embedding_scale);
+    l0_.launch(k_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1, d_h_, layers_[0].input_layernorm, d_norm_, H, cfg_.rms_norm_eps);
+
+    // DSpine (dspine_config): the residual ping-pongs between d_h_ (buffer 0, the block embeddings) and d_h_alt_.
+    // Layer l reads hbuf[layer_in], writes hbuf[layer_out]; its MLP add reads the injection rows from
+    // hbuf[layer_in], which no launch of the layer writes.
+    const bool inject = !cfg_.dspine_gate_tensor.empty();
+    void* const hbuf[2] = {d_h_, d_h_alt_};
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        const auto& lw = layers_[l];
+        const DspineLayerBufs hb = dspine_layer_bufs(l);
+        launch_proj(d_norm_, lw.qkv, d_qkv_, B);
+        l0_.launch(k_qkv_rope_, (uint32_t)(Hq + Hkv), (uint32_t)B, 1, 64, 1, 1,
+                   d_qkv_, lw.q_norm, lw.k_norm, d_inv_freq_, d_q_, d_kb_, d_vb_, d_anchor_, Hq, Hkv, cfg_.rms_norm_eps);
+        const int splits = cfg_.is_sliding[l] ? splits_sl : splits_fl;
+        const bool xmx_geom_ok = use_xmx_attn_ && cfg_.head_dim == 128 &&
+                                 Hkv > 0 && Hq == Hkv * G && G >= 1 && G <= 16 && B >= 1 && B <= 16;
+        if (kv_i8_) {
+            l0_.launch(k_attn_m16_i8_, (uint32_t)(Hkv * ((G + 7) / 8)), (uint32_t)splits, 1, 256, 1, 1,
+                       d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_kb_, d_vb_, d_part_o_, d_part_ml_,
+                       d_anchor_, B, Hq, Hkv, lw.window, lw.ring_cap, lw.causal, attn_scale);
+        } else if (xmx_geom_ok && B > 8 && k_attn_m16_bf16_ != nullptr) {
+            l0_.launch(k_attn_m16_bf16_, (uint32_t)(Hkv * ((G + 7) / 8)), (uint32_t)splits, 1, 256, 1, 1,
+                       d_q_, lw.k_cache, lw.v_cache, d_kb_, d_vb_, d_part_o_, d_part_ml_, d_anchor_,
+                       B, Hq, Hkv, lw.window, lw.ring_cap, lw.causal, attn_scale);
+        } else if (xmx_geom_ok && B <= 8 && k_attn_xmx_bf16_ != nullptr) {
+            l0_.launch(k_attn_xmx_bf16_, (uint32_t)(Hkv * ((G + 7) / 8)), (uint32_t)splits, 1, 256, 1, 1,
+                       d_q_, lw.k_cache, lw.v_cache, d_kb_, d_vb_, d_part_o_, d_part_ml_, d_anchor_,
+                       B, Hq, Hkv, lw.window, lw.ring_cap, lw.causal, attn_scale);
+        } else if (xmx_geom_ok && k_attn_m16_bf16_ != nullptr) {
+            l0_.launch(k_attn_m16_bf16_, (uint32_t)(Hkv * ((G + 7) / 8)), (uint32_t)splits, 1, 256, 1, 1,
+                       d_q_, lw.k_cache, lw.v_cache, d_kb_, d_vb_, d_part_o_, d_part_ml_, d_anchor_,
+                       B, Hq, Hkv, lw.window, lw.ring_cap, lw.causal, attn_scale);
+        } else {
+            l0_.launch(k_attn_split_, (uint32_t)Hkv, (uint32_t)B, (uint32_t)splits, (uint32_t)(16 * G), 1, 1,
+                       d_q_, lw.k_cache, lw.v_cache, d_kb_, d_vb_, d_part_o_, d_part_ml_, d_anchor_,
+                       B, Hq, Hkv, lw.window, lw.ring_cap, lw.causal, attn_scale);
+        }
+        l0_.launch(k_attn_merge_, (uint32_t)Hq, (uint32_t)B, 1, 16, 1, 1, d_part_o_, d_part_ml_, d_attn_out_, Hq, splits);
+        launch_proj(d_attn_out_, lw.o, d_o_out_, B);
+        if (inject) {
+            l0_.launch(k_add_rmsnorm_inj_, (uint32_t)B, 1, 1, 256, 1, 1,
+                       hbuf[hb.layer_in], d_o_out_, hbuf[hb.layer_out], hbuf[hb.layer_in], lw.inj_gate,
+                       lw.post_attention_layernorm, d_norm_, H, cfg_.rms_norm_eps, 0);
+        } else {
+            l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1,
+                       d_h_, d_o_out_, lw.post_attention_layernorm, d_norm_, H, cfg_.rms_norm_eps);
+        }
+        launch_proj(d_norm_, lw.gate_up, d_mlp_gu_, B);
+        l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)B, 1, 256, 1, 1, d_mlp_gu_, d_mlp_act_, I);
+        launch_proj(d_mlp_act_, lw.down, d_mlp_out_, B);
+        void* next_w = (l + 1 < cfg_.num_layers) ? layers_[l + 1].input_layernorm : final_norm_w_;
+        if (inject) {
+            l0_.launch(k_add_rmsnorm_inj_, (uint32_t)B, 1, 1, 256, 1, 1,
+                       hbuf[hb.layer_out], d_mlp_out_, hbuf[hb.layer_out], hbuf[hb.layer_in], lw.inj_gate,
+                       next_w, d_norm_, H, cfg_.rms_norm_eps, 1);
+        } else {
+            l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1, d_h_, d_mlp_out_, next_w, d_norm_, H, cfg_.rms_norm_eps);
+        }
+    }
+
+    // Draft head over block rows 1..K: target tied embedding [V, H] + softcap, or the compact INT8 head over ids
+    // [0, compact_v_) (raw logits; the softcap is monotone, so argmax and top-k need none, and the host applies it
+    // to the sampled top-k values below).
+    void* norm_rows = static_cast<uint16_t*>(d_norm_) + (size_t)H;
+    const bool compact = compact_v_ != 0;
+    const int head_v = compact ? compact_v_ : V;
+    const int lm_wg = compact ? head_lm_wg_ : num_lm_wg_;
+    void* logits = compact ? d_head_logits_ : d_logits_;
+    if (compact) {
+        if (K > kDraftSliceRows) g4df_fail("the compact INT8 draft head covers K <= 8");
+        l0_.launch(k_actq8_, (uint32_t)K, 1, 1, 256, 1, 1, norm_rows, d_xi8_, d_xsx_, H);
+        l0_.launch(k_lmh_blk_m8_, (uint32_t)((compact_v_ / kHeadBlockRows + 7) / 8), 1, 1, 128, 1, 1,
+                   d_xi8_, d_xsx_, head_i8_.q_pack, head_i8_.d_row, head_i8_.q_pack, head_i8_.d_row,
+                   d_head_blk_, d_head_logits_, K, compact_v_, H);
+    } else {
+        l0_.launch(target_.k_lm_head_xmx_, (uint32_t)((V + 127) / 128), (uint32_t)((K + 15) / 16), 1, 64, 1, 1,
+                   norm_rows, target_.embed_tokens_, d_logits_, K, V, H, cfg_.final_logit_softcapping);
+    }
+    if (q_top_k == 0) {
+        l0_.launch(target_.k_argmax_s1_, (uint32_t)lm_wg, (uint32_t)K, 1, 256, 1, 1,
+                   logits, d_wg_val_, d_wg_idx_, head_v, lm_wg);
+        l0_.launch(target_.k_argmax_s2_, (uint32_t)K, 1, 1, 256, 1, 1, d_wg_val_, d_wg_idx_, d_out_tok_, lm_wg);
+        l0_.d2h(h_out_tok_, d_out_tok_, (size_t)K * sizeof(int));
+        return;
+    }
+    const int num_wg = 128;
+    l0_.launch(target_.k_topk_s1_, (uint32_t)num_wg, (uint32_t)K, 1, 256, 1, 1,
+               logits, d_tk_part_val_, d_tk_part_idx_, head_v, q_top_k, num_wg);
+    l0_.launch(target_.k_topk_s2_, 1, (uint32_t)K, 1, 256, 1, 1,
+               d_tk_part_val_, d_tk_part_idx_, d_tk_val_, d_tk_idx_, num_wg * q_top_k, q_top_k, head_v);
+    l0_.d2h(h_tk_val_, d_tk_val_, (size_t)K * q_top_k * sizeof(float));
+    l0_.d2h(h_tk_idx_, d_tk_idx_, (size_t)K * q_top_k * sizeof(int));
+}
+
+ze_command_list_handle_t Gemma4DFlashDrafter::get_or_record_propose_graph(int K, int q_top_k, int splits_sl, int splits_fl) {
+    const ProposeGraphKey key{K, q_top_k, splits_sl, splits_fl};
+    auto it = graph_propose_.find(key);
+    if (it != graph_propose_.end()) return it->second;
+    ze_command_list_handle_t cl = l0_.begin_record();
+    enqueue_propose_body(K, q_top_k, splits_sl, splits_fl);
+    l0_.end_record(cl);
+    graph_propose_[key] = cl;
+    return cl;
 }
 
 void Gemma4DFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int* draft_out,
@@ -385,66 +711,39 @@ void Gemma4DFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int* dr
     if (q_top_k < 0 || q_top_k > 64 || (q_top_k > 0 && (!sp || !sampler || !q_ids || !q_probs))) {
         g4df_fail("propose sampled drafting needs top_k in 1..64 and a sampler");
     }
-    // The draft block: anchor + K masks, or a longer all-mask tail (XE_G4DF_BLOCK, up to the trained block_size)
-    // whose extra rows only shape attention; logits come from rows 1..K.
     const int B = std::max(1 + K, draft_block_);
-    const int H = cfg_.hidden_size;
-    const int I = cfg_.intermediate_size;
-    const int Hq = cfg_.num_heads;
-    const int Hkv = cfg_.num_kv_heads;
-    const int G = Hq / Hkv;
-    const int V = cfg_.vocab_size;
-    const float attn_scale = 1.0f / std::sqrt((float)cfg_.head_dim);
-
-    h_anchor_[0] = anchor_pos;
-    h_anchor_[1] = anchor_tok;
-    l0_.h2d(d_anchor_, h_anchor_, 2 * sizeof(int));
-    l0_.launch(k_embed_blk_, (uint32_t)((H + 255) / 256), (uint32_t)B, 1, 256, 1, 1,
-               target_.embed_tokens_, d_h_, anchor_tok, cfg_.mask_token_id, H, cfg_.input_embedding_scale);
-    l0_.launch(k_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1, d_h_, layers_[0].input_layernorm, d_norm_, H, cfg_.rms_norm_eps);
-
+    int splits_sl = 0, splits_fl = 0;
     for (int l = 0; l < cfg_.num_layers; ++l) {
-        const auto& lw = layers_[l];
-        launch_proj(d_norm_, lw.qkv, d_qkv_, B);
-        l0_.launch(k_qkv_rope_, (uint32_t)(Hq + Hkv), (uint32_t)B, 1, 64, 1, 1,
-                   d_qkv_, lw.q_norm, lw.k_norm, d_inv_freq_, d_q_, d_kb_, d_vb_, d_anchor_, Hq, Hkv, cfg_.rms_norm_eps);
-        const int n_ctx = std::min(anchor_pos, lw.window - 1);
-        const int splits = std::max(1, std::min(kMaxSplits, (n_ctx + B + 127) / 128));
-        l0_.launch(k_attn_split_, (uint32_t)Hkv, (uint32_t)B, (uint32_t)splits, (uint32_t)(16 * G), 1, 1,
-                   d_q_, lw.k_cache, lw.v_cache, d_kb_, d_vb_, d_part_o_, d_part_ml_, d_anchor_,
-                   B, Hq, Hkv, lw.window, lw.ring_cap, lw.causal, attn_scale);
-        l0_.launch(k_attn_merge_, (uint32_t)Hq, (uint32_t)B, 1, 16, 1, 1, d_part_o_, d_part_ml_, d_attn_out_, Hq, splits);
-        launch_proj(d_attn_out_, lw.o, d_o_out_, B);
-        l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1,
-                   d_h_, d_o_out_, lw.post_attention_layernorm, d_norm_, H, cfg_.rms_norm_eps);
-        launch_proj(d_norm_, lw.gate_up, d_mlp_gu_, B);
-        l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)B, 1, 256, 1, 1, d_mlp_gu_, d_mlp_act_, I);
-        launch_proj(d_mlp_act_, lw.down, d_mlp_out_, B);
-        void* next_w = (l + 1 < cfg_.num_layers) ? layers_[l + 1].input_layernorm : final_norm_w_;
-        l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1, d_h_, d_mlp_out_, next_w, d_norm_, H, cfg_.rms_norm_eps);
+        const int n_ctx = std::min(anchor_pos, layers_[l].window - 1);
+        const int sp_l = std::max(1, std::min(kMaxSplits, (n_ctx + B + 127) / 128));
+        if (cfg_.is_sliding[l]) splits_sl = sp_l;
+        else splits_fl = sp_l;
     }
 
-    // Draft head over block rows 1..K: target tied embedding [V, H] + softcap.
-    void* norm_rows = static_cast<uint16_t*>(d_norm_) + (size_t)H;
-    l0_.launch(target_.k_lm_head_xmx_, (uint32_t)((V + 127) / 128), (uint32_t)((K + 15) / 16), 1, 64, 1, 1,
-               norm_rows, target_.embed_tokens_, d_logits_, K, V, H, cfg_.final_logit_softcapping);
-    if (q_top_k == 0) {
-        l0_.launch(target_.k_argmax_s1_, (uint32_t)num_lm_wg_, (uint32_t)K, 1, 256, 1, 1,
-                   d_logits_, d_wg_val_, d_wg_idx_, V, num_lm_wg_);
-        l0_.launch(target_.k_argmax_s2_, (uint32_t)K, 1, 1, 256, 1, 1, d_wg_val_, d_wg_idx_, d_out_tok_, num_lm_wg_);
-        l0_.d2h(h_out_tok_, d_out_tok_, (size_t)K * sizeof(int));
+    if (use_graph_ && !l0_.ts_enabled_) {
+        if (target_.imm_dirty_) { l0_.sync(); target_.imm_dirty_ = false; }
+        h_anchor_[0] = anchor_pos;
+        h_anchor_[1] = anchor_tok;
+        h_blk_toks_[0] = anchor_tok;
+        l0_.execute_recorded(get_or_record_propose_graph(K, q_top_k, splits_sl, splits_fl));
+    } else {
+        if (target_.imm_dirty_) { l0_.sync(); target_.imm_dirty_ = false; }
+        h_anchor_[0] = anchor_pos;
+        h_anchor_[1] = anchor_tok;
+        h_blk_toks_[0] = anchor_tok;
+        enqueue_propose_body(K, q_top_k, splits_sl, splits_fl);
         l0_.sync();
+    }
+
+    if (q_top_k == 0) {
         for (int i = 0; i < K; ++i) draft_out[i] = h_out_tok_[i];
         return;
     }
-    const int num_wg = 128;
-    l0_.launch(target_.k_topk_s1_, (uint32_t)num_wg, (uint32_t)K, 1, 256, 1, 1,
-               d_logits_, d_tk_part_val_, d_tk_part_idx_, V, q_top_k, num_wg);
-    l0_.launch(target_.k_topk_s2_, 1, (uint32_t)K, 1, 256, 1, 1,
-               d_tk_part_val_, d_tk_part_idx_, d_tk_val_, d_tk_idx_, num_wg * q_top_k, q_top_k, V);
-    l0_.d2h(h_tk_val_, d_tk_val_, (size_t)K * q_top_k * sizeof(float));
-    l0_.d2h(h_tk_idx_, d_tk_idx_, (size_t)K * q_top_k * sizeof(int));
-    l0_.sync();
+    if (compact_v_ != 0 && cfg_.final_logit_softcapping > 0.0f) {
+        // The BF16 head's softcap (lm_head_bf16_xmx_f32), applied to the K x q_top_k values the sampler reads.
+        const float cap = cfg_.final_logit_softcapping, inv = 1.0f / cap;
+        for (int i = 0; i < K * q_top_k; ++i) h_tk_val_[i] = cap * std::tanh(h_tk_val_[i] * inv);
+    }
     q_ids->resize(K);
     q_probs->resize(K);
     for (int i = 0; i < K; ++i) {

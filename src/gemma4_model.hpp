@@ -3,6 +3,7 @@
 
 #pragma once
 #include "gemma4_config.hpp"
+#include "gemma4_prefix_cache.hpp"
 #include "l0_runtime.hpp"
 #include "safetensors.hpp"
 #include <cstdint>
@@ -128,8 +129,9 @@ public:
     ze_kernel_handle_t k_add_rmsnorm_actq16_ = nullptr;
     bool dec_fuse_ = true;                                 // XE_G4_DEC_FUSE=0 turns the fusions off
     bool attn_dec_xmx_ = true;
-    bool dec_w4a8_ = false;          // W4A8 linear path for M <= 8 (set by the E4B MTP drafter)
+    bool dec_w4a8_ = false;          // W4A16 digit-split DPAS for M <= 8 (default ON on dense 12B; E4B MTP enables)
     bool dec_w4a8_forced_ = false;   // XE_G4_DEC_W4A8 overrides it
+    bool use_sk8_wgn1_ = true;       // XE_NO_SK8_WGN1=1 forces sk4 fallback for A/B
     int dec_split_len_ = 512;                              // keys per split-K block of the XMX decode kernel
     ze_kernel_handle_t k_attn_pre_swa_xmx_d256_ = nullptr; // sliding-window XMX prefill (BF16 ring K/V) // full-attention XMX prefill (separate BF16 K/V)
     bool attn_pre_xmx_ = true;
@@ -144,7 +146,9 @@ public:
     ze_kernel_handle_t k_topk_s1_ = nullptr;
     ze_kernel_handle_t k_topk_s2_ = nullptr;
     ze_kernel_handle_t k_dpas_m8_sk4_128_ = nullptr;
+    ze_kernel_handle_t k_dpas_m8_sk8_128_ = nullptr;
     ze_kernel_handle_t k_dpas_m16_sk4_128_ = nullptr;
+    ze_kernel_handle_t k_dpas_m16_sk8_128_ = nullptr;
     ze_kernel_handle_t k_fwht64_actq16_ = nullptr;
 
     ze_kernel_handle_t k_dec128_[9] = {};
@@ -294,9 +298,21 @@ public:
     // Allocates the tap buffer and re-records the step graphs so they carry the tap copies.
     void enable_dflash_taps(const std::vector<int>& layer_ids);
 
+    // Tier-2 host prefix cache (format gemma4_t2_v1, src/gemma4_prefix_cache.hpp). Default ON when
+    // XE_GEMMA4_PREFIX_CACHE is unset and no drafter (--dflash / --mtp-k) is active; set
+    // XE_GEMMA4_PREFIX_CACHE=0 (or --no-prefix-cache) to disable. Host budget XE_GEMMA4_PREFIX_CACHE_MB
+    // (default min(4096 MiB, 25% of MemAvailable)). nullptr when off, and then nothing below runs.
+    std::unique_ptr<Gemma4PrefixCache> t2_cache_;
+    // Restores the longest cached prefix of `prompt` into the KV cache when it is longer than `min_len`
+    // (the prefix Tier-1 already holds). Returns {0, 0} when nothing was restored.
+    Gemma4T2Hit t2_restore(const std::vector<int>& prompt, int min_len);
+    // Snapshots the KV of positions [0, tokens.size()) right after `tokens` were prefilled.
+    void t2_capture(const std::vector<int>& tokens);
+
     Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                  int max_seq = 32768, KvDtype kv_dtype = KvDtype::BF16,
-                 const MoeCacheOptions& moe_cache = MoeCacheOptions{}, int prefill_chunk = 0);
+                 const MoeCacheOptions& moe_cache = MoeCacheOptions{}, int prefill_chunk = 0,
+                 bool allow_t2_default = true, bool has_drafter = false);
     ~Gemma4Engine();
     std::string moe_cache_summary() const;
 
@@ -324,11 +340,16 @@ public:
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();
     }
+    // Scores rows [row0, row0 + rows) of the latest non-verify prefill forward.
+    void read_prefill_logits_rows(int row0, int rows, float* dst);
 
 private:
+    int eval_prefill_rows_ = 0; // rows in d_hidden_ from the latest successful non-verify forward
     void load_kernels(const std::string& kernel_dir);
     void load_config_and_weights(const std::string& model_dir);
     void alloc_scratch_and_kv();
+    void init_t2_cache(const std::string& model_dir, bool allow_t2_default, bool has_drafter);
+    std::vector<std::array<void*, kGemma4T2Planes>> t2_planes_; // device K / V / scale buffer per t2 owner
     void launch_dense_linear(const PackedLinear& lin, void* x, void* out, int M, bool force_w4a8 = false, bool m_inv = false);
     void init_moe_cache();
     bool moe_cache_route(const Gemma4LayerWeights& lw, int M);

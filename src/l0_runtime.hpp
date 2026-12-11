@@ -3,6 +3,7 @@
 
 #pragma once
 #include "env_flag.hpp"
+#include "kernel_spill_gate.hpp"
 #include "host_profile.hpp"
 #include <level_zero/ze_api.h>
 #include <atomic>
@@ -41,6 +42,8 @@ struct MoeCacheOptions {
     uint64_t reserve_bytes = 0;   // VRAM auto-sizing leaves free for allocations made after the engine
     double host_gb = -1.0;        // --moe-host-gb: pinned host RAM for routed experts, in GiB; < 0 = auto
     double host_share = 1.0;      // fraction of --moe-host-gb that host_gb is (--pp splits it by routed bytes)
+    bool kv_lend = false;         // --moe-kv-lend: borrow unmapped unified-KV pages for extra expert slots (Qwen4)
+    std::string hot_profile;      // --moe-hot-profile <path>: persistent hot-expert ranking (XEH1); empty = off
 };
 
 class L0Runtime {
@@ -110,6 +113,14 @@ public:
     std::vector<ze_module_handle_t> modules_;
     std::unordered_map<std::string, ze_kernel_handle_t> kernels_;
     std::unordered_map<ze_kernel_handle_t, std::string> kernel_names_;
+    struct KernelMemoryProps {
+        uint32_t spill_mem_size = 0;
+        uint32_t private_mem_size = 0;
+        uint32_t max_subgroup_size = 0;
+    };
+    std::unordered_map<ze_kernel_handle_t, KernelMemoryProps> kernel_mem_props_;
+    size_t spilling_kernel_count_ = 0;
+    bool allow_kernel_spills_ = false;
     std::vector<void*> device_allocs_;
     std::vector<void*> host_allocs_;
     ZexImportExtPtrFn  zex_import_ext_ptr_  = nullptr;
@@ -124,7 +135,9 @@ public:
         void* va_base = nullptr;
         size_t reserved_bytes = 0;
         size_t mapped_chunks = 0;
-        std::vector<int> chunk_ids; // -1 when unmapped, else index into vmem_phys_
+        std::vector<int> chunk_ids; // -1 when unmapped or fixed, else index into vmem_phys_
+        size_t fixed_chunks = 0;    // elastic range: pages [0, fixed_chunks) map private memory outside the pool
+        std::vector<ze_physical_mem_handle_t> fixed_phys;
     };
     bool vmem_ready_ = false;
     size_t vmem_chunk_bytes_ = 0;
@@ -208,6 +221,14 @@ public:
     // Unmaps every page of the range. When the driver refuses an unmap this throws, and the book-keeping
     // still matches the device: pages already returned stay returned, the rest stay owned by the range.
     size_t vmem_unmap_all(int range_id);
+    // Elastic range (--moe-kv-lend): reserves `reserved_bytes` of virtual address space and maps its first
+    // ceil(fixed_bytes / chunk) pages with private physical memory outside the pool (counted in alloc_device_bytes_
+    // like any fixed allocation). Pages above them map from the pool with vmem_ensure_mapped_all and return to it with
+    // vmem_trim; the fixed pages stay mapped until teardown.
+    int vmem_reserve_elastic(size_t reserved_bytes, size_t fixed_bytes, void** out_va);
+    // Unmaps the range's pages above `keep_chunks`, never its fixed pages. Throws when the driver refuses an unmap
+    // (book-keeping as in vmem_unmap_all). Returns the pages returned to the pool.
+    size_t vmem_trim(int range_id, size_t keep_chunks);
 
     // Zero-skew GPU kernel timestamp profiler (enabled via XE_SERVE_TS_PROFILE=1)
     bool ts_enabled_ = false;
@@ -339,11 +360,14 @@ public:
             auto it = kernel_names_.find(k);
             ts_launch_names_.push_back(it != kernel_names_.end() ? it->second : "unknown");
         }
+        validate_kernel_dispatch(k);
         ze_check(zeCommandListAppendLaunchKernel(active_cl_, k, &gc, sig_ev, 0, nullptr),
                  "zeCommandListAppendLaunchKernel");
     }
 
 private:
+    void register_kernel_props(ze_kernel_handle_t k, const std::string& name, bool optional_kernel);
+    void validate_kernel_dispatch(ze_kernel_handle_t k) const;
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);
     template <class Wait> ze_result_t host_wait(Wait&& wait); // wait(timeout_ns) -> ze_result_t
     void drain_before_imm_append() {

@@ -2,7 +2,10 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "dspine_b16.hpp"
+#include "json_mini.hpp"
 #include "qwen4_adaptive_k.hpp"
+#include "qwen4_dflash2_config.hpp"
 #include "qwen4_dflash2_tp.hpp"
 #include "qwen4_model.hpp"
 #include "sampler.hpp"
@@ -17,31 +20,12 @@
 
 namespace xe2 {
 
-// DFlash-2 block drafter for Qwen4-35B-A3B (RadixArk/Qwen4-35B-A3B-Dflash2: DFlash2DraftModel, BF16, 5 layers).
+// DFlash-2 block drafter for Qwen4 / Qwen3.8-Flash-Next (DFlash2DraftModel, BF16, 5 layers).
 // Context: the HC-mixed attention input of target layer L+1 for each target layer L (feat_tap=1), captured by
 // Qwen4Engine::enable_dflash_taps. By default the drafter runs on TP rank 0 only (zero cross-GPU traffic).
 // XE_DFLASH_TP=1 with --tp 2 (opt-in) splits it across both GPUs: column-parallel Q|K|V and gate|up,
 // row-parallel o_proj and down_proj with a drafter-private all-reduce after each, half the KV rings and half
 // the draft head per GPU, and the CandidateSelector codebooks in host RAM.
-struct Q4DFlash2Config {
-    int hidden_size = 2048;
-    int intermediate_size = 6144;
-    int num_layers = 5;
-    int num_heads = 16;
-    int num_kv_heads = 2;
-    int head_dim = 128;
-    int vocab_size = 248320;
-    int sliding_window = 2048;
-    float rms_norm_eps = 1e-6f;
-    double rope_theta = 10000000.0;
-    bool is_causal = true;
-    int block_size = 8;
-    int mask_token_id = 248077;
-    int conv_group_size = 16;
-    int selector_rank = 256;
-    int selector_top_k = 16;
-    std::vector<int> target_layer_ids;
-};
 
 struct Q4DFW4 {
     void* words = nullptr;
@@ -67,8 +51,11 @@ struct Q4DFlash2Layer {
     // XE_DFLASH_BF16=1 leaves these empty.
     Q4Linear qkv_i8, kv_i8, o_i8, gate_up_i8, down_i8;
     Q4DFW4 qkv_w4, kv_w4, o_w4, gate_up_w4, down_w4;
-    void* k_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]
-    void* v_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]
+    void* k_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]; INT8 with XE_DF_KV_INT8=1
+    void* v_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]; INT8 with XE_DF_KV_INT8=1
+    void* k_scale = nullptr;                  // FP32 [ring_cap, Hkv] (XE_DF_KV_INT8=1)
+    void* v_scale = nullptr;                  // FP32 [ring_cap, Hkv] (XE_DF_KV_INT8=1)
+    void* inj_gate = nullptr;                 // BF16 [H] (dspine_config only)
     void* blk_k_save = nullptr;               // BF16 [8, Hkv, 128] (2-block chained DFlash-2 only)
     void* blk_v_save = nullptr;               // BF16 [8, Hkv, 128] (2-block chained DFlash-2 only)
 };
@@ -331,6 +318,27 @@ inline std::string resolve_dflash_vocab_map(const std::string& spec, const std::
     return found[0].string();
 }
 
+// block_size of a DFlash-2 drafter checkpoint (config.json dflash_config.block_size), read before the target engine
+// exists so its verify batch can hold one drafter block. 0 when the file or the key is missing or out of range:
+// the drafter constructor then stops with the exact problem. Unparsable JSON stops here.
+inline int peek_dflash2_block_size(const std::string& draft_dir) {
+    std::ifstream ifs(draft_dir + "/config.json");
+    if (!ifs) return 0;
+    const std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    JsonVal root;
+    try {
+        root = JsonParser::parse(txt);
+    } catch (const std::exception& e) {
+        throw std::runtime_error("DFlash2 (Qwen4): cannot parse " + draft_dir + "/config.json: " + e.what() +
+                                 " (fail-closed)");
+    }
+    if (!root.has("dflash_config") || root.at("dflash_config").type != JsonVal::Object) return 0;
+    const JsonVal& dc = root.at("dflash_config");
+    if (!dc.has("block_size") || !dc.at("block_size").is_integral_number()) return 0;
+    const int64_t b = dc.at("block_size").i64;
+    return (b >= 2 && b <= kQ4DraftMaxRows) ? (int)b : 0;
+}
+
 class Qwen4DFlash2Drafter {
 public:
     // target_dir: the target checkpoint (BF16 lm_head.weight rows for compact-head ids beyond this rank's shard).
@@ -349,11 +357,14 @@ public:
     ~Qwen4DFlash2Drafter();
 
     const Q4DFlash2Config& cfg() const { return cfg_; }
-    int max_draft() const { return cfg_.block_size - 1; }
+    int max_draft() const { return q4_dflash2_effective_max_draft(cfg_.block_size, target_.max_decode_batch_); }
     bool adaptive_k() const { return adaptive_k_; }     // XE_DFLASH_ADAPTIVE_K (default 1; =0 disables): confidence-calibrated adaptive K stopping rule.
     bool async_commit() const { return async_commit_; } // XE_ASYNC_COMMIT (default 1; =0 disables): single-sync deferred commit + ingest + propose pipeline.
     bool defer_ctx() const { return defer_ctx_; }
     bool chain_enabled() const { return chain_enabled_; }
+    bool b16() const { return b16_; }
+    bool kv_int8() const { return kv_i8_; }
+    bool m16_proj() const { return m16_proj_; }
     int ring_cap() const { return ring_cap_; }
     // Step timing model for adaptive K. Slot drafters share the first drafter's, and it outlives every request.
     Qwen4VerifyCost& verify_cost() { return *verify_cost_; }
@@ -404,7 +415,8 @@ private:
                         const Qwen4DFlash2Drafter* shared_weights, bool enable_chain);
 
     int tp_size() const { return tp_plan_.tp_size; } // GPUs the drafter itself runs on (1 unless XE_DFLASH_TP=1)
-    size_t kv_ring_bytes(int valid_tokens = -1) const; // one K (or V) ring of one layer on one GPU
+    size_t kv_ring_bytes(int valid_tokens = -1) const;  // one K (or V) ring of one layer on one GPU
+    size_t kv_scale_bytes(int valid_tokens = -1) const; // its FP32 scales (XE_DF_KV_INT8=1, else 0)
     // Bit k (1 <= k <= K): verifying k drafts from the anchor replays a list the target already holds. Every bit
     // is set when the target records no list for this step (eager path, mrope, profiler, engine slot >= 8).
     unsigned recorded_verify_mask(int K, bool topk) const;
@@ -433,6 +445,11 @@ private:
     std::vector<uint8_t> fixed_mask_; // XE_DFLASH_TP=1 CompactInt8: [V] 1 = the id has a fixed row on some GPU
     bool use_i8_ = true;        // XE_DFLASH_BF16=1: BF16 GEMV projections (A/B reference)
     bool use_w4_ = false, head_w4_ = false, fused_head_ = false, small_xmx_ = false;
+    // XE_DFLASH_HEAD_INPLACE=1: the compact head's fixed rows are whole 16-row blocks of the target's INT8 lm_head,
+    // read in place by q4df_i8_lm_head_inplace_m8 / _m16 (0 copied weight bytes); only the ring is copied.
+    bool head_inplace_ = false;
+    double inplace_read_amp_ = 1.0; // rows read per requested fixed id (1.0 for the first N ids)
+    static constexpr double kInPlaceMaxReadAmp = 2.0;
     bool use_ingest_i8_ = true; // XE_DFLASH_INGEST_BF16=1: BF16 fc_w_ + kv_proj in ingest_context (n <= 8)
     bool use_fast_proj_ = true; // XE_DFLASH_FAST_PROJ=0: unfused + qwen4_i8_vnni_dpas_m8 (A/B switch)
     bool use_xmx_attn_ = true;  // XE_DFLASH_NO_XMX_ATTN=1: scalar q4df_block_attn_split_bf16 fallback
@@ -444,11 +461,19 @@ private:
     bool async_commit_ = false;
     bool defer_ctx_ = false;
     bool chain_enabled_ = false;
+    // XE_DF_B16=1 (or a checkpoint block_size > 8): 16-row propose scratch and q4df_block_attn_xmx_m16_*.
+    // On a block_size <= 8 checkpoint the m16 kernel issues the 8-row kernel's operations (exact A/B control).
+    bool b16_ = false;
+    // XE_DF_KV_INT8=1: INT8 context K/V rings with FP32 per-(slot, kv head) scales, read by the m16 kernel.
+    bool kv_i8_ = false;
+    // XE_DF_M16_PROJ (default 1; =0 falls back to 2x m8 slices): single-pass M=9..16 INT8 XMX DPAS projections.
+    bool m16_proj_ = true;
+    int draft_rows_ = 8;  // rows of h_blk_emb_ and the propose scratch: 8, or kQ4DraftMaxRows with b16_
     std::shared_ptr<Qwen4VerifyCost> verify_cost_;
     int target_slot_ = 0;       // engine slot this drafter serves: the one selected at its latest ingest_context
 
     // Pinned per-step inputs. Every drafter GPU copies them (the --tp ranks share one L0 context).
-    uint16_t* h_blk_emb_ = nullptr;     // pinned [8, H]: row 0 = anchor embedding, rows 1..7 = mask embedding
+    uint16_t* h_blk_emb_ = nullptr;     // pinned [draft_rows_, H]: row 0 = anchor embedding, then mask embeddings
     int* h_anchor_ = nullptr;           // pinned [2] {anchor_pos, anchor_tok}
     int* h_ingest_args_ = nullptr;      // pinned [2] {pos0, r0}
     int* h_ingest_args2_ = nullptr;     // pinned [2] {pos0+8, r0+8} for n = 9..16 recorded ingest
@@ -473,5 +498,8 @@ private:
     void check_tp_errors();
     void stage_chain_kv(int blk1_pos, int blk1_k);
 };
+
+static_assert(kQ4DraftMaxRows == Qwen4Engine::kMaxSingleVerifyM,
+              "one drafter block must fit one single-pass target verify");
 
 } // namespace xe2

@@ -114,6 +114,7 @@ bool L0Runtime::can_access_peer(const L0Runtime& a, const L0Runtime& b) {
 }
 
 L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
+    allow_kernel_spills_ = kernel_spill_override_enabled(std::getenv("XE_ALLOW_KERNEL_SPILLS"));
     ze_result_t zr = zeInit(ZE_INIT_FLAG_GPU_ONLY);
     if (zr != ZE_RESULT_SUCCESS) {
         throw std::runtime_error(
@@ -326,6 +327,7 @@ L0Runtime::~L0Runtime() {
                 }
                 zeVirtualMemFree(context_, r.va_base, r.reserved_bytes);
             }
+            for (auto pm : r.fixed_phys) if (pm) zePhysicalMemDestroy(context_, pm);
         }
         vmem_ranges_.clear();
         for (auto pm : vmem_phys_) {
@@ -472,10 +474,68 @@ void L0Runtime::check_vram_budget(size_t extra_bytes, const char* what) const {
     }
 }
 
+void L0Runtime::register_kernel_props(ze_kernel_handle_t k, const std::string& name, bool optional_kernel) {
+    ze_kernel_properties_t zprops{};
+    zprops.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+    ze_result_t zr = zeKernelGetProperties(k, &zprops);
+    if (zr != ZE_RESULT_SUCCESS) {
+        zeKernelDestroy(k);
+        ze_check(zr, ("zeKernelGetProperties(" + name + ")").c_str());
+    }
+    KernelMemoryProps props{zprops.spillMemSize, zprops.privateMemSize, zprops.maxSubgroupSize};
+    kernel_mem_props_[k] = props;
+
+    const KernelSpillCreateAction action = kernel_spill_create_action(props.spill_mem_size, optional_kernel,
+                                                                      allow_kernel_spills_);
+    if (props.spill_mem_size != 0) {
+        const char* policy = allow_kernel_spills_ ? "allowed by XE_ALLOW_KERNEL_SPILLS=1"
+                             : action == KernelSpillCreateAction::FailAtCreate ? "failing closed now"
+                             : "optional probe; failing closed before first dispatch";
+        std::fprintf(stderr,
+                     "[L0] kernel %s: spillMemSize=%u privateMemSize=%u maxSubgroupSize=%u "
+                     "(zero-spill contract violated; %s)\n",
+                     name.c_str(), props.spill_mem_size, props.private_mem_size, props.max_subgroup_size, policy);
+        if (action == KernelSpillCreateAction::FailAtCreate) {
+            char buf[512];
+            std::snprintf(buf, sizeof(buf),
+                          "zero-spill kernel contract violated for required kernel %s: spillMemSize=%u "
+                          "privateMemSize=%u maxSubgroupSize=%u (set XE_ALLOW_KERNEL_SPILLS=1 only for diagnostics)",
+                          name.c_str(), props.spill_mem_size, props.private_mem_size, props.max_subgroup_size);
+            zeKernelDestroy(k);
+            throw std::runtime_error(buf);
+        }
+        if (action == KernelSpillCreateAction::FailAtFirstDispatch) ++spilling_kernel_count_;
+    } else if (env_flag_on("XE_L0_KERNEL_PROPS")) {
+        std::printf("[L0] kernel %s: spillMemSize=0 privateMemSize=%u maxSubgroupSize=%u\n",
+                    name.c_str(), props.private_mem_size, props.max_subgroup_size);
+    }
+}
+
+void L0Runtime::validate_kernel_dispatch(ze_kernel_handle_t k) const {
+    if (allow_kernel_spills_ || spilling_kernel_count_ == 0) return;
+    const auto it = kernel_mem_props_.find(k);
+    if (it == kernel_mem_props_.end() || !kernel_spill_blocks_dispatch(it->second.spill_mem_size, false)) return;
+    const auto ni = kernel_names_.find(k);
+    const std::string name = ni != kernel_names_.end() ? ni->second : "unknown";
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+                  "zero-spill kernel contract violated before dispatching optional kernel %s: spillMemSize=%u "
+                  "privateMemSize=%u maxSubgroupSize=%u (set XE_ALLOW_KERNEL_SPILLS=1 only for diagnostics)",
+                  name.c_str(), it->second.spill_mem_size, it->second.private_mem_size, it->second.max_subgroup_size);
+    throw std::runtime_error(buf);
+}
+
 ze_kernel_handle_t L0Runtime::get_kernel(ze_module_handle_t mod, const std::string& name) {
     std::string key = std::to_string(reinterpret_cast<uintptr_t>(mod)) + ":" + name;
     auto it = kernels_.find(key);
-    if (it != kernels_.end()) return it->second;
+    if (it != kernels_.end()) {
+        const auto pi = kernel_mem_props_.find(it->second);
+        if (!allow_kernel_spills_ && pi != kernel_mem_props_.end() && pi->second.spill_mem_size != 0) {
+            throw std::runtime_error("zero-spill kernel contract violated for required kernel " + name +
+                                     " (kernel was first obtained through an optional probe)");
+        }
+        return it->second;
+    }
     ze_kernel_desc_t kdesc{}; kdesc.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
     kdesc.pKernelName = name.c_str();
     ze_kernel_handle_t k = nullptr;
@@ -483,6 +543,7 @@ ze_kernel_handle_t L0Runtime::get_kernel(ze_module_handle_t mod, const std::stri
     if (r != ZE_RESULT_SUCCESS) {
         throw std::runtime_error("zeKernelCreate failed for " + name);
     }
+    register_kernel_props(k, name, false);
     kernels_[key] = k;
     kernel_names_[k] = name;
     return k;
@@ -498,6 +559,7 @@ ze_kernel_handle_t L0Runtime::try_get_kernel(ze_module_handle_t mod, const std::
     ze_result_t r = zeKernelCreate(mod, &kdesc, &k);
     if (r == ZE_RESULT_ERROR_INVALID_KERNEL_NAME) return nullptr;
     if (r != ZE_RESULT_SUCCESS) ze_check(r, ("zeKernelCreate(" + name + ")").c_str());
+    register_kernel_props(k, name, true);
     kernels_[key] = k;
     kernel_names_[k] = name;
     return k;
@@ -962,6 +1024,7 @@ int L0Runtime::vmem_reserve(size_t bytes, void** out_va) {
 }
 
 ze_result_t L0Runtime::vmem_trim_unlocked(VmemRange& r, size_t keep_chunks) {
+    keep_chunks = std::max(keep_chunks, r.fixed_chunks);
     while (r.mapped_chunks > keep_chunks) {
         const size_t c = r.mapped_chunks - 1;
         const ze_result_t res =
@@ -1040,12 +1103,66 @@ bool L0Runtime::vmem_ensure_mapped_all(std::span<const VmemGrow> grows) {
 }
 
 size_t L0Runtime::vmem_unmap_all(int range_id) {
+    return vmem_trim(range_id, 0);
+}
+
+size_t L0Runtime::vmem_trim(int range_id, size_t keep_chunks) {
     std::lock_guard<std::mutex> lk(vmem_mu_);
     if (!vmem_ready_ || range_id < 0 || static_cast<size_t>(range_id) >= vmem_ranges_.size()) return 0;
     auto& r = vmem_ranges_[static_cast<size_t>(range_id)];
     const size_t before = r.mapped_chunks;
-    ze_check(vmem_trim_unlocked(r, 0), "zeVirtualMemUnmap");
-    return before;
+    ze_check(vmem_trim_unlocked(r, keep_chunks), "zeVirtualMemUnmap");
+    return before - r.mapped_chunks;
+}
+
+int L0Runtime::vmem_reserve_elastic(size_t reserved_bytes, size_t fixed_bytes, void** out_va) {
+    std::lock_guard<std::mutex> lk(vmem_mu_);
+    if (!vmem_ready_ || vmem_chunk_bytes_ == 0) throw std::runtime_error("vmem_reserve_elastic called before vmem_init");
+    const size_t chunk = vmem_chunk_bytes_;
+    const size_t aligned = ((std::max<size_t>(reserved_bytes, 1) + chunk - 1) / chunk) * chunk;
+    const size_t fixed = (fixed_bytes + chunk - 1) / chunk;
+    if (fixed * chunk > aligned) throw std::invalid_argument("vmem_reserve_elastic: fixed part exceeds the reservation");
+    check_vram_budget(fixed * chunk, vram_capped_ ? "simulated --vram-cap" : "device allocation");
+    void* va = nullptr;
+    ze_check(zeVirtualMemReserve(context_, nullptr, aligned, &va), "zeVirtualMemReserve");
+    VmemRange r;
+    r.va_base = va;
+    r.reserved_bytes = aligned;
+    r.chunk_ids.assign(aligned / chunk, -1);
+    auto undo = [&]() {
+        for (size_t c = 0; c < r.mapped_chunks; ++c) zeVirtualMemUnmap(context_, static_cast<uint8_t*>(va) + c * chunk, chunk);
+        for (auto pm : r.fixed_phys) zePhysicalMemDestroy(context_, pm);
+        zeVirtualMemFree(context_, va, aligned);
+    };
+    for (size_t c = 0; c < fixed; ++c) {
+        ze_physical_mem_desc_t pd{};
+        pd.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC;
+        pd.size = chunk;
+        ze_physical_mem_handle_t pm = nullptr;
+        ze_result_t res = zePhysicalMemCreate(context_, device_, &pd, &pm);
+        if (res == ZE_RESULT_SUCCESS && pm == nullptr) res = ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
+        if (res == ZE_RESULT_SUCCESS) {
+            r.fixed_phys.push_back(pm);
+            res = zeVirtualMemMap(context_, static_cast<uint8_t*>(va) + c * chunk, chunk, pm, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
+        }
+        if (res != ZE_RESULT_SUCCESS) {
+            undo();
+            ze_check(res, "vmem_reserve_elastic: fixed page");
+        }
+        r.mapped_chunks = c + 1;
+    }
+    r.fixed_chunks = fixed;
+    alloc_device_bytes_ += fixed * chunk;
+    const int id = static_cast<int>(vmem_ranges_.size());
+    try {
+        vmem_ranges_.push_back(std::move(r));
+    } catch (...) {
+        undo();
+        alloc_device_bytes_ -= fixed * chunk;
+        throw;
+    }
+    if (out_va) *out_va = va;
+    return id;
 }
 
 } // namespace xe2

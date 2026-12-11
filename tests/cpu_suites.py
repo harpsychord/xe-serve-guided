@@ -64,10 +64,14 @@ def py(name, kind="py", args=()):
 SUITES = [
     # Header-only or self-contained: g++ tests/<name>.cpp
     cpp("test_addons"),
+    cpp("test_bandwidth_drafting_cpu"),
+    cpp("test_dense_verify_exact_cpu", flags=["-ffp-contract=off"]),
     cpp("test_dflash_ext_cpu"),
+    cpp("test_dspine_b16_cpu"),
     cpp("test_dflash_vocab_map_cpu"),
     cpp("test_dflash_w4_cpu"),
     cpp("test_eos_ids_cpu"),
+    cpp("test_gdn_bf16_sstate_cpu"),
     cpp("test_gdn_wy_recur_slm_cpu"),
     cpp("test_host_pipeline_cpu", flags=PTHREAD),
     cpp("test_i8_decode_pf_cpu", flags=["-ffp-contract=off", "-pthread"]),
@@ -78,29 +82,43 @@ SUITES = [
     cpp("test_m16_single_pass_cpu"),
     cpp("test_manifold_kv_cpu"),
     cpp("test_moe_bucket_cpu"),
+    cpp("test_moe_cpu_cold_cpu", flags=PTHREAD),
+    cpp("test_moe_kv_lend_hot_profile_cpu", flags=PTHREAD),
     cpp("test_moe_residency_cpu"),
     cpp("test_moe_tiers_cpu", flags=["-pthread"]),
     cpp("test_moe_tile256_epilogue_cpu", flags=["-ffp-contract=off"]),
+    cpp("test_moe_w3a8_fused_gu_cpu", flags=["-ffp-contract=off"]),
     cpp("test_ngram_nvme_cpu", flags=PTHREAD),
+    cpp("test_nvme_prefix_cache_cpu", flags=PTHREAD),
     cpp("test_ple_simd_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"], flags=PTHREAD,
         env_runs=[{}, {"XE_PLE_SCALAR": "1"}]),
     cpp("test_prefill_glue_cpu", opt=["-O3", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
         flags=["-ffp-contract=off"]),
     cpp("test_protocols_and_agent"),
+    cpp("test_q4_asymmetric_kv_cpu"),
     cpp("test_qwen3_hybrid_layout_cpu"),
     cpp("test_qwen3_prefill_decode_kernels_cpu"),
     cpp("test_qwen3_speculative_cpu"),
     cpp("test_qwen3_verify_cpu"),
+    cpp("test_qwen38_flashnext_v014_cpu", flags=PTHREAD),
     cpp("test_qwen4_dense_mlp_cpu"),
     cpp("test_qwen4_dflash2_tp_cpu"),
     cpp("test_qwen4_idx_rows_cpu"),
     cpp("test_qwen4_launch_fusion_cpu"),
+    cpp("test_qwen4_layer_slice_cpu"),
+    cpp("test_qwen4_multislot_exactness_cpu", flags=["-ffp-contract=off"]),
     cpp("test_qwen4_ngram_geometry", flags=PTHREAD),
+    cpp("test_qwen4_pd_protocol_cpu"),
     cpp("test_qwen4_pp_split_cpu"),
+    cpp("test_qwen4_prefill_opt_cpu", flags=["-ffp-contract=off"]),
+    cpp("test_qwen4_qsa_chunk_shape_cpu"),
     cpp("test_qwen4_qsa_score_stride_cpu"),
     cpp("test_qwen4_qsa_top512_cpu"),
+    cpp("test_qwen4_swarm_scheduler_cpu"),
+    cpp("test_qwen4_tp_int8_ratio_cpu"),
     cpp("test_qwen4_verify_rows_cpu"),
     cpp("test_sampler_partial_sort_cpu"),
+    cpp("test_sampler_nucleus_topk_cpu"),
     cpp("test_sampler_unit"),
     cpp("test_sampling_topk_need_cpu"),
     cpp("test_spec_sampling_dist_cpu"),
@@ -108,7 +126,10 @@ SUITES = [
     cpp("test_vram_reserve_cpu"),
     cpp("test_w3a8_unpack_cpu"),
     cpp("test_wave3_cpu"),
+    cpp("test_xedraft_contract_cpu"),
     # Needs the tokenizer and structured-output sources.
+    cpp("test_agentic_turbo_cpu", srcs=TOK + STRUCT),
+    cpp("test_agentic_turbo_loop_cpu", srcs=TOK + STRUCT),
     cpp("test_gemma4_dense_cpu", srcs=TOK),
     cpp("test_reasoning_splitter_cpu", srcs=TOK),
     cpp("test_structured_output", srcs=TOK + STRUCT),
@@ -120,6 +141,7 @@ SUITES = [
     cpp("test_http_pool", srcs=["src/http_server.cpp"] + HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
     cpp("test_http_timings", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
     cpp("test_logit_bias_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
+    cpp("test_thinking_budget_families_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
     cpp("test_tool_call_reasoning_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
     cpp("test_tool_vision_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
     cpp("test_inspect_and_templates", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + HTTP_SRC,
@@ -152,14 +174,28 @@ SUITES = [
     cpp("test_guidance_http", srcs=["src/guidance.cpp"] + TOK + STRUCT, flags=GC + PTHREAD + CRYPTO),
     cpp("test_guidance_validate", srcs=["src/guidance.cpp"], flags=GC + PTHREAD + CRYPTO),
     cpp("test_tool_call_header_check", srcs=["src/guidance.cpp"], flags=GC + PTHREAD + CRYPTO + GTEST),
+    cpp("test_digit_combine_exact_cpu"),
+    cpp("test_kernel_spill_gate_cpu"),
+    cpp("test_llama_kv_i8_cpu"),
+    cpp("test_gemma4_prefix_cache_cpu"),
+    cpp("test_xe_core_cpu"),
+    cpp("test_quickstart_and_mem_summary_cpu"),
+    cpp("test_nemotron_h_dflash_cpu"),
+    cpp("test_nemotron_h_cli_cpu"),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
+    py("test_xe_census"),
+    py("test_xe_release_bench"),
+    py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
+    py("test_mxfp4_census", "py-torch"),  # numpy only; runs in the job that installs numpy
+    py("test_gemma4_gptq_cpu", "py-torch"),
     py("test_quantize_nemotron_h_xebit4", "py-torch"),
     py("test_quantize_gemma4_12b_cpu", "py-torch"),
     py("test_quantize_qwen38_flashnext_cpu", "py-torch"),
+    py("test_xedraft_trainer_cpu", "py-torch"),  # tools/xedraft drafter, trainer and exporter
 ]
 
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING
@@ -174,6 +210,11 @@ EXCLUDED = {
     "test_qwen3_tp_gpu": "needs a GPU pair and a Qwen3 model directory",
     "test_non_p2p_tp_host": "needs a GPU (Host-USM TP collectives)",
     "test_qwen4_qsa_top512": "needs a GPU (QSA top-512 radix selector)",
+    "test_nemotron_h_chat_cpu": "needs a NemotronH model directory (its tokenizer.json and chat_template.jinja)",
+    "test_nemotron_h_logit_gate": "needs a GPU, a NemotronH xebit4_mixed checkpoint and the CPU reference logits",
+    "test_nemotron_h_moe_gpu": "needs a GPU and the kernel pack (NemotronH XeBit4 relu^2 expert chain vs CPU reference)",
+    "test_nemotron_h_ops_gpu": "needs a GPU and the kernel pack (NemotronH Mamba-2 / router / norm kernels vs CPU reference)",
+    "test_nemotron_h_verify_gpu": "needs a GPU, the kernel pack and a NemotronH model directory (verify + Mamba state commit vs serial decode)",
     "test_argmax_stage1_gpu": "needs a GPU (argmax launch geometry on Level Zero)",
     "test_qwen4_prompt_chunk_parity": "needs a Qwen4 model directory and a GPU",
     "test_gemma4_prompt_chunk_parity": "needs a Gemma-4 model directory and a GPU",
@@ -195,6 +236,7 @@ EXCLUDED = {
     "test_tp_full_prefill": "needs a model, a prompt file and two GPUs",
     "test_tool_calling": "needs a live server URL (the server needs a model and a GPU)",
     "test_qwen3_verify_kernels_ocl": "needs pyopencl and an Intel OpenCL runtime; prints SKIP and exits 0 without one",
+    "test_qwen4_qsa_g12_ocl": "needs pyopencl and an Intel Xe2 GPU (DPAS, 2D block reads); prints SKIP and exits 0 without one",
 }
 
 GROUPS = ("cpp", "py", "py-torch")
@@ -242,7 +284,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--group", default="cpp,py", help="comma list of cpp, py, py-torch, or all (default cpp,py)")
     ap.add_argument("--only", default="", help="comma list of suite names")
-    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2)
+    ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 2)
     ap.add_argument("--compile-timeout", type=int, default=300)
     ap.add_argument("--run-timeout", type=int, default=120)
     ap.add_argument("--list", action="store_true", help="print suites and exclusions, run nothing")
