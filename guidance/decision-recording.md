@@ -1,7 +1,7 @@
 # Decision recording
 
 **Record status:** Accepted as the current standing version.
-**Version:** 1.0.0.
+**Version:** 3.0.0.
 **Responsible owner:** Harper Sanford.
 **Created:** 2026-11-14.
 **Last updated:** 2026-12-07.
@@ -48,9 +48,9 @@ Record when changing sources were checked. Preserve the source snapshot or a sta
 
 Write decisions down when made. If a decision is recorded later, identify that delay.
 
-Amend the current record in place. Keep its original creation date and update its most recent update date. Do not add an amendment history section; use repository history for revisions. Do not silently delete the prior record or create conflicting authoritative copies. When a decision domain is replaced by a new record, mark the old record replaced and point to the successor. After every change, repeat the complete quality check below.
+Update the record where it stands. Keep the creation date, change the update date. The repository keeps the revision history. When a decision gets replaced, mark the old record and point to the new one. After every change, repeat the complete quality check below.
 
-If a later reader has to reconstruct a claim that the record presents as settled, treat that as evidence that the record failed. Correct the record itself; do not shift the reconstruction burden to the reader. The reconstruction is the test result. Re-run the complete quality check after the correction. This requirement applies recursively to this guide and to every derived record or output.
+If a later reader has to piece together something the record claims is settled, the record failed. Fix the record so the reader does not have to reconstruct it. The reconstruction is the test result. Re-run the complete quality check after the correction. This requirement applies recursively to this guide and to every derived record or output.
 
 ## Drafting-time uncertainty check
 
@@ -68,7 +68,7 @@ A reply is a displayed text message. A turn can yield several replies. Every rep
 
 `Status: <complete | pending input | incomplete | cannot verify>; Responsible owner: <person>; Author: <person or assistant>; Date: <date>; Scope: <task or subject>`
 
-Do not omit these four fields from conversational replies. Then check each reply and derived output:
+Every reply starts with these five fields. Then check each reply and derived output:
 
 1. Can a person without the conversation identify the header's status, responsible owner, author, date, and scope, plus the evidence, pending questions and resolution conditions, dependencies, and next action?
 2. Are all references and dependencies identified by their role, requirement, status, and authoritative source?
@@ -76,7 +76,7 @@ Do not omit these four fields from conversational replies. Then check each reply
 4. If a parent output is needed, is that dependency explicit, and does the same check pass recursively through every parent in the chain until a self-contained source is reached?
 5. Were changing sources preserved and dated, and was the complete check repeated after every revision?
 
-If an item fails or cannot be checked, state the gap and do not present the affected material as complete. The independent reviewer should represent the intended audience and must not have participated in creating the item. An author or model cannot certify its own work. A responsible human adjudicates the usability review. A later reader's review does not automatically cover subsequent revisions.
+When something fails or cannot be checked, name the gap. Mark the material incomplete until the gap is resolved. The independent reviewer should represent the intended audience and must not have participated in creating the item. An author or model cannot certify its own work. A responsible human adjudicates the usability review. A later reader's review does not automatically cover subsequent revisions.
 
 ## Provenance and unresolved status
 

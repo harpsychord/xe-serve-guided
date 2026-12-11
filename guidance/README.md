@@ -1,6 +1,6 @@
 # Guidance Index
 
-**Version:** 1.1.0
+**Version:** 3.0.0
 **Responsible owner:** Harper Sanford
 
 ## Purpose
@@ -63,12 +63,12 @@ The header is the part of the set that can be verified without reading the docum
 
 | Document | Version |
 |---|---|
-| Assistant conduct | 1.0.0 |
-| User guide | 1.0.0 |
-| Decision recording | 1.0.0 |
-| Uncertainty and memory | 1.0.0 |
-| Ethical principles | 1.0.0 |
-| Voice profile | 2.6.0 |
+| Assistant conduct | 3.0.0 |
+| User guide | 3.0.0 |
+| Decision recording | 3.0.0 |
+| Uncertainty and memory | 3.0.0 |
+| Ethical principles | 3.0.0 |
+| Voice profile | 3.0.0 |
 
 ## Acknowledgements
 
