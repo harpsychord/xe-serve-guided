@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // CPU-only unit test suite for Native Qwen4 Vision (qwen4_moe_vision + interleaved 3D M-RoPE).
 // Requires NO GPU. Optional arguments:
 //   --png <test_256.png> --ref <ref_256.bin> --vision <file_or_dir> --tokenizer <model_dir>
@@ -56,6 +59,29 @@ void test_base64_and_data_uri() {
 
     check(!xe2::vision::parse_image_data_uri("data:text/plain;base64,SGVsbG8=", out, err),
           "data_uri: rejects non-image MIME type");
+}
+
+void test_image_embedding_cache() {
+    auto first = std::make_shared<const std::vector<uint16_t>>(4, 17);
+    auto second = std::make_shared<const std::vector<uint16_t>>(4, 18);
+    auto third = std::make_shared<const std::vector<uint16_t>>(4, 19);
+    xe2::Qwen4ImageCache cache((first->capacity() + second->capacity()) * sizeof(uint16_t));
+    const xe2::Sha256Digest a{1}, b{2}, c{3};
+    cache.remember(a, first);
+    cache.remember(b, second);
+    auto active = cache.find(b);
+    check(cache.find(a) == first && !cache.find(c), "vision cache matches the full image digest");
+    cache.remember(c, third);
+    check(cache.find(a) == first && !cache.find(b) && cache.find(c) == third,
+          "vision cache evicts by bytes and last use");
+    check(active == second && active->at(0) == 18, "vision cache retains embeddings used by active prompts");
+    const auto stats = cache.stats();
+    check(stats.entries == 2 && stats.bytes == 16 && stats.hits == 4 &&
+              stats.misses == 2 && stats.evictions == 1, "vision cache exports aggregate counters");
+    xe2::Qwen4ImageCache disabled(0);
+    disabled.remember(a, first);
+    check(!disabled.find(a) && disabled.stats().entries == 0 && disabled.stats().bytes == 0,
+          "zero vision cache capacity leaves the caller's embeddings usable");
 }
 
 void test_smart_resize_and_bicubic() {
@@ -165,6 +191,24 @@ void test_mrope_positions() {
     check(plan.pos_w == exp_w, "M-RoPE 2-image: pos_w matches PyTorch Qwen3_5Model.get_rope_index bit-for-bit");
     check(plan.mrope_delta == -5, "M-RoPE 2-image: mrope_delta == -5 matches PyTorch");
 
+    xe2::Qwen4VisionContext context;
+    context.pos_t = plan.pos_t;
+    context.pos_h = plan.pos_h;
+    context.pos_w = plan.pos_w;
+    context.mrope_delta = plan.mrope_delta;
+    check(context.rotary_position(5 & ~3) == std::array<int, 3>{3, 3, 4},
+          "QSA boundary uses the first token's image coordinates before the current chunk");
+    check(context.rotary_position(25 & ~3) == std::array<int, 3>{19, 19, 19},
+          "QSA boundary after the prompt uses the shifted text coordinates");
+    context.pos_t.resize(7);
+    context.pos_h.resize(7);
+    context.pos_w.resize(7);
+    context.mrope_delta = -2;
+    const auto tail = context.decode_tail();
+    check(tail.pos == 4 && tail.position(4, context.mrope_delta) == std::array<int, 3>{3, 3, 4} &&
+          tail.position(8, context.mrope_delta) == std::array<int, 3>{6, 6, 6},
+          "QSA multi-slot decode keeps the final partial group's coordinates");
+
     // Fail-closed on mismatched grid count or token count
     std::vector<std::pair<int, int>> bad_grids = {{4, 4}};
     check(!xe2::vision::compute_mrope_positions(ids, bad_grids, plan, err),
@@ -272,6 +316,7 @@ int main(int argc, char** argv) {
     }
 
     test_base64_and_data_uri();
+    test_image_embedding_cache();
     test_smart_resize_and_bicubic();
     test_pos_embed_and_2d_rope_math();
     test_mrope_positions();

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // OpenAI Responses API adapter: POST /v1/responses (the wire format of newer coding-agent CLIs).
 //
@@ -5,12 +8,14 @@
 // function_call, function_call_output, custom_tool_call[_output]) + tools onto the OpenAI
 // chat-completions body the server already validates and renders. Response side: ResponseAssembler
 // turns generation events into a Response object or the Responses SSE event sequence.
-// Stateless: previous_response_id is refused (clients that send the full input work unchanged).
+// The HTTP server resolves previous_response_id and supplies the ordered input segments.
 // Header-only and socket-free so it can be unit-tested without a GPU.
 #include "json_mini.hpp"
 #include "proto_common.hpp"
 
 #include <algorithm>
+#include <ranges>
+#include <span>
 #include <set>
 #include <string>
 #include <vector>
@@ -59,10 +64,48 @@ inline std::string content_text(const JsonVal& c, std::vector<std::string>& warn
             out += proto::kDocumentOmitted;
             warnings.push_back("input_file replaced with a text placeholder (model is text-only)");
         } else if (!ty.empty()) {
-            warnings.push_back("unsupported content part '" + ty.substr(0, 40) + "' skipped");
+            warnings.push_back("unsupported Responses content part skipped");
         }
     }
     return out;
+}
+
+// Parts array holding at least one input_image -> chat content parts (text + image_url), for vision
+// servers. Returns false, leaving `out` untouched, when there is no image so the text path applies.
+inline bool multimodal_parts(const JsonVal& c, JsonVal& out, std::vector<std::string>& warnings) {
+    if (c.type != JsonVal::Array ||
+        std::ranges::none_of(c.arr, [](const JsonVal& p) { return jget_str(p, "type") == "input_image"; })) {
+        return false;
+    }
+    out = jv_arr();
+    auto push_text = [&](const std::string& t) {
+        JsonVal tp = jv_obj();
+        tp.obj["type"] = jv_str("text");
+        tp.obj["text"] = jv_str(t);
+        out.arr.push_back(std::move(tp));
+    };
+    for (const auto& p : c.arr) {
+        if (p.type == JsonVal::String) { push_text(p.str); continue; }
+        const std::string pty = jget_str(p, "type");
+        if (pty == "input_text" || pty == "text") {
+            push_text(jget_str(p, "text"));
+        } else if (pty == "input_image") {
+            std::string url = jget_str(p, "image_url");
+            if (url.empty()) {
+                if (const JsonVal* iu = jget(p, "image_url"); iu && iu->type == JsonVal::Object) url = jget_str(*iu, "url");
+            }
+            JsonVal iu = jv_obj();
+            iu.obj["url"] = jv_str(url);
+            JsonVal ip = jv_obj();
+            ip.obj["type"] = jv_str("image_url");
+            ip.obj["image_url"] = std::move(iu);
+            out.arr.push_back(std::move(ip));
+        } else if (pty == "input_file") {
+            push_text(proto::kDocumentOmitted);
+            warnings.push_back("input_file replaced with a text placeholder (model is text-only)");
+        }
+    }
+    return true;
 }
 
 inline JsonVal string_param_schema() {
@@ -86,29 +129,53 @@ inline JsonVal string_param_schema() {
 // string parameter `input` and reported back as custom_tool_call items.
 inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                               std::vector<std::string>& warnings, std::set<std::string>& custom_tools,
-                              bool vision_enabled = false) {
+                              bool vision_enabled = false,
+                              std::span<const std::span<const JsonVal>> input_segments = {}) {
     if (in.type != JsonVal::Object) { err = "Body must be a JSON object"; return false; }
     if (const JsonVal* prev = jget(in, "previous_response_id"); prev && prev->type == JsonVal::String && !prev->str.empty()) {
-        err = "previous_response_id is not supported: this server is stateless, send the full conversation in 'input'";
+        err = "previous_response_id must be resolved before translation";
         return false;
     }
     out = jv_obj();
     custom_tools.clear();
 
-    if (const JsonVal* v = jget(in, "max_output_tokens"); v && v->type == JsonVal::Number) out.obj["max_tokens"] = *v;
-    for (const char* k : {"temperature", "top_p"}) {
-        if (const JsonVal* v = jget(in, k); v && v->type == JsonVal::Number) out.obj[k] = *v;
+    if (const JsonVal* v = jget(in, "max_output_tokens"); v && v->type != JsonVal::Null) {
+        if (v->type != JsonVal::Number) { err = "max_output_tokens must be a number"; return false; }
+        out.obj["max_tokens"] = *v;
     }
-    if (const JsonVal* v = jget(in, "stream"); v && v->type == JsonVal::Bool) out.obj["stream"] = *v;
-    if (const JsonVal* r = jget(in, "reasoning"); r && r->type == JsonVal::Object && jget(*r, "effort")) {
+    for (const char* k : {"temperature", "top_p", "top_k", "min_p", "presence_penalty",
+                          "frequency_penalty", "repetition_penalty", "typical_p", "seed",
+                          "thinking_token_budget", "reasoning_budget", "chat_template_kwargs"}) {
+        if (const JsonVal* v = jget(in, k); v && v->type != JsonVal::Null) out.obj[k] = *v;
+    }
+    if (const JsonVal* v = jget(in, "stream"); v && v->type != JsonVal::Null) out.obj["stream"] = *v;
+    if (const JsonVal* r = jget(in, "reasoning"); r && r->type == JsonVal::Object) {
         JsonVal ro = jv_obj();
-        ro.obj["effort"] = *jget(*r, "effort");
-        out.obj["reasoning"] = std::move(ro);
+        if (const JsonVal* ef = jget(*r, "effort")) ro.obj["effort"] = *ef;
+        if (const JsonVal* bt = jget(*r, "budget_tokens")) ro.obj["budget_tokens"] = *bt;
+        if (const JsonVal* mt = jget(*r, "max_tokens")) ro.obj["max_tokens"] = *mt;
+        if (!ro.obj.empty()) out.obj["reasoning"] = std::move(ro);
     }
-    if (const JsonVal* t = jget(in, "text"); t && t->type == JsonVal::Object) {
-        const JsonVal* f = jget(*t, "format");
-        if (f && jget_str(*f, "type") != "" && jget_str(*f, "type") != "text") {
-            warnings.push_back("text.format '" + jget_str(*f, "type") + "' is not enforced (output is unconstrained)");
+    if (const JsonVal* t = jget(in, "text"); t && t->type != JsonVal::Null) {
+        if (t->type != JsonVal::Object) { err = "text must be an object"; return false; }
+        if (const JsonVal* f = jget(*t, "format"); f && f->type != JsonVal::Null) {
+            const std::string type = jget_str(*f, "type");
+            if (type != "text" && type != "json_object" && type != "json_schema") {
+                err = "text.format must be an object with type \"text\", \"json_object\" or \"json_schema\"";
+                return false;
+            }
+            if (type != "text") {
+                JsonVal format = jv_obj();
+                format.obj["type"] = jv_str(type);
+                if (type == "json_schema") {
+                    JsonVal schema = jv_obj();
+                    for (const char* k : {"name", "schema", "strict", "description"}) {
+                        if (const JsonVal* v = jget(*f, k)) schema.obj[k] = *v;
+                    }
+                    format.obj["json_schema"] = std::move(schema);
+                }
+                out.obj["response_format"] = std::move(format);
+            }
         }
     }
 
@@ -120,7 +187,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
             const JsonVal& t = tools->arr[i];
             const std::string ty = jget_str(t, "type");
             if (ty != "function" && ty != "custom") {
-                warnings.push_back("tool type '" + ty.substr(0, 40) + "' is not available locally and was skipped");
+                warnings.push_back("unsupported Responses tool type skipped");
                 continue;
             }
             const std::string name = jget_str(t, "name");
@@ -161,7 +228,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 o.obj["function"] = std::move(f);
                 out.obj["tool_choice"] = std::move(o);
             } else {
-                warnings.push_back("tool_choice type '" + ty.substr(0, 40) + "' treated as \"auto\"");
+                warnings.push_back("unsupported Responses tool_choice type treated as \"auto\"");
             }
         }
     }
@@ -175,13 +242,19 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         msgs.arr.push_back(std::move(m));
     }
     const JsonVal* input = jget(in, "input");
-    if (!input || input->type == JsonVal::Null) { err = "Missing 'input'"; return false; }
-    if (input->type == JsonVal::String) {
+    if (input_segments.empty() && (!input || input->type == JsonVal::Null)) {
+        err = "Missing 'input'";
+        return false;
+    }
+    if (input_segments.empty() && input->type == JsonVal::String) {
         JsonVal m = jv_obj();
         m.obj["role"] = jv_str("user");
         m.obj["content"] = *input;
         msgs.arr.push_back(std::move(m));
-    } else if (input->type == JsonVal::Array) {
+    } else if (!input_segments.empty() || input->type == JsonVal::Array) {
+        const std::span<const JsonVal> single = input_segments.empty()
+            ? std::span<const JsonVal>(input->arr) : std::span<const JsonVal>{};
+        if (input_segments.empty()) input_segments = {&single, 1};
         long cur_assistant = -1; // index in msgs of the assistant turn still being assembled
         std::string pending_reasoning;
         auto new_assistant = [&]() -> JsonVal& {
@@ -206,9 +279,9 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
             c.obj["function"] = std::move(fn);
             a->obj["tool_calls"].arr.push_back(std::move(c));
         };
-        for (size_t i = 0; i < input->arr.size(); ++i) {
-            const JsonVal& it = input->arr[i];
-            const std::string where = "input[" + std::to_string(i) + "]";
+        size_t i = 0;
+        for (const JsonVal& it : input_segments | std::views::join) {
+            const std::string where = "input[" + std::to_string(i++) + "]";
             if (it.type != JsonVal::Object) { err = where + " must be an object"; return false; }
             std::string ty = jget_str(it, "type");
             if (ty.empty() && jget(it, "role")) ty = "message";
@@ -219,52 +292,8 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                     return false;
                 }
                 const JsonVal* c = jget(it, "content");
-                bool built_mm = false;
-                JsonVal mm_arr = jv_arr();
-                if (vision_enabled && role == "user" && c && c->type == JsonVal::Array) {
-                    bool any_img = false;
-                    for (const auto& p : c->arr) {
-                        if (p.type == JsonVal::Object && jget_str(p, "type") == "input_image") { any_img = true; break; }
-                    }
-                    if (any_img) {
-                        built_mm = true;
-                        for (const auto& p : c->arr) {
-                            if (p.type == JsonVal::String) {
-                                JsonVal tp = jv_obj();
-                                tp.obj["type"] = jv_str("text");
-                                tp.obj["text"] = jv_str(p.str);
-                                mm_arr.arr.push_back(std::move(tp));
-                                continue;
-                            }
-                            const std::string pty = jget_str(p, "type");
-                            if (pty == "input_text" || pty == "text") {
-                                JsonVal tp = jv_obj();
-                                tp.obj["type"] = jv_str("text");
-                                tp.obj["text"] = jv_str(jget_str(p, "text"));
-                                mm_arr.arr.push_back(std::move(tp));
-                            } else if (pty == "input_image") {
-                                std::string url = jget_str(p, "image_url");
-                                if (url.empty()) {
-                                    if (const JsonVal* iu = jget(p, "image_url"); iu && iu->type == JsonVal::Object) {
-                                        url = jget_str(*iu, "url");
-                                    }
-                                }
-                                JsonVal iu = jv_obj();
-                                iu.obj["url"] = jv_str(url);
-                                JsonVal ip = jv_obj();
-                                ip.obj["type"] = jv_str("image_url");
-                                ip.obj["image_url"] = std::move(iu);
-                                mm_arr.arr.push_back(std::move(ip));
-                            } else if (pty == "input_file") {
-                                JsonVal tp = jv_obj();
-                                tp.obj["type"] = jv_str("text");
-                                tp.obj["text"] = jv_str(proto::kDocumentOmitted);
-                                mm_arr.arr.push_back(std::move(tp));
-                                warnings.push_back("input_file replaced with a text placeholder (model is text-only)");
-                            }
-                        }
-                    }
-                }
+                JsonVal mm_arr;
+                const bool built_mm = vision_enabled && role == "user" && c && detail::multimodal_parts(*c, mm_arr, warnings);
                 std::string text = (c && !built_mm) ? detail::content_text(*c, warnings) : "";
                 if (role == "assistant") {
                     const bool reuse = cur_assistant >= 0 && pending_reasoning.empty() &&
@@ -316,12 +345,17 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 JsonVal m = jv_obj();
                 m.obj["role"] = jv_str("tool");
                 m.obj["tool_call_id"] = jv_str(call_id);
-                m.obj["content"] = jv_str(o ? detail::content_text(*o, warnings) : "");
+                JsonVal mm_arr;
+                if (vision_enabled && o && detail::multimodal_parts(*o, mm_arr, warnings)) {
+                    m.obj["content"] = std::move(mm_arr);
+                } else {
+                    m.obj["content"] = jv_str(o ? detail::content_text(*o, warnings) : "");
+                }
                 msgs.arr.push_back(std::move(m));
                 cur_assistant = -1;
                 pending_reasoning.clear();
             } else {
-                warnings.push_back("input item type '" + ty.substr(0, 40) + "' is not supported and was skipped");
+                warnings.push_back("unsupported Responses input item skipped");
             }
         }
     } else {
@@ -341,6 +375,14 @@ public:
         : id_(std::move(id)), model_(std::move(model)), created_at_(created_at), custom_tools_(std::move(custom_tools)) {}
 
     const std::string& id() const { return id_; }
+    const std::vector<std::string>& output_items() const { return items_; }
+
+    void history(std::string previous_id, bool store) {
+        previous_id_ = std::move(previous_id);
+        store_ = store;
+    }
+
+    void stored(bool value) { store_ = value; }
 
     std::string begin() {
         const std::string r = response_json("in_progress", nullptr, false);
@@ -449,10 +491,16 @@ public:
     // Closes open items and emits response.completed. A length cut-off still ends with
     // response.completed (clients then continue the turn), but the Response carries
     // status "incomplete" and incomplete_details.reason = "max_output_tokens".
-    std::string finish(const proto::UsageCounts& u, bool truncated) {
+    std::string finish_items() {
         std::string out = close_open();
         lead_ws_.clear();
-        out += ev("response.completed", "\"response\":" + response_json(truncated ? "incomplete" : "completed", &u, truncated));
+        return out;
+    }
+
+    std::string finish(const proto::UsageCounts& u, bool truncated, const std::string& timings = "") {
+        std::string out = finish_items();
+        out += ev("response.completed", "\"response\":" +
+                  response_json(truncated ? "incomplete" : "completed", &u, truncated, timings));
         return out;
     }
 
@@ -470,7 +518,8 @@ public:
     }
 
     // Full Response object. `u` may be null (no usage yet). Closes any open item.
-    std::string response_json(const std::string& status, const proto::UsageCounts* u, bool truncated) {
+    std::string response_json(const std::string& status, const proto::UsageCounts* u, bool truncated,
+                              const std::string& timings = "") {
         if (status != "in_progress") close_open();
         std::string output = "[";
         for (size_t i = 0; i < items_.size(); ++i) {
@@ -489,7 +538,11 @@ public:
         }
         return "{\"id\":" + json_escape(id_) + ",\"object\":\"response\",\"created_at\":" + std::to_string(created_at_) +
                ",\"status\":" + json_escape(status) + ",\"model\":" + json_escape(model_) + ",\"output\":" + output +
-               ",\"usage\":" + usage + ",\"error\":null,\"incomplete_details\":" +
+               ",\"usage\":" + usage + ",\"previous_response_id\":" +
+               (previous_id_.empty() ? std::string("null") : json_escape(previous_id_)) +
+               ",\"store\":" + (store_ ? "true" : "false") +
+               (timings.empty() ? "" : ",\"timings\":" + timings) +
+               ",\"error\":null,\"incomplete_details\":" +
                (truncated ? std::string("{\"reason\":\"max_output_tokens\"}") : std::string("null")) + "}";
     }
 
@@ -531,6 +584,8 @@ private:
     }
 
     std::string id_;
+    std::string previous_id_;
+    bool store_ = false;
     std::string model_;
     long long created_at_ = 0;
     std::set<std::string> custom_tools_;

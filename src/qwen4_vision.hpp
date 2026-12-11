@@ -1,46 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 // Native Qwen4 Vision Encoder (qwen4_moe_vision: 27L ViT + 2x2 Spatial Merger)
 // and Interleaved 3D M-RoPE Position Planner for xe-serve.
+//
+// Qwen4VisionConfig and the weight-residency planner (--vision-residency) live in qwen4_vision_residency.hpp,
+// which needs no Level Zero headers.
 
 #include "l0_runtime.hpp"
+#include "qwen4_image_cache.hpp"
+#include "qwen4_vision_residency.hpp"
 #include "safetensors.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace xe2 {
-
-struct Qwen4VisionConfig {
-    int depth = 27;
-    int hidden_size = 1152;
-    int intermediate_size = 4304;
-    int num_heads = 16;
-    int head_dim = 72;
-    int in_channels = 3;
-    int patch_size = 16;
-    int spatial_merge_size = 2;
-    int temporal_patch_size = 2;
-    int out_hidden_size = 2048;
-    int num_position_embeddings = 2304; // 48 x 48
-    int pos_grid_side = 48;
-    float layernorm_eps = 1e-6f;
-    double rope_theta = 10000.0;
-
-    // Preprocessor defaults matching Qwen2VLImageProcessorFast / preprocessor_config.json
-    // Default max_pixels safely caps single-image VRAM at ~2048x2048 (4096 merged tokens);
-    // override up to 16777216 via XE_VISION_MAX_PIXELS.
-    int min_pixels = 65536;          // 256 * 256
-    int max_pixels = 2048 * 2048;    // 4194304
-
-    // Qwen4 multimodal special token IDs
-    int32_t vision_start_token_id = 248053;
-    int32_t vision_end_token_id   = 248054;
-    int32_t image_token_id        = 248056;
-    int32_t video_token_id        = 248057;
-};
 
 struct Qwen4MRoPEPlan {
     std::vector<int32_t> pos_t;
@@ -60,6 +41,16 @@ struct Qwen4ImageInput {
 
 // Prompt-level multimodal attachment passed into Qwen4Engine / Qwen4TPGroup.
 struct Qwen4VisionContext {
+    struct RotaryTail {
+        int pos = -1;
+        std::array<int, 3> coords{};
+
+        std::array<int, 3> position(int logical, int delta) const {
+            const int shifted = logical + delta;
+            return logical == pos ? coords : std::array<int, 3>{shifted, shifted, shifted};
+        }
+    };
+
     // One entry per image occurrence in prompt_ids:
     // prompt_pos is the starting token index of the <|image_pad|> run,
     // num_tokens == embeds_bf16.size() / 2048.
@@ -73,8 +64,22 @@ struct Qwen4VisionContext {
     std::vector<int32_t> pos_h; // [prompt_len]
     std::vector<int32_t> pos_w; // [prompt_len]
     int32_t mrope_delta = 0;
+    RotaryTail rotary_tail;
 
-    bool active() const { return !spans.empty() || !pos_t.empty() || mrope_delta != 0; }
+    bool active() const { return !spans.empty() || !pos_t.empty() || mrope_delta != 0 || rotary_tail.pos >= 0; }
+
+    std::array<int, 3> rotary_position(int pos) const {
+        if (pos >= 0 && pos < static_cast<int>(pos_t.size()))
+            return {pos_t[pos], pos_h[pos], pos_w[pos]};
+        return rotary_tail.position(pos, mrope_delta);
+    }
+
+    RotaryTail decode_tail() const {
+        const int end = static_cast<int>(pos_t.size());
+        if ((end & 3) == 0) return rotary_tail;
+        const int start = end & ~3;
+        return {start, rotary_position(start)};
+    }
 };
 
 namespace vision {
@@ -92,7 +97,7 @@ inline uint64_t hash_bytes_fnv1a64(const uint8_t* data, size_t len) {
     return h;
 }
 
-inline bool decode_base64(const std::string& b64, std::vector<uint8_t>& out, std::string& err) {
+inline bool decode_base64(std::string_view b64, std::vector<uint8_t>& out, std::string& err) {
     static const int8_t kDec[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-2,-2,-1,-1,-2,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -146,14 +151,14 @@ inline bool decode_base64(const std::string& b64, std::vector<uint8_t>& out, std
     return true;
 }
 
-inline bool parse_image_data_uri(const std::string& url, std::vector<uint8_t>& out_bytes, std::string& err) {
+inline bool parse_image_data_uri(std::string_view url, std::vector<uint8_t>& out_bytes, std::string& err) {
     // Expect: data:image/<subtype>;base64,<payload> (case-insensitive prefix)
     if (url.size() < 18) {
         err = "Invalid image_url: expected a data:image/...;base64,... URI";
         return false;
     }
     auto lower_prefix = [&](size_t n) {
-        std::string s = url.substr(0, std::min(n, url.size()));
+        std::string s(url.substr(0, n));
         for (char& ch : s) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
         return s;
     };
@@ -213,29 +218,44 @@ void open_vision_safetensors(SafetensorsStore& st, const std::string& vision_pat
 // Fail-closed validation of all 333 BF16 model.visual.* tensors and exact shapes.
 bool validate_vision_safetensors(const SafetensorsStore& st, const Qwen4VisionConfig& cfg, std::string& err);
 
-// Loads vision_config overrides from <dir>/config.json if present.
-void load_vision_config_from_dir(const std::string& dir, Qwen4VisionConfig& cfg);
-
 } // namespace vision
 
 class Qwen4VisionEncoder {
 public:
     Qwen4VisionConfig cfg_;
 
+    // residency vram: every weight is uploaded once and stays in VRAM for the lifetime of the encoder.
+    // residency ram (Issue #81): the weights live in one pinned host-RAM buffer and an encode copies one group at a
+    // time (stem, block, merger) into a VRAM arena that is freed when the encode ends.
     Qwen4VisionEncoder(L0Runtime& l0,
                        const std::string& kernel_dir,
                        const std::string& vision_path,
-                       const std::string& model_dir = "");
+                       const std::string& model_dir = "",
+                       VisionWeightResidency residency = VisionWeightResidency::Device,
+                       size_t image_cache_bytes = Qwen4ImageCache::default_capacity_bytes);
     ~Qwen4VisionEncoder();
 
     Qwen4VisionEncoder(const Qwen4VisionEncoder&) = delete;
     Qwen4VisionEncoder& operator=(const Qwen4VisionEncoder&) = delete;
+
+    Qwen4ImageCache::Stats image_cache_stats() const { return image_cache_.stats(); }
+    VisionWeightResidency residency() const { return residency_; }
+    // Bytes of ViT weights held in host RAM (0 under `vram`).
+    uint64_t host_weight_bytes() const { return host_weights_ ? (uint64_t)host_layout_.total_bytes : 0; }
+    // VRAM that is not weight: scratch under `vram` (kept between encodes); under `ram` also the arena and the RoPE
+    // table, all released after an encode. The peak is the high-water mark since construction.
+    uint64_t transient_vram_bytes() const { return transient_vram_bytes_; }
+    uint64_t transient_vram_peak_bytes() const { return transient_vram_peak_; }
 
     // Decodes raw image bytes (PNG/JPEG/etc.), smart-resizes, patchifies, runs 27L ViT + merger on GPU.
     bool encode_image(const uint8_t* bytes, size_t len,
                       int& out_grid_h, int& out_grid_w,
                       std::vector<uint16_t>& out_embeds_bf16,
                       std::string& err);
+
+    Qwen4ImageCache::Embeddings prompt_embeddings(
+        const Sha256Digest& digest, const uint8_t* bytes, size_t len,
+        int grid_h, int grid_w, int tokens, std::string& err);
 
     // Runs 27L ViT + merger directly on pre-built [grid_h*grid_w, 1536] BF16 patches.
     // Optional debug outputs receive post-pos_embed and post-block0 FP32 activations when non-null.
@@ -250,6 +270,8 @@ public:
                             std::string& err) const;
 
 private:
+    Qwen4ImageCache image_cache_;
+
     struct BlockWeights {
         void* norm1_w = nullptr;
         void* norm1_b = nullptr;
@@ -270,11 +292,12 @@ private:
     ze_kernel_handle_t k_pos_add_ = nullptr;
     ze_kernel_handle_t k_ln_ = nullptr;
     ze_kernel_handle_t k_gemm_ = nullptr;
-    ze_kernel_handle_t k_act_add_ = nullptr;
     ze_kernel_handle_t k_rope_2d_ = nullptr;
-    ze_kernel_handle_t k_sdpa_ = nullptr;
+    ze_kernel_handle_t k_qk_ = nullptr;
+    ze_kernel_handle_t k_softmax_ = nullptr;
+    ze_kernel_handle_t k_pv_ = nullptr;
 
-    // Device weights (~852 MiB total BF16)
+    // Device weights (~852 MiB total BF16). Under `ram` they point into d_arena_ for the group staged last.
     void* d_patch_w_ = nullptr;
     void* d_patch_b_ = nullptr;
     void* d_pos_emb_ = nullptr;
@@ -285,29 +308,54 @@ private:
     void* d_merger_fc1_b_  = nullptr;
     void* d_merger_fc2_w_  = nullptr;
     void* d_merger_fc2_b_  = nullptr;
-    void* d_inv_freq_      = nullptr; // [18] FP32
+    void* d_inv_freq_      = nullptr; // [18] FP32: persistent under `vram`, per encode under `ram`
+
+    // `ram` residency: one host buffer laid out by vision::plan_host_weights(), uploaded group by group.
+    VisionWeightResidency residency_ = VisionWeightResidency::Device;
+    vision::HostWeightLayout host_layout_;
+    uint8_t* host_weights_ = nullptr;
+    bool host_weights_imported_ = false; // alloc_imported_host() memory, released through free_imported_host()
+    std::vector<float> inv_freq_;
+    void* d_arena_ = nullptr;
+    size_t arena_bytes_ = 0;
+    size_t scratch_bytes_ = 0;
+    uint64_t transient_vram_bytes_ = 0;
+    uint64_t transient_vram_peak_ = 0;
 
     // Lazily grown scratch buffers
     int scratch_cap_patches_ = 0;
-    void* d_patches_    = nullptr;
     void* d_hidden_     = nullptr;
     void* d_norm_       = nullptr;
     void* d_qkv_        = nullptr;
     void* d_q_          = nullptr;
     void* d_k_          = nullptr;
     void* d_v_          = nullptr;
-    void* d_attn_out_   = nullptr;
-    void* d_proj_out_   = nullptr;
     void* d_mlp_mid_    = nullptr;
-    void* d_merger_mid_ = nullptr;
-    void* d_merger_out_ = nullptr;
+    void* d_scores_     = nullptr;
+    void* d_probs_      = nullptr;
+    void* d_reciprocals_ = nullptr;
     std::vector<void*> weight_allocs_;
     std::vector<void*> scratch_allocs_;
 
     void* upload_bf16_tensor(const SafetensorsStore& st, const std::string& name);
+    void upload_device_weights(const SafetensorsStore& st);
+    void load_host_weights(const SafetensorsStore& st);
+    void free_host_weights() noexcept;
+    void account_transient();
     void ensure_scratch(int n_patches);
     void free_scratch();
-    void launch_gemm(void* A, void* W, void* bias, void* Y, int M, int N, int K);
+    // `ram` path: the arena and RoPE table of one encode, and the group staging that fills the arena.
+    // upload_inv_freq() serves both residencies.
+    void upload_inv_freq();
+    void ensure_transient();
+    void stage_group(size_t group_offset, size_t group_bytes);
+    void release_transient();
+    void encode_patches_impl(const uint16_t* patches_bf16, int grid_h, int grid_w,
+                             std::vector<uint16_t>& out_embeds_bf16,
+                             std::vector<float>* dbg_after_pe, std::vector<float>* dbg_after_b0);
+    enum class Epilogue { Projection = 0, GeluTanh = 1, GeluErf = 2, Residual = 3 };
+    void launch_gemm(void* A, void* W, void* bias, void* Y, int M, int N, int K,
+                     Epilogue epilogue = Epilogue::Projection);
 };
 
 } // namespace xe2

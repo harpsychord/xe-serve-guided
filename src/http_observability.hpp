@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
 
 #include "http_server.hpp"
@@ -148,7 +151,7 @@ struct HttpLogprob {
 };
 
 inline std::string format_logprobs(const Tokenizer& tok, std::span<const HttpLogprob> tokens, bool chat) {
-    std::string content, text, chosen, alternatives, offsets;
+    std::string content, text, chosen, alternatives, offsets, ids;
     bool first = true;
     for (const auto& row : tokens) {
         const auto& p = row.info;
@@ -167,9 +170,11 @@ inline std::string format_logprobs(const Tokenizer& tok, std::span<const HttpLog
                 text += ',';
                 chosen += ',';
                 alternatives += ',';
+                ids += ',';
                 offsets += ',';
             }
             text += json_escape(token_display(tok, p.token));
+            ids += std::to_string(p.token);
             chosen += probability_json(p.logprob);
             offsets += std::to_string(row.offset);
             alternatives += '{';
@@ -186,7 +191,7 @@ inline std::string format_logprobs(const Tokenizer& tok, std::span<const HttpLog
         first = false;
     }
     if (chat) return "{\"content\":[" + content + "]}";
-    return "{\"tokens\":[" + text + "],\"token_logprobs\":[" + chosen + "],\"top_logprobs\":[" +
+    return "{\"tokens\":[" + text + "],\"token_ids\":[" + ids + "],\"token_logprobs\":[" + chosen + "],\"top_logprobs\":[" +
            alternatives + "],\"text_offset\":[" + offsets + "]}";
 }
 

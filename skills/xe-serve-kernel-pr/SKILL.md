@@ -1,0 +1,162 @@
+---
+name: xe-serve-kernel-pr
+description: Step-by-step recipe for contributing a verified Xe2 OpenCL kernel optimization PR to xe-serve, including measurement, launch geometry, zero-spill builds, differential correctness, AB/BA benchmarking, live greedy parity, static gates, and changelog evidence.
+---
+
+# xe-serve kernel PR recipe
+
+Use this sequence for any OpenCL kernel, kernel launch geometry, command-list replay, or compiler-flag optimization. Do not skip ahead: most rejected kernel ideas fail before the kernel edit.
+
+## 1. Measure the real step-time share
+
+1. Capture a production-like baseline with the exact model, quantization tier, context depth, concurrency, speculative mode, and sampling mode you intend to improve.
+2. Use `XE_SERVE_TS_PROFILE=1` for per-kernel GPU time and `XE_SERVE_HOST_PROFILE=1` for host phases. Read `docs/optimization_playbook.md` first: timestamp profiling disables graph replay/deferral, so it explains kernel placement but does not reproduce production wall time.
+3. Compute bytes and arithmetic floor for the candidate kernel. For Qwen4, `python3 skills/xe-serve-kernel-pr/scripts/qwen4_flops_bytes.py <checkpoint>/config.json --mode prefill|decode ...` lists every weight matmul with FLOPs and bytes from the checkpoint config and turns a measured time into achieved TOPS and GB/s against peaks you pass and cite (`--only dense` keeps the INT8 peak matched to the INT8 projections; dense W8A8 8K prefill is 23.02 TFLOP). It counts weight matmuls only, so attention, GDN recurrence and KV traffic still need their own arithmetic. Its tests: `python3 tests/test_qwen4_flops_bytes.py`. If the kernel is only a tiny share of end-to-end step time, or already near its memory/XMX floor, stop and document the arithmetic.
+4. State the expected end-to-end ceiling before editing: `step_ms_without_kernel / step_ms_total`, not isolated kernel speedup.
+
+## 2. Inspect launch geometry and exactness constraints
+
+Before writing code, record:
+
+- `gws`/`lws` in work-items and groups, waves per Xe core, subgroup count, SLM bytes, and whether the shape starves or oversubscribes the GPU;
+- register budget: decode/small-`M` kernels generally target 128 GRF; large prefill tiles target 256 GRF;
+- memory layout, coalescing, alignment, L2 reuse, and whether multiple workgroups reread the same bytes;
+- reduction order. If output must be bit-exact, the order must be fixed and independent of batch size `M`, depth bucket, slot count, and TP mode;
+- subgroup-size attributes and kernel signature. They are ABI, not style;
+- whether the kernel enters a recorded command list. Scalar arguments are frozen at record time; dynamic values need buffers.
+
+Use `skills/intel-xpu-inference-optimisation/scripts/diagnose_kernel.py` for a first occupancy/bandwidth hypothesis, then prove the hypothesis with a targeted probe.
+
+## 3. Implement behind a clean switch when appropriate
+
+- Preserve the old path for A/B when the optimization is nontrivial (`XE_NO_<FEATURE>=1` or an opt-in switch, following existing naming).
+- Fail closed on unsupported geometry rather than silently falling back after partial state mutation.
+- Keep one concern in the PR. Do not combine a kernel change, quantization change, and scheduler change unless they are inseparable.
+- Do not add fast-math pragmas or change compile flags to force a win. If exact division/sqrt or ordered reduction is required, preserve it.
+
+## 4. Build and pass the zero-spill gate
+
+```bash
+./kernels/build_all.sh
+python3 tests/test_kernel_manifest.py
+```
+
+Required outcomes:
+
+- **26-module / 78-file required kernel pack (`v0.14.0`):** `26` required modules (`78` files across `bmg_g21`, `bmg_g31`, and `.spv`; `27` modules / `81` files when optional `qwen3_verify_shared_kv` is built). Key `v0.14.0` kernel counts: `xe2_ops` (`53`), `qwen4_ops` / `qwen4_ops_decode128` (`137`), `qwen4_dflash2` / `qwen4_dflash2_decode128` (`27`), `qwen4_kv_manifold` / `qwen4_kv_manifold_decode128` (`26`), `qwen4_multislot` (`14`), `qwen3_gdn` (`16`), `qwen3_dflash2` (`12`), and the new `inkling2_ops_decode128` twin (`41`).
+- 0 spills for every dispatched kernel on both `bmg_g21` and `bmg_g31`;
+- exact kernel counts updated when kernels are added or removed;
+- every decode-dispatched prefix covered by the `_decode128` filter (enforced by static gate `VER-019` in `tests/audit_static.py`);
+- literal `get_kernel`/`try_get_kernel` lookup names exist in `kernels/*.cl` (enforced by static gate 2 — prevents a typo from silently disabling a fast path);
+- load-time `zeKernelGetProperties().spillMemSize == 0` (`src/kernel_spill_gate.hpp`): required kernels fail closed at creation and optional kernels fail closed before first dispatch (`XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only);
+- `install.sh` module list and `Dockerfile` file count remain aligned.
+
+If the new kernel spills, fix the kernel. Widening the filter, removing the kernel from the gate, or moving the spill to another module is not a fix.
+
+### Verified `v0.14.0` Xe2 kernel patterns to reuse
+
+- **Asymmetric `k8v4` XMX prefill (`qwen4_qsa_xmx_prefill_v2_ki8_vmf4` in `kernels/qwen4_kv_manifold.cl`):** reads INT8 rotated keys and Manifold4b values (plus 4 BF16 V sinks) and fuses the FWHT-256 unrotation in the SLM epilogue (`256 GRF`, `0 B` spill on `bmg_g21` & `bmg_g31`). Delivers `10,260.7 tok/s` (`8K`) / `9,916.7` (`32K`) / `9,365.7` (`64K`) (`3.95x–4.11x` vs decode-chunked fallback, exact).
+- **Pointer-table multi-slot XMX attention (`qwen4_ms_attn_gqa_xmx_d256_s1` in `kernels/xe2_ops.cl`):** matches single-slot `attn_gqa_xmx_d256` bit-for-bit across bucket 0, bucket 1, and mixed bucket `0+1` (`C=8/16/32` exact vs `C=1`). **Two critical Xe2 rules:** (1) keep wide XMX attention in a **256-GRF** module (`0 B` spill) rather than forcing 128-GRF (which spilled `7,296 B`); (2) declare `ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE` on every pointer-table kernel that dereferences device pointers stored inside an argument buffer (`k_ptrs`/`v_ptrs`).
+- **Single-pass `M = 9..16` INT8 DPAS (`q4df_i8_dpas_m16_{nosplit,ks8,ks16}` in `kernels/qwen4_dflash2.cl`):** reads each `W_vnni` tile once and issues two vertical 8-row int32 DPAS tiles (`y = 0` and `y = 8`), relying on hardware 2D block-read zero-padding for rows `>= M` and `16 KiB` SLM for `ks8`/`ks16` (`128 GRF`, `0 B` spill). Eliminates the 2× weight read of two 8-row slices (`-12.5%` draft latency on Gemma-4 INT8 KV).
+- **64-bit digit recombination above `K > 1024` (`kernels/hf_int4_kernels.cl`, `kernels/xebit3_kernels.cl`):** always recombine paired `c_hi` / `c_lo` INT8 DPAS digit accumulators in exact 64-bit integer arithmetic (`((long)c_hi << 8) + (long)c_lo`) before FP32 scaling to prevent int32 overflow (`tests/test_digit_combine_exact_cpu.cpp`).
+- **128-GRF decode twin (`inkling2_ops_decode128`):** compiling decode kernels in a separate 128-GRF twin alongside 256-GRF `inkling2_ops` raised Inkling-2 decode `54.45 -> 56.97 tok/s` (`+5.1%`, `ndiff = 0`, `XE_INK2_DEC128=0` rollback).
+- **Dense Llama/Qwen `d128` INT8 KV (`kernels/xe2_ops.cl`):** `llama_qkv_rope_store_i8`, `attn_gqa_i8_d128`, and `attn_prefill_gqa_i8_d128` provide zero-spill `2.0x` KV VRAM reduction (`XE_LLAMA_KV_INT8=0` forces BF16).
+
+### Kernel packs for GPU runs
+
+The binary loads one `.spv` and two `.bin` files per module (`bmg_g21`, `bmg_g31`) from a kernels directory. A binary and its pack must come from the same source tree.
+
+- **Stale or foreign pack:** a missing or mismatched kernel fails at launch with `zeKernelCreate failed for <kernel>` (`src/l0_runtime.cpp`). Old tags need the pack of their own tag.
+- **Pick the pack explicitly:** `--kernels <dir>` (`src/main.cpp`, `resolve_kernel_dir`; a missing directory is an error). Without the flag the binary uses `./kernels`, then `kernels/` beside the executable or one level above it. A source checkout's `kernels/` holds `.cl` files and no binaries until `install.sh` or `build_all.sh` fills it.
+- **Which pack is the release pack:** `install.sh` pins `KERNEL_PACK_VERSION` and `KERNELS_SHA256` (the SHA-256 of the `xe-serve-kernels-<version>.tar.gz` release asset). Compare against that, not against a directory listing.
+- **Changed one `.cl` file:** never rebuild into a shared pack. Copy the official pack into a scratch directory, copy `kernels/*.cl` and `kernels/build_all.sh` next to the binaries, make the copy writable (a pack unpacked from a read-only source fails with `PermissionError`), then rebuild only that module (`build_all.sh` writes beside itself):
+
+  ```bash
+  cp <official-pack>/* "$SCRATCH"/ && cp kernels/*.cl kernels/build_all.sh "$SCRATCH"/
+  chmod u+w "$SCRATCH"/* && (cd "$SCRATCH" && ONLY_STEMS=qwen4_kv_manifold,qwen4_kv_manifold_decode128 ./build_all.sh)
+  ```
+
+  `ONLY_STEMS` takes comma-separated module stems from `TARGETS` in `build_all.sh` and rejects unknown names. The 0-spill and kernel-count gates still run for the stems built. Measured (2026-12-09): the two ManifoldKV stems rebuilt in 21 s and the unchanged source reproduced the official `.bin` byte for byte. Run with `--kernels "$SCRATCH"`.
+- **`--vram-cap <GiB>` is a fit check:** it limits the VRAM the engine may use on the card you run on. Compute units, bandwidth and clocks stay those of that card. Label such a run `[measured capped-B70]` (the label in `docs/HARDWARE-SETUP-GUIDE.md`) and never present it as native `bmg_g21` silicon.
+
+## 5. Prove correctness before benchmarking speed
+
+Build a differential harness that compares old vs new or exact reference vs new:
+
+- at least three seeds;
+- normal, small, large, and adversarial distributions;
+- NaN/Inf/signed-zero/subnormal cases where representable inputs can reach the kernel;
+- edge shapes: tails, non-aligned sizes, minimum/maximum `M`, depth boundaries (`128`, `2051`, `8K`, `32K`, `64K` when relevant), odd expert/head counts supported by the contract, and empty/single-row cases;
+- bit equality when the path feeds greedy/speculative decode; use a predeclared tolerance only for an explicitly approximate arm. For a lossy format (ManifoldKV, INT4 KV) the gate is KL / `rel_l2` versus BF16 plus `ndiff = 0` versus a CPU/FP32 reference of the same format, not equality with the previous kernel (`xe-serve-contracts`, contract 3);
+- batch invariance: row `r` alone must equal row `r` in every legal batch size.
+- a logit-distance gate (mean / max `|new - reference|` against a CPU or double-precision reference) when the new kernel reorders FP32 reductions: score several prompts (5 or more, of different lengths and content), not one, and gate on the mean over prompts, the worst max and first-token agreement. Take the threshold from a noise floor measured first: build order-only variants of the old kernel (same precision, only the summation or rounding order changed), score them on the same prompts, and set the limit from their spread. Order-only FP32 changes can double one prompt's mean, so a threshold read off one run of one prompt fails equally valid kernels.
+
+Run relevant CPU unit tests first, then OpenCL-level tests when available. `tests/test_qwen3_verify_kernels_ocl.py` is the model for comparing shipped kernel source bit-for-bit across serial and batched paths.
+
+## 6. Benchmark without fooling yourself
+
+1. Microbenchmark interleaved `AB/BA` blocks in one session, same inputs, same clocks/power state, several repetitions. Report median and spread, not the best block.
+2. Include a canary kernel or unchanged control when possible; reject sessions with thermal/clock drift.
+3. Then measure live `xe-serve` end-to-end. A kernel win that disappears in graph replay, increases launch count, or hurts neighboring kernels is not a win.
+4. Report hardware, card count, driver/runtime if relevant, model, tier, context, concurrency, speculative mode, command, input shape, units, and sample count.
+5. Include the rollback toggle result or explain why none exists.
+
+## 7. Prove live parity and throughput
+
+For greedy/speculative paths, compare token IDs directly:
+
+```bash
+python3 tests/release_smoke_matrix.py --model <model-dir> [--dflash <drafter-dir>] [--tp2]
+```
+
+### Find which checkpoints this machine has
+
+Model locations are machine-local. Never write them into a skill, a PR or a CHANGELOG entry; discover them. "Not measured because the model is not on disk" is a claim you must check first.
+
+```bash
+# MODEL_ROOT: where this machine keeps models (ask the operator or read the host notes; do not guess).
+for d in "$MODEL_ROOT"/*/ "${HF_HOME:-$HOME/.cache/huggingface}"/hub/models--*/snapshots/*/; do
+  [ -f "$d/config.json" ] || { echo "no config.json: $d"; continue; }
+  printf '%s\t' "$d"
+  xe-serve inspect "$d" --json 2>/dev/null |
+    python3 -c 'import json,sys; j=json.load(sys.stdin); print(j["model_type"], j["quant_method"], j["tier"], j["effective_bpw"])' ||
+    echo "inspect failed"
+done
+```
+
+- `xe-serve inspect <dir> --json` reads headers only: no GPU, no lock, no weights loaded. It needs `config.json`.
+- A directory without `config.json` is a GGUF file, an `xe-serve` container, or an unknown layout. List its files, and use `tools/xe_census.py <dir|file.gguf>` for GGUF and safetensors.
+- `inspect` success is not "the engine serves it". A bf16 or `exl3` directory inspects fine (and `exl3` shows `effective_bpw` 16, which is wrong for that format). Check `xe-serve --help` ("Supported models") and then do one real load of the exact flags you will measure with; the loader fails closed on an unsupported format.
+- Record `model_type`, `quant_method`, `tier` and `effective_bpw` in the result next to the number, not the path.
+
+Required evidence depends on blast radius:
+
+- serial greedy vs optimized greedy: `ndiff = 0`;
+- `--mtp-k`, `--dflash`, `--dspark`, or `--suffix-draft` when touched: drafted vs serial `ndiff = 0`;
+- kernel/command-list/collective changes: one GPU, TP direct-P2P, and TP host relay (`XE_TP_NO_P2P=1`) when the path can run under TP;
+- real decode/prefill tok/s delta under the claimed operating point.
+
+## 7b. Battlemage Xe2 Microarchitecture & Profiling Laws (Verified)
+
+- **Decode `ALU1`-vs-GDDR6 budget (`M = 1..16`):** **Arc Pro B60** (`bmg_g21`, `20 Xe @ 2.40 GHz`, `456 GB/s`) is the tightest SKU on dequant ALU — only `3.37` pin / `3.92` sustained `ALU1` ops/wt at `2.0 bpw` (`4.21`/`4.90` at `2.5 bpw`), tighter than B70 (`4.72`/`5.46`), B580 (`4.00`/`4.65`), and Pro B50 (`5.94`/`6.90`). Always use explicit `ushort` (`16×32`) `mul` (never 3-cycle `u32×u32`), 1-cycle `dp4a` (`dot_acc_sat`) for sub-byte bit sums, and zero SLM LUTs.
+- **Prefill INT8 XMX (`367 TOPS`) vs BF16 XMX (`183.5 TFLOPS`):** on `256-GRF`, `128M × 16N/SG` unpacks half as many weights/lane per 256-clock INT8 DPAS step as `64M × 32N/SG`, doubling the `ALU1` hide budget from `2.00` to `4.00 ops/wt` with `0 B` spills.
+- **Unpack & prefetch hygiene:** never unpack the same weight block twice across `x0`/`x1` row halves inside a `K`-step, and never restrict 2D block prefetches to `sg == 0` when subgroups cover disjoint `n0`/`row0` tiles.
+- **L2 tile sizing on wide models (`H > 2048` / `Hv > 32`):** keep working sets inside B70's `24 MiB` L2 (`hc_m_sub = 512` for `H > 2048`; GDN WY `sub = 256` for `Hv > 32`).
+- **Profiling hygiene:** `XE_SERVE_PROFILE=1` inserts `162` forced GPU `sync()` barriers per prefill; prefer Level Zero global hardware timestamps (`zeCommandListAppendWriteGlobalTimestamp` on CCS + BCS) for true overlapped kernel attribution.
+
+## 8. Final patch gate
+
+Before committing:
+
+```bash
+python3 tests/audit_static.py
+python3 tests/test_kernel_manifest.py
+# compile and run the relevant tests/test_*_cpu.cpp or Python CPU tests
+```
+
+Then:
+
+- update `CHANGELOG.md` for user-visible changes;
+- review the complete diff for private paths, network addresses, credentials, and attribution;
+- make the PR evidence self-contained: exact commands, correctness result, performance table, regressions checked, and rollback switch;
+- mention remaining unmeasured cells explicitly instead of extrapolating them.

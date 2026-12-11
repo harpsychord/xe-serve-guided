@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """Comprehensive live OpenAI tool-calling test suite for xe-serve v0.3.3."""
 import json
 import sys
@@ -360,13 +363,13 @@ def t6_tool_choice_modes():
 def t7_thinking_plus_tool():
     code, r = post_json({
         "model": "qwen4",
-        "messages": [{"role": "user", "content": "Check the weather in Madrid in celsius using the tool."}],
+        "messages": [{"role": "user", "content":
+                      "I am visiting the capital of the country containing Seville. First work out the city from that clue. "
+                      "Then use the weather tool to look up its current weather in Celsius."}],
         "tools": [WEATHER_TOOL],
         "enable_thinking": True,
-        "reasoning_effort": "low",
-        "temperature": 1.0,
-        "top_p": 0.95,
-        "top_k": 20,
+        "reasoning_effort": "high",
+        "temperature": 0,
         "max_tokens": 512,
     })
     assert code == 200

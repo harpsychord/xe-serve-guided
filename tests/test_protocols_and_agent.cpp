@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 // GPU-free unit tests for Anthropic Messages API, OpenAI Responses API,
 // /v1/capabilities, --api-key auth, --idle-exit duration parsing, update-check
 // opt-outs, auto max-seq context sizing, and coding-agent launcher plans.
@@ -8,14 +11,17 @@
 #include "anthropic_api.hpp"
 #include "proto_common.hpp"
 #include "responses_api.hpp"
+#include "response_history.hpp"
 #include "update_check.hpp"
 #include "version.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -251,15 +257,204 @@ static void test_responses_request_and_sse() {
               out.at("messages").arr[3].at("content").as_str() == "clean",
           "responses: function_call_output mapped to tool role");
 
-    // String input shorthand + stateless rejection of previous_response_id
+    // String input shorthand and continuation through the session store.
     JsonVal str_in = JsonParser::parse(R"({"input":"hello"})");
     JsonVal str_out;
     check(responses::translate_request(str_in, str_out, err, warnings, custom_tools) &&
               str_out.at("messages").arr.size() == 1 && str_out.at("messages").arr[0].at("content").as_str() == "hello",
           "responses: string input shorthand translated");
-    JsonVal prev_in = JsonParser::parse(R"({"previous_response_id":"resp_old","input":"hi"})");
-    check(!responses::translate_request(prev_in, str_out, err, warnings, custom_tools),
-          "responses: stateless server refuses previous_response_id");
+    responses::ResponseHistory history({.bytes = 1024 * 1024, .responses = 2});
+    using HistoryError = responses::ResponseHistory::Error;
+    JsonVal first = JsonParser::parse(R"({"store":true,"input":"hello"})");
+    responses::ResponseHistory::Request first_request;
+    check(history.resolve(first, first_request) == HistoryError::None,
+          "responses: store first request");
+    history.remember("resp_old", std::move(first_request), {
+        R"({"type":"function_call","call_id":"call_1","name":"capture","arguments":"{}"})"
+    });
+    JsonVal prev_in = JsonParser::parse(
+        R"({"previous_response_id":"resp_old","store":true,"input":[{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"data:image/jpeg;base64,abc"}]}]})");
+    responses::ResponseHistory::Request next_request;
+    check(history.resolve(prev_in, next_request) == HistoryError::None &&
+              responses::translate_request(prev_in, str_out, err, warnings, custom_tools, true, next_request.input_segments()) &&
+              str_out.at("messages").arr.size() == 3 &&
+              str_out.at("messages").arr[1].at("tool_calls").arr[0].at("id").str == "call_1" &&
+              str_out.at("messages").arr[2].at("content").arr[0].at("image_url").at("url").str ==
+                  "data:image/jpeg;base64,abc",
+          "responses: assemble stored tool call and new image result");
+    const auto full = JsonParser::parse(
+        R"({"input":[{"role":"user","content":"hello"},{"type":"function_call","call_id":"call_1","name":"capture","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"data:image/jpeg;base64,abc"}]}]})");
+    JsonVal full_out;
+    check(responses::translate_request(full, full_out, err, warnings, custom_tools, true) &&
+              json_stringify(full_out) == json_stringify(str_out),
+          "responses: segmented multimodal translation matches full replay");
+    history.remember("resp_new", std::move(next_request), {
+        R"({"type":"message","role":"assistant","content":[{"type":"output_text","text":"a bird"}]})"
+    });
+    JsonVal other_in = JsonParser::parse(R"({"store":true,"input":"separate conversation"})");
+    responses::ResponseHistory::Request other_request;
+    check(history.resolve(other_in, other_request) == HistoryError::None,
+          "responses: separate history");
+    history.remember("resp_other", std::move(other_request), {});
+    JsonVal check_eviction = JsonParser::parse(R"({"previous_response_id":"resp_old","input":"hi"})");
+    responses::ResponseHistory::Request evicted;
+    check(history.resolve(check_eviction, evicted) == HistoryError::UnknownResponse,
+          "responses: expired identifier is rejected");
+    JsonVal branch = JsonParser::parse(R"({"previous_response_id":"resp_new","input":"still there?"})");
+    responses::ResponseHistory::Request branch_request;
+    check(history.resolve(branch, branch_request) == HistoryError::None &&
+              branch_request.input_segments().size() == 3 && branch_request.input_segments().front().size() == 2,
+          "responses: live descendants retain evicted ancestors");
+
+    responses::ResponseHistory replay({.bytes = 32 * 1024, .responses = 16});
+    JsonVal archived = JsonParser::parse(R"({"store":true,"input":"inspect the frame"})");
+    archived.obj["input"].str.append(6000, 'x');
+    responses::ResponseHistory::Request archived_request;
+    check(replay.resolve(archived, archived_request) == HistoryError::None,
+          "responses: expand original history before storing actual assembled output");
+    responses::ResponseAssembler output("resp_actual", "qwen4-35b", 1700000000, {"custom"});
+    output.reasoning("Checking the frame");
+    output.text("I will inspect it.");
+    output.tool_call(proto::ToolCallOut{"call_regular", "capture", "{}"});
+    output.tool_call(proto::ToolCallOut{"call_custom", "custom", R"({"input":"label"})"});
+    output.finish(proto::UsageCounts{}, true);
+    check(replay.remember(output.id(), std::move(archived_request), output.output_items()),
+          "responses: retain actual incomplete output with reasoning, text and two tools");
+    JsonVal result_in = JsonParser::parse(
+        R"({"previous_response_id":"resp_actual","store":true,"input":[{"type":"function_call_output","call_id":"call_regular","output":"frame"},{"type":"custom_tool_call_output","call_id":"call_custom","output":"labelled"}]})");
+    responses::ResponseHistory::Request result_request;
+    const bool round_trip = replay.resolve(result_in, result_request) == HistoryError::None &&
+        responses::translate_request(result_in, str_out, err, warnings, custom_tools, false, result_request.input_segments());
+    check(round_trip && str_out.at("messages").arr.size() == 4 &&
+              str_out.at("messages").arr[1].at("reasoning").str == "Checking the frame" &&
+              str_out.at("messages").arr[1].at("content").str == "I will inspect it." &&
+              str_out.at("messages").arr[1].at("tool_calls").arr.size() == 2 &&
+              str_out.at("messages").arr[3].at("tool_call_id").str == "call_custom",
+          "responses: replay reproduces the assistant turn and both tool calls");
+    check(replay.remember("resp_result", std::move(result_request), {}),
+          "responses: shared segments are charged only once");
+    std::string previous = "resp_result";
+    for (int i = 0; i < 3; ++i) {
+        auto follow_up = JsonParser::parse(R"({"store":true,"input":"continue"})");
+        follow_up.obj["previous_response_id"] = proto::jv_str(previous);
+        responses::ResponseHistory::Request follow_up_request;
+        const auto next = "resp_shared_" + std::to_string(i);
+        check(replay.resolve(follow_up, follow_up_request) == HistoryError::None &&
+                  replay.remember(next, std::move(follow_up_request), {}),
+              "responses: keep a short continuation that shares a large ancestor");
+        previous = next;
+    }
+    JsonVal one_off = JsonParser::parse(R"({"previous_response_id":"resp_actual","store":false,"input":"read only"})");
+    one_off.obj["input"].str.append(40000, 'x');
+    responses::ResponseHistory::Request one_off_request;
+    check(replay.resolve(one_off, one_off_request) == HistoryError::None &&
+              !replay.remember("resp_read_only", std::move(one_off_request), {}),
+          "responses: read-only continuation can exceed the storage budget");
+
+    responses::ResponseHistory small({.bytes = 2048, .responses = 4});
+    JsonVal nested = JsonParser::parse(R"({"store":true,"input":[{"role":"user","content":"start","metadata":[]}]})");
+    auto& metadata = nested.obj.at("input").arr[0].obj.at("metadata").arr;
+    metadata.resize(200);
+    responses::ResponseHistory::Request small_request;
+    check(small.resolve(nested, small_request) == HistoryError::None &&
+              !small.remember("resp_large", std::move(small_request), {}),
+          "responses: retention accounts for nested JSON nodes");
+
+    using namespace std::chrono_literals;
+    const auto start = responses::ResponseHistory::Clock::time_point{};
+    responses::ResponseHistory expiring({.ttl = 2s});
+    auto parent = JsonParser::parse(R"({"store":true,"input":"parent"})");
+    responses::ResponseHistory::Request parent_request;
+    check(expiring.resolve(parent, parent_request, start) == HistoryError::None &&
+              expiring.remember("resp_parent", std::move(parent_request), {}, start),
+          "responses: seed an expiring response");
+    auto child = JsonParser::parse(R"({"store":true,"input":"child","previous_response_id":"resp_parent"})");
+    responses::ResponseHistory::Request child_request;
+    check(expiring.resolve(child, child_request, start + 1s) == HistoryError::None,
+          "responses: lookup before the age limit");
+    auto pinned = child_request.input_segments().front();
+    const auto before_expiry = expiring.stats(start + 1s);
+    const auto expired = expiring.stats(start + 2s);
+    check(before_expiry.entries == 1 && expired.entries == 0 && expired.expirations == 1 && expired.bytes == 0 &&
+              pinned.front().at("content").str == "parent",
+          "responses: TTL releases the ID while an in-flight continuation retains the input");
+    check(expiring.remember("resp_child", std::move(child_request), {}, start + 2s),
+          "responses: a continuation admitted before expiration can finish");
+    auto next = JsonParser::parse(R"({"input":"next","previous_response_id":"resp_child"})");
+    responses::ResponseHistory::Request next_child;
+    check(expiring.resolve(next, next_child, start + 3s) == HistoryError::None &&
+              next_child.input_segments().size() == 3 &&
+              next_child.input_segments().front().front().at("content").str == "parent",
+          "responses: newer IDs retain shared ancestors after old IDs expire");
+
+    responses::ResponseHistory disabled({.bytes = 0});
+    auto off = JsonParser::parse(R"({"store":true,"input":"a"})");
+    responses::ResponseHistory::Request off_request;
+    check(disabled.resolve(off, off_request) == HistoryError::None && !off_request.store &&
+              off_request.input_segments().empty() && off.has("input") && disabled.stats().refused == 1,
+          "responses: disabled history leaves stateless input intact");
+    responses::ResponseHistory timeless({.expanded_bytes = 1024, .ttl = 0s});
+    auto seed = JsonParser::parse(R"({"store":true,"input":"small"})");
+    responses::ResponseHistory::Request seed_request;
+    check(timeless.resolve(seed, seed_request, start) == HistoryError::None &&
+              timeless.remember("resp_seed", std::move(seed_request), {}, start) &&
+              timeless.stats(start + 24h).entries == 1,
+          "responses: zero TTL leaves capacity-based retention active");
+    auto oversize = JsonParser::parse(R"({"input":"large","previous_response_id":"resp_seed"})");
+    oversize.obj["input"].str.append(1024, 'x');
+    responses::ResponseHistory::Request oversize_request;
+    check(timeless.resolve(oversize, oversize_request, start + 24h) == HistoryError::TooLarge &&
+              timeless.stats(start + 24h).too_large == 1,
+          "responses: expanded input has a separate per-request limit");
+    auto output_seed = JsonParser::parse(R"({"store":true,"input":"small"})");
+    responses::ResponseHistory::Request output_request;
+    check(timeless.resolve(output_seed, output_request, start) == HistoryError::None &&
+              !timeless.remember("resp_oversize", std::move(output_request),
+                                {R"({"type":"message","content":")" + std::string(1024, 'x') + R"("})"}, start),
+          "responses: refuse to store output that already exceeds the expanded limit");
+
+    responses::HistoryAdmission admission(100);
+    bool rejected = false;
+    {
+        responses::HistoryAdmission::Lease active(admission, 75);
+        std::thread worker([&] {
+            responses::HistoryAdmission::Lease competing(admission, 26);
+            rejected = !competing;
+        });
+        worker.join();
+        check(active && rejected && admission.used_bytes() == 75 && admission.rejected() == 1,
+              "responses: concurrent preparation is charged before admission");
+    }
+    check(admission.used_bytes() == 0 &&
+              static_cast<bool>(responses::HistoryAdmission::Lease(admission, 100)),
+          "responses: release workspace budget on scope exit");
+
+    responses::ResponseHistory concurrent({.bytes = 64 * 1024, .responses = 16, .ttl = 2s});
+    auto root = JsonParser::parse(R"({"store":true,"input":"shared frame history"})");
+    responses::ResponseHistory::Request root_request;
+    check(concurrent.resolve(root, root_request, start) == HistoryError::None &&
+              concurrent.remember("resp_root", std::move(root_request), {}, start),
+          "responses: seed shared history for concurrent readers");
+    std::atomic<bool> shared_ok{true};
+    std::vector<std::jthread> writers;
+    for (int worker = 0; worker < 4; ++worker) {
+        writers.emplace_back([&, worker] {
+            for (int turn = 0; turn < 24; ++turn) {
+                auto input = JsonParser::parse(R"({"store":true,"input":"branch","previous_response_id":"resp_root"})");
+                responses::ResponseHistory::Request fork;
+                const auto id = "resp_branch_" + std::to_string(worker) + "_" + std::to_string(turn);
+                if (concurrent.resolve(input, fork, start + 1s) != HistoryError::None ||
+                    !concurrent.remember(id, std::move(fork), {}, start + 1s)) shared_ok = false;
+                const auto snapshot = concurrent.stats(start + 1s);
+                if (snapshot.entries > 16 || snapshot.bytes > 64 * 1024) shared_ok = false;
+            }
+        });
+    }
+    for (auto& writer : writers) writer.join();
+    const auto retired = concurrent.stats(start + 3s);
+    check(shared_ok && retired.entries == 0 && retired.bytes == 0 &&
+              retired.evictions > 0 && retired.expirations == 16,
+          "responses: concurrent branches share ancestry through eviction and TTL cleanup");
 
     // SSE + non-streaming ResponseAssembler + cached_tokens
     responses::ResponseAssembler ra("resp_test1", "qwen4-35b", 1700000000, custom_tools);
@@ -653,6 +848,96 @@ void test_vision_protocols_and_vram_sizing() {
               "responses vision on: passes input_image as OpenAI image_url");
     }
 
+    // 3b. Issue #46: images inside tool results reach the chat body as image_url parts on vision
+    // servers, keep the text-only placeholder otherwise, and keep the text-only result unchanged.
+    {
+        JsonVal in = JsonParser::parse(R"({
+            "model": "qwen4",
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "Take a screenshot"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01", "name": "shot", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_01", "content": [
+                        {"type": "text", "text": "Captured:"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+                        {"type": "text", "text": "done"}
+                    ]},
+                    {"type": "text", "text": "What do you see?"}
+                ]}
+            ]
+        })");
+        JsonVal out_on, out_off;
+        std::string err;
+        std::vector<std::string> w_on, w_off;
+        check(anthropic::translate_request(in, out_on, err, w_on, true, /*vision_enabled=*/true),
+              "anthropic vision on: tool_result with image translates cleanly");
+        const auto& tool = out_on.at("messages").arr[2];
+        const auto& tc = tool.at("content");
+        check(tool.at("role").str == "tool" && tool.at("tool_call_id").str == "toolu_01" &&
+              tc.type == JsonVal::Array && tc.arr.size() == 3 &&
+              tc.arr[0].at("type").str == "text" && tc.arr[0].at("text").str == "Captured:\n" &&
+              tc.arr[1].at("type").str == "image_url" &&
+              tc.arr[1].at("image_url").at("url").str == "data:image/png;base64,iVBORw0KGgo=" &&
+              tc.arr[2].at("type").str == "text" && tc.arr[2].at("text").str == "\ndone" && w_on.empty(),
+              "anthropic vision on: tool_result image becomes an image_url part between its texts");
+        check(out_on.at("messages").arr[3].at("role").str == "user" &&
+              out_on.at("messages").arr[3].at("content").str == "What do you see?",
+              "anthropic vision on: user text after tool_result stays a separate user turn");
+        check(anthropic::translate_request(in, out_off, err, w_off, true, /*vision_enabled=*/false) &&
+                  out_off.at("messages").arr[2].at("content").type == JsonVal::String &&
+                  out_off.at("messages").arr[2].at("content").str ==
+                      std::string("Captured:\n") + proto::kImageOmitted + "\ndone",
+              "anthropic vision off: tool_result image keeps the text placeholder");
+
+        JsonVal bad = JsonParser::parse(R"({"model":"qwen4","max_tokens":8,"messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"t","content":[{"type":"image","source":{"type":"url","url":"https://x/y.png"}}]}]}]})");
+        check(!anthropic::translate_request(bad, out_on, err, w_on, true, /*vision_enabled=*/true) &&
+                  has_substr(err, "messages.0.content: image.source.url only supports inline data:image"),
+              "anthropic vision on: remote tool_result image URL fails closed");
+
+        JsonVal text_only = JsonParser::parse(R"({"model":"qwen4","max_tokens":8,"messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]}]})");
+        check(anthropic::translate_request(text_only, out_on, err, w_on, true, /*vision_enabled=*/true) &&
+                  out_on.at("messages").arr[0].at("content").type == JsonVal::String &&
+                  out_on.at("messages").arr[0].at("content").str == "a\nb",
+              "anthropic vision on: text-only tool_result stays a plain string");
+    }
+    {
+        JsonVal in = JsonParser::parse(R"({
+            "model": "qwen4",
+            "input": [
+                {"type": "message", "role": "user", "content": "Take a screenshot"},
+                {"type": "function_call", "call_id": "call_1", "name": "shot", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": [
+                    {"type": "input_text", "text": "Captured:"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+                ]},
+                {"type": "function_call_output", "call_id": "call_2", "output": "plain"}
+            ]
+        })");
+        JsonVal out_on, out_off;
+        std::string err;
+        std::vector<std::string> warnings;
+        std::set<std::string> custom_tools;
+        check(responses::translate_request(in, out_on, err, warnings, custom_tools, /*vision_enabled=*/true),
+              "responses vision on: function_call_output with image translates cleanly");
+        const auto& tool = out_on.at("messages").arr[2];
+        const auto& tc = tool.at("content");
+        check(tool.at("role").str == "tool" && tool.at("tool_call_id").str == "call_1" &&
+              tc.type == JsonVal::Array && tc.arr.size() == 2 &&
+              tc.arr[0].at("text").str == "Captured:" && tc.arr[1].at("type").str == "image_url" &&
+              tc.arr[1].at("image_url").at("url").str == "data:image/png;base64,iVBORw0KGgo=",
+              "responses vision on: function_call_output image becomes an image_url part");
+        check(out_on.at("messages").arr[3].at("content").type == JsonVal::String &&
+              out_on.at("messages").arr[3].at("content").str == "plain",
+              "responses vision on: text-only function_call_output stays a plain string");
+        check(responses::translate_request(in, out_off, err, warnings, custom_tools, /*vision_enabled=*/false) &&
+                  out_off.at("messages").arr[2].at("content").type == JsonVal::String &&
+                  has_substr(out_off.at("messages").arr[2].at("content").str, proto::kImageOmitted),
+              "responses vision off: function_call_output image keeps the text placeholder");
+    }
+
     // 4. Capabilities parser reads vision & vision_vram_mib
     {
         agent::ServerCapabilities cap;
@@ -665,10 +950,66 @@ void test_vision_protocols_and_vram_sizing() {
     }
 }
 
+static void test_responses_format_and_sampling() {
+    JsonVal out;
+    std::string err;
+    std::vector<std::string> warnings;
+    std::set<std::string> custom_tools;
+    const auto translate = [&](const char* body) {
+        warnings.clear();
+        err.clear();
+        return responses::translate_request(JsonParser::parse(body), out, err, warnings, custom_tools);
+    };
+    for (const char* body : {R"({"input":"hi"})", R"({"input":"hi","text":{"format":null}})",
+                             R"({"input":"hi","text":{"format":{"type":"text"}}})"}) {
+        check(translate(body) && !out.has("response_format") && warnings.empty(),
+              "responses: plain text needs no response_format or warning");
+    }
+    check(translate(R"({"input":"hi","text":{"format":{"type":"json_object"}}})") &&
+              json_stringify(out.at("response_format")) == R"({"type":"json_object"})" && warnings.empty(),
+          "responses: json_object selects chat JSON mode");
+    check(translate(R"({"input":"hi","text":{"format":{
+              "type":"json_schema","name":"answer","schema":{"type":"object"},
+              "strict":true,"description":"An answer"
+          }}})") &&
+              json_stringify(out.at("response_format")) ==
+                  R"({"json_schema":{"description":"An answer","name":"answer","schema":{"type":"object"},"strict":true},"type":"json_schema"})" &&
+              warnings.empty(),
+          "responses: flat JSON schema maps to the chat schema wrapper");
+    for (const char* body : {R"({"input":"hi","text":{"format":{"type":"yaml"}}})",
+                             R"({"input":"hi","text":{"format":{"type":true}}})",
+                             R"({"input":"hi","text":{"format":{}}})",
+                             R"({"input":"hi","text":{"format":"json_object"}})"}) {
+        check(!translate(body) && has_substr(err, "text.format"), "responses: reject invalid text.format");
+    }
+
+    // A non-object `text` must fail closed instead of silently dropping the requested format.
+    for (const char* body : {R"({"input":"hi","text":"json_object"})", R"({"input":"hi","text":7})",
+                             R"({"input":"hi","text":[]})", R"({"input":"hi","text":true})"}) {
+        check(!translate(body) && has_substr(err, "text must be an object"), "responses: reject non-object text");
+    }
+    check(translate(R"({"input":"hi","text":null})") && !out.has("response_format") && warnings.empty(),
+          "responses: null text is the same as no text");
+
+    check(translate(R"({"input":"hi","temperature":0.5,"top_p":0.9,"top_k":12,"min_p":0.1,
+                      "presence_penalty":0.25,"frequency_penalty":0.125,"repetition_penalty":1.25,
+                      "typical_p":1.0,"seed":9007199254740993})") &&
+              out.at("temperature").as_double() == 0.5 && out.at("top_p").as_double() == 0.9 &&
+              out.at("top_k").as_int() == 12 && out.at("min_p").as_double() == 0.1 &&
+              out.at("presence_penalty").as_double() == 0.25 && out.at("frequency_penalty").as_double() == 0.125 &&
+              out.at("repetition_penalty").as_double() == 1.25 && out.at("typical_p").as_double() == 1.0 &&
+              out.at("seed").as_int() == 9007199254740993LL,
+          "responses: forward sampling values without losing seed precision");
+    check(translate(R"({"input":"hi","temperature":"bad","top_p":false,"seed":null})") &&
+              out.at("temperature").type == JsonVal::String && out.at("top_p").type == JsonVal::Bool && !out.has("seed"),
+          "responses: forward invalid sampling types for validation and omit nulls");
+}
+
 int main() {
     test_anthropic_request_translation();
     test_anthropic_sse_and_cache_tokens();
     test_responses_request_and_sse();
+    test_responses_format_and_sampling();
     test_capabilities_auth_duration_and_optouts();
     test_auto_max_seq_sizing();
     test_harness_plans();

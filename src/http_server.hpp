@@ -1,4 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #pragma once
+#include "qwen4_image_cache.hpp"
+#include "qwen4_prefix_cache.hpp"
+#include "response_history.hpp"
 #include "sampler.hpp"
 #include "structured_output.hpp"
 #include "tokenizer.hpp"
@@ -7,6 +13,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -34,6 +41,14 @@ struct GenerateRequest {
     // Tier-2 prefix-cache state at that boundary; 0 = none (raw completions, CLI prompts).
     int system_prefix_tokens = 0;
     std::function<void()> on_start;
+    // Reports each token counted in completion_tokens, before EOS or socket handling.
+    std::function<void()> on_generated_token;
+    // Opt-in hard token budget for reasoning blocks (RFC #24), in its starting state; Disabled = uncapped.
+    // Built by request_thinking_budget. Each session works on its own copy.
+    xe2::ThinkingBudget thinking_budget;
+    int thinking_close_id = -1;
+    // Tool requests on <think> families: the <tool_call> token, which also ends a reasoning block; -1 = none.
+    int thinking_tool_call_id = -1;
 };
 
 enum class PrefixCacheResult { Disabled, Live, Snapshot, Miss };
@@ -48,7 +63,32 @@ struct GenerateStats {
     std::string finish_reason = "stop"; // "stop" or "length"
     int spec_drafted = 0;
     int spec_accepted = 0;
+    int spec_batched_steps = 0; // verify passes with drafts from two independent requests
+    int spec_rounds = 0; // speculative decoding rounds: verify passes that drafted (k > 0)
     PrefixCacheResult prefix_result = PrefixCacheResult::Disabled;
+    int cache_miss_pos = -1;            // Cache-Miss Inspector: first diverging token index (-1 when hit/disabled)
+    std::string cache_miss_reason;      // Cache-Miss Inspector: empty/token_mismatch/mode_mismatch_*/split_mismatch/image_mismatch/budget_zero/evicted_by_budget/capture_refused
+    // Set by the backend when the decode path that actually ran is outside the greedy parity
+    // guarantee (ndiff = 0 vs serial greedy), e.g. "g4df_batch_verify". Empty = covered.
+    // The server reports it as X-Xe-Exact: false + X-Xe-Exact-Reason.
+    std::string inexact_reason;
+
+    // Guidance response validation (--enforce-guidance / --strict-guidance). Recorded, never acted
+    // on: the reply bytes are left exactly as the decoder produced them, because the reply is the
+    // product and the bit-exact parity invariant requires the served bytes to be what the decoder
+    // produced. `guidance_validated` counts replies that carried a header the validator examined;
+    // `guidance_validation_failed` counts those that did not comply. Both stay zero when guidance
+    // is not loaded or enforcement is off.
+    int guidance_validated = 0;
+    int guidance_validation_failed = 0;
+    std::string guidance_validation_error;
+    // Regenerations performed by the capped strict replay on a buffered stream. Zero when strict is
+    // off, when the first reply complied, or on the non-streaming path. Counted separately from
+    // guidance_validation_failed so the cost of enforcement is visible apart from the violation rate.
+    int guidance_replays = 0;
+
+    // Tokens produced inside decode_ms. The first completion token comes from prefill.
+    int decode_tokens() const { return completion_tokens > 1 ? completion_tokens - 1 : 0; }
 };
 
 // Callback invoked for each generated token id. Return false to abort early (e.g. client disconnect or stop string).
@@ -65,21 +105,54 @@ struct HttpServerConfig {
     std::string model_family;
     std::string device_name;
     double vram_gib = 0.0;
+    // Dynamic VRAM observability. vram_bytes is the accurate live total (including demand-paged KV);
+    // kv_pool_vram_bytes reports the physical pages currently held by unified KV pools. Both optional.
+    std::function<uint64_t()> vram_bytes;
+    std::function<uint64_t()> kv_pool_vram_bytes;
     int max_seq = 4096;
     int max_concurrent = 1;
     size_t max_body_bytes = 64ULL * 1024ULL * 1024ULL; // --max-body-mb (default 64 MiB for Vision & 256K+ prompts)
     std::chrono::milliseconds sse_keep_alive_interval{std::chrono::seconds(30)};
+    // Request-read budgets. A worker serves one connection at a time and there are only max(8, 4 x --max-concurrent)
+    // of them, so a socket that connects and says nothing must not keep one for minutes.
+    // header_timeout_seconds: from the moment a worker starts reading a request until its headers are complete.
+    // keep_alive_idle_seconds: how long a finished connection may wait for its next request.
+    // request_timeout_seconds: headers plus body, for a slow upload. Streams are not bound by any of them.
+    double header_timeout_seconds = 15.0;
+    double keep_alive_idle_seconds = 15.0;
+    double request_timeout_seconds = 300.0;
     xe2::SamplingParams default_sampling;
+    // Model-card top_k from generation_config.json (preserved even when the server starts with --greedy
+    // so OpenAI HTTP requests that raise temperature > 0 without setting top_k inherit the model card's
+    // top_k for fast exact GPU top-64 DFlash-2, while explicit top_k=0 requests are never distorted).
+    int model_card_top_k = 0;
     bool default_thinking = true;
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
+    int default_thinking_token_budget = -1;
+    // Set by a serve path whose sessions apply GenerateRequest::thinking_budget. Off, a positive budget is
+    // refused with HTTP 400 (xe2::thinking_budget_supported) instead of being ignored.
+    bool thinking_budget_enforced = false;
     // Empty = no authentication. Otherwise every route except GET /health, GET /v1/health and CORS
     // preflight requires "Authorization: Bearer <api_key>" or "x-api-key: <api_key>" (--api-key / XE_API_KEY / XE_SERVE_API_KEY).
     std::string api_key;
+    // Guidance injection prepended to every chat request's leading system block ("" = disabled).
+    // Filled from --guidance-dir at startup; the CLI --chat/--prompt/--repl paths inject the same text.
+    std::string guidance_prefix;
     // Exit the serve loop after this many seconds with no requests in flight (0 = never).
     double idle_exit_seconds = 0.0;
     // True when the backend restores prompt prefixes (reported via GenerateStats::cached_tokens).
     bool prefix_cache = false;
     std::function<uint64_t()> prefix_cache_bytes;
+    // Capture-refusal telemetry. Null when the backend has no Tier-2 cache to report on.
+    std::function<xe2::Q4CaptureRefusalStats()> prefix_cache_refusals;
+    // Unified KV pool scheduler counter. Null when the backend has no unified paged KV pool.
+    std::function<uint64_t()> kv_pool_exhausted;
+    // Largest prompt+generation (tokens) the backend's unified KV pool can hold for one request; 0 or a null
+    // function = no limit beyond max_seq. A prompt that cannot fit is the client's input, so it is refused
+    // with HTTP 400 before any response header is sent, and max_tokens is clamped to what remains.
+    std::function<int()> kv_pool_capacity_tokens;
+    // Chunk-level reason for that refusal: what `tokens` positions need against the pool (optional).
+    std::function<std::string(int tokens)> kv_pool_explain;
     bool vision = false;
     int vision_vram_mib = 0;
     int loop_depth = 1;
@@ -92,8 +165,46 @@ struct HttpServerConfig {
                                              int& out_grid_h, int& out_grid_w, int& out_num_tokens,
                                              std::string& err)>;
     VisionProbeFn vision_probe;
+    xe2::responses::HistoryLimits response_history;
+    size_t vision_image_cache_bytes = xe2::Qwen4ImageCache::default_capacity_bytes;
+    std::function<xe2::Qwen4ImageCache::Stats()> vision_image_cache_stats;
     std::string version = XE_SERVE_VERSION;
 };
+
+// A request's reasoning budget in its starting state: `budget` (-1 = none) on the family's reasoning block, starting
+// where the final prompt ids leave the reasoning (Tokenizer::prompt_reasoning). The one constructor for the HTTP
+// request path, the REPL and CLI prompts. false sets err (HTTP 400 before headers, or a CLI / startup error): a budget
+// is applied exactly or refused, never accepted and ignored.
+inline bool request_thinking_budget(const Tokenizer& tok, const std::string& family, PromptReasoning prompt, int budget,
+                                    bool path_enforces, xe2::ThinkingBudget& out, std::string& err, int tool_call_id = -1) {
+    if (prompt == PromptReasoning::Unknown && budget >= 0) {
+        err = "thinking budget " + std::to_string(budget) + " cannot be enforced: the prompt ends inside the '" + family +
+              "' reasoning open tag; end the prompt before or after the whole tag, or omit the budget";
+        return false;
+    }
+    out = xe2::ThinkingBudget(budget, prompt == PromptReasoning::Open, tok.reasoning_block(family), tool_call_id);
+    return xe2::thinking_budget_supported(out, path_enforces, family, err);
+}
+
+// Where a one-message chat prompt rendered with `opt` leaves the reasoning: the server defaults, for the startup budget
+// check and /v1/capabilities.
+inline PromptReasoning default_prompt_reasoning(const Tokenizer& tok, const std::string& family,
+                                                const ChatTemplateOptions& opt) {
+    return tok.prompt_reasoning(family, tok.encode_chat(family, {ChatMessage{"user", "hi", ""}}, opt));
+}
+
+// --thinking-token-budget is the default of every request, so a value the serve path cannot apply fails at startup
+// instead of turning every request into an HTTP 400. Throws std::invalid_argument.
+inline void check_default_thinking_budget(const HttpServerConfig& cfg, const Tokenizer& tok) {
+    ChatTemplateOptions opt;
+    opt.enable_thinking = cfg.default_thinking;
+    opt.effort = cfg.default_reasoning_effort;
+    xe2::ThinkingBudget probe;
+    std::string err;
+    if (!request_thinking_budget(tok, cfg.model_family, default_prompt_reasoning(tok, cfg.model_family, opt),
+                                 cfg.default_thinking_token_budget, cfg.thinking_budget_enforced, probe, err))
+        throw std::invalid_argument("--thinking-token-budget: " + err);
+}
 
 int run_openai_http_server(
     const HttpServerConfig& cfg,

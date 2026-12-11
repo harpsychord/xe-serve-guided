@@ -2,5 +2,15 @@ build/
 kernels/build/
 kernels/*.bin
 kernels/*.spv
+tools/target/
 __pycache__/
 *.pyc
+guidance/
+STATUS.md
+.playwright-mcp/
+build_test/
+.baseline_bins/
+*.local.md
+guidance-private*.der
+guidance-pubkey.hex
+guidance-public.der

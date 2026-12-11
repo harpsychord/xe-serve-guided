@@ -1,4 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
 #include "http_server.hpp"
+#include "thinking_budget.hpp"
+#include "guidance.hpp"
 #include "qwen4_vision.hpp"
 #include "anthropic_api.hpp"
 #include "gemma_tool_format.hpp"
@@ -9,6 +14,7 @@
 #include "http_worker_pool.hpp"
 #include "sampling_filter_json.hpp"
 #include "json_mini.hpp"
+#include "response_history.hpp"
 #include "responses_api.hpp"
 
 #include <arpa/inet.h>
@@ -17,11 +23,13 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -37,6 +45,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 
@@ -72,28 +81,114 @@ bool send_str(int fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
-std::string build_cors_headers(const std::string& cors_origin) {
+// Request headers a browser may send cross-origin. The official OpenAI and Anthropic SDKs add the
+// x-stainless-* family (platform, runtime, retry, timeout), anthropic-* and openai-* headers to every call,
+// so a preflight that omits them blocks the SDK before the request is made. Access-Control-Allow-Headers
+// has no prefix wildcard, so a preflight echoes the requested names once every one of them is allowed.
+const char* const kCorsDefaultHeaders =
+    "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, "
+    "openai-organization, openai-project";
+
+bool cors_header_allowed(const std::string& lower_name) {
+    static const char* const exact[] = {"content-type", "authorization", "x-api-key", "anthropic-version", "anthropic-beta",
+                                        "anthropic-dangerous-direct-browser-access", "openai-organization", "openai-project"};
+    for (const char* e : exact) if (lower_name == e) return true;
+    constexpr std::string_view stainless = "x-stainless-";
+    if (lower_name.size() <= stainless.size() || lower_name.compare(0, stainless.size(), stainless) != 0) return false;
+    for (char c : lower_name) {
+        if (!(std::islower((unsigned char)c) || std::isdigit((unsigned char)c) || c == '-')) return false;
+    }
+    return true;
+}
+
+// Value for Access-Control-Allow-Headers on a preflight: the requested list when every name is allowed,
+// else the fixed list (the browser then refuses the unlisted header, as before).
+std::string cors_preflight_allow_headers(const std::string& requested) {
+    std::string echoed;
+    std::istringstream names(requested);
+    std::string name;
+    while (std::getline(names, name, ',')) {
+        const size_t b = name.find_first_not_of(" \t"), e = name.find_last_not_of(" \t");
+        if (b == std::string::npos) continue;
+        name = name.substr(b, e - b + 1);
+        if (!cors_header_allowed(to_lower_ascii(name))) return kCorsDefaultHeaders;
+        echoed += (echoed.empty() ? "" : ", ") + name;
+    }
+    return echoed.empty() ? std::string(kCorsDefaultHeaders) : echoed;
+}
+
+// The origin is whatever --cors-origin names, unchanged; with none configured no CORS header is sent.
+std::string build_cors_headers(const std::string& cors_origin, const std::string& allow_headers = kCorsDefaultHeaders,
+                               bool preflight = false) {
     if (cors_origin.empty()) return "";
     return "Access-Control-Allow-Origin: " + cors_origin + "\r\n"
-           "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
-           "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+           "Access-Control-Allow-Headers: " + allow_headers + "\r\n"
+           "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+           (preflight ? "Access-Control-Max-Age: 600\r\nVary: Access-Control-Request-Headers\r\n" : "");
 }
 
 bool send_http_body(int fd, int status, const char* status_text, const std::string& body,
-                    const std::string& cors_origin, const char* content_type, bool keep_alive = false) {
+                    const std::string& cors_origin, const char* content_type, bool keep_alive = false,
+                    const std::string& extra_headers = "") {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << build_cors_headers(cors_origin)
+        << extra_headers
         << (keep_alive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n" : "Connection: close\r\n")
         << "\r\n" << body;
     return send_str(fd, oss.str());
 }
 
 bool send_http_json(int fd, int status, const char* status_text, const std::string& body,
-                    const std::string& cors_origin, bool keep_alive = false) {
-    return send_http_body(fd, status, status_text, body, cors_origin, "application/json; charset=utf-8", keep_alive);
+                    const std::string& cors_origin, bool keep_alive = false,
+                    const std::string& extra_headers = "") {
+    return send_http_body(fd, status, status_text, body, cors_origin, "application/json; charset=utf-8",
+                          keep_alive, extra_headers);
+}
+
+const char* prefix_cache_status_str(PrefixCacheResult r) {
+    switch (r) {
+        case PrefixCacheResult::Live:     return "live";
+        case PrefixCacheResult::Snapshot: return "snapshot";
+        case PrefixCacheResult::Miss:     return "miss";
+        default:                          return "disabled";
+    }
+}
+
+// Why the served path is outside the greedy parity guarantee, or nullptr when it is covered.
+// Derived from what ran (backend stats + the request's own sampling), never from CLI flags:
+// a drafter flag on a sampled request must not claim exactness.
+const char* response_inexact_reason(const GenerateStats& st, const xe2::SamplingParams& sp) {
+    if (!st.inexact_reason.empty()) return st.inexact_reason.c_str();
+    if (sp.temperature > 0.0f) return "sampling";
+    return nullptr;
+}
+
+// Headers of a completed non-streaming generation: X-Xe-Exact always, X-Xe-Cache-* when the
+// prefix cache is enabled. Streaming responses send their headers before decode starts, so they
+// carry neither.
+std::string build_generation_headers(const GenerateStats& st, const xe2::SamplingParams& sp) {
+    std::string h;
+    if (const char* reason = response_inexact_reason(st, sp)) {
+        h += "X-Xe-Exact: false\r\nX-Xe-Exact-Reason: ";
+        h += reason;
+        h += "\r\n";
+    } else {
+        h += "X-Xe-Exact: true\r\n";
+    }
+    if (st.prefix_result == PrefixCacheResult::Disabled) return h;
+    h += "X-Xe-Cache-Status: ";
+    h += prefix_cache_status_str(st.prefix_result);
+    h += "\r\nX-Xe-Cache-Matched: " + std::to_string(st.cached_tokens) + "\r\n";
+    if (st.prefix_result == PrefixCacheResult::Miss && st.cache_miss_pos >= 0) {
+        h += "X-Xe-Cache-Miss-Pos: " + std::to_string(st.cache_miss_pos) + "\r\n";
+        if (!st.cache_miss_reason.empty()) {
+            h += "X-Xe-Cache-Miss-Reason: " + st.cache_miss_reason + "\r\n";
+        }
+    }
+    return h;
 }
 
 void send_http_error(int fd, int status, const char* status_text, const std::string& message,
@@ -134,22 +229,35 @@ bool send_sse_headers(int fd, const std::string& cors_origin) {
 
 using xe2::HttpRequest;
 
+bool is_health_path(const std::string& path) { return path == "/health" || path == "/v1/health"; }
+
+// Routes that answer without credentials even when --api-key is set: CORS preflight and the health probe.
+bool is_public_route(const HttpRequest& req) {
+    return req.method == "OPTIONS" || (req.method == "GET" && is_health_path(req.path));
+}
+
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
-// Total budget for reading one request (headers + body). The per-recv socket timeout alone lets a
-// trickle feed hold a worker thread for as long as it likes; this bounds it.
-constexpr double kMaxRequestReadSeconds = 300.0;
+// Budgets for reading one request. The per-recv socket timeout alone lets a trickle feed hold a worker
+// thread for as long as it likes; these bound it (HttpServerConfig documents the defaults).
+struct ReadLimits {
+    double header_seconds = 15.0;  // until the request line and headers are complete
+    double request_seconds = 300.0; // until the body is complete (counted from the start of the read)
+};
 
 // Returns 0 on success, or HTTP status code (400/408/413, 503 while the server is stopping) on error.
-int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t max_body_bytes = kMaxBodyBytes) {
+int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t max_body_bytes = kMaxBodyBytes,
+                      const std::string& api_key = "", const ReadLimits& limits = {}) {
     std::string raw;
     raw.swap(read_ahead);
     raw.reserve(4096);
     char buf[4096];
     size_t hdr_end = raw.find("\r\n\r\n");
     const auto t_start = std::chrono::steady_clock::now();
+    bool headers_done = false;
     auto read_expired = [&]() {
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > kMaxRequestReadSeconds;
+        const double budget = headers_done ? limits.request_seconds : limits.header_seconds;
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() > budget;
     };
     // Waits for the next bytes in short slices so a shutdown is noticed even when the peer never
     // sends anything (a blocking recv would hold its thread, and the drain, for the socket timeout).
@@ -179,6 +287,7 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
         if (hdr_end == std::string::npos && raw.size() > kMaxHeaderBytes) return 413;
     }
     if (hdr_end > kMaxHeaderBytes) return 413;
+    headers_done = true;
 
     std::string hdr_block = raw.substr(0, hdr_end);
     std::string rest = raw.substr(hdr_end + 4);
@@ -204,6 +313,15 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
     }
     if (auto it = req.headers.find("connection"); it != req.headers.end())
         req.keep_alive = req.keep_alive && !xe2::connection_closes(it->second);
+
+    // A caller that cannot authenticate never gets its body buffered: one announced 64 MiB upload that
+    // is never sent used to hold a worker for the whole read budget. The handler sees the same
+    // headers, answers 401 and closes the connection.
+    if (!api_key.empty() && !is_public_route(req) && !xe2::proto::is_authorized_headers(req.headers, api_key)) {
+        read_ahead.clear();
+        req.keep_alive = false;
+        return 0;
+    }
 
     auto te_it = req.headers.find("transfer-encoding");
     bool is_chunked = te_it != req.headers.end();
@@ -820,7 +938,7 @@ bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
                             err = "Chat content part type 'image_url' is not supported (this server is text only)";
                             return false;
                         }
-                        std::string url;
+                        std::string_view url;
                         if (part.has("image_url")) {
                             const auto& iu = part.at("image_url");
                             if (iu.type == JsonVal::String) url = iu.str;
@@ -862,12 +980,39 @@ bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
     return true;
 }
 
+// Scalar request knobs. Absent and null mean "use the default"; any other JSON type is a client bug
+// and is refused. Falling back to the default hid it: "stream":"true" returned a plain body and
+// "max_tokens":"64" generated up to the context limit.
+bool read_optional_bool(const JsonVal& obj, const char* key, bool& out, bool& present, std::string& err) {
+    present = false;
+    if (!obj.has(key) || obj.at(key).type == JsonVal::Null) return true;
+    if (obj.at(key).type != JsonVal::Bool) {
+        err = std::string(key) + " must be a boolean";
+        return false;
+    }
+    out = obj.at(key).b;
+    present = true;
+    return true;
+}
+
+bool check_optional_number(const JsonVal& obj, const char* key, std::string& err) {
+    if (!obj.has(key) || obj.at(key).type == JsonVal::Null || obj.at(key).type == JsonVal::Number) return true;
+    err = std::string(key) + " must be a number";
+    return false;
+}
+
 // Resolves a request's thinking controls into chat-template options. Any explicit "off" wins over any
 // "on": a client that disables thinking never pays for it because of an effort word, and an effort of
 // off/none/false/0 wins over enable_thinking=true.
 //   effort source : reasoning_effort > reasoning.effort (OpenRouter style) > chat_template_kwargs.reasoning_effort
 //   switch source : enable_thinking > chat_template_kwargs.enable_thinking (JSON booleans only)
-void parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEffort default_effort, ChatTemplateOptions& opt) {
+bool parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEffort default_effort,
+                            ChatTemplateOptions& opt, std::string& err) {
+    if (body.has("chat_template_kwargs") && body.at("chat_template_kwargs").type != JsonVal::Null &&
+        body.at("chat_template_kwargs").type != JsonVal::Object) {
+        err = "chat_template_kwargs must be an object";
+        return false;
+    }
     const JsonVal* ctk = (body.has("chat_template_kwargs") && body.at("chat_template_kwargs").type == JsonVal::Object)
                              ? &body.at("chat_template_kwargs") : nullptr;
     const JsonVal* eff = nullptr;
@@ -902,13 +1047,9 @@ void parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
 
     bool have_et = false;
     bool et = false;
-    if (body.has("enable_thinking") && body.at("enable_thinking").type == JsonVal::Bool) {
-        et = body.at("enable_thinking").b;
-        have_et = true;
-    } else if (ctk && ctk->has("enable_thinking") && ctk->at("enable_thinking").type == JsonVal::Bool) {
-        et = ctk->at("enable_thinking").b;
-        have_et = true;
-    }
+    // A string such as "false" used to be ignored, which left thinking ON for a client that asked it off.
+    if (!read_optional_bool(body, "enable_thinking", et, have_et, err)) return false;
+    if (!have_et && ctk && !read_optional_bool(*ctk, "enable_thinking", et, have_et, err)) return false;
 
     bool thinking;
     if (eff_off) thinking = false;
@@ -918,39 +1059,64 @@ void parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
 
     opt.enable_thinking = thinking;
     opt.effort = thinking ? level : ThinkEffort::Off;
-    if (ctk && ctk->has("preserve_thinking") && ctk->at("preserve_thinking").type == JsonVal::Bool) {
-        opt.preserve_thinking = ctk->at("preserve_thinking").b;
+    if (ctk) {
+        bool preserve = false, have_preserve = false;
+        if (!read_optional_bool(*ctk, "preserve_thinking", preserve, have_preserve, err)) return false;
+        if (have_preserve) opt.preserve_thinking = preserve;
     }
+    return true;
+}
+
+constexpr double kMaxTemperature = 2.0;
+
+std::string json_number_text(const JsonVal& v) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.6g", v.num);
+    return buf;
 }
 
 // Applies per-request sampling overrides. Returns false (with a client-facing reason) on values the
 // sampler could not honour, instead of silently substituting a different distribution.
 bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& defaults, xe2::SamplingParams& s,
-                              std::string& err) {
+                              std::string& err, int model_card_top_k = 0) {
     s = defaults;
+    for (const char* key : {"temperature", "top_p", "top_k", "seed"}) {
+        if (!check_optional_number(body, key, err)) return false;
+    }
+    // Ranges of the OpenAI API (Responses shares them); the Messages adapter narrows temperature to 0..1.
+    // A value outside them used to be clamped, so a client typo changed the distribution without a word.
     if (body.has("temperature") && body.at("temperature").type == JsonVal::Number) {
-        double t = body.at("temperature").as_double(defaults.temperature);
-        if (!std::isfinite(t)) { err = "temperature must be a finite number"; return false; }
+        const double t = body.at("temperature").as_double(defaults.temperature);
+        if (!(t >= 0.0 && t <= kMaxTemperature)) {
+            err = "temperature must be between 0 and 2 (got " + json_number_text(body.at("temperature")) + ")";
+            return false;
+        }
         s.temperature = (float)t;
-        if (s.temperature < 0.0f) s.temperature = 0.0f;
         if (s.temperature == 0.0f) {
             s.top_k = 0;
             s.top_p = 1.0f;
         }
     }
     if (body.has("top_p") && body.at("top_p").type == JsonVal::Number) {
-        double p = body.at("top_p").as_double(defaults.top_p);
-        if (!std::isfinite(p)) { err = "top_p must be a finite number"; return false; }
+        const double p = body.at("top_p").as_double(defaults.top_p);
+        if (!(p >= 0.0 && p <= 1.0)) {
+            err = "top_p must be between 0 and 1 (got " + json_number_text(body.at("top_p")) + ")";
+            return false;
+        }
         s.top_p = (float)p;
-        if (s.top_p <= 0.0f) s.top_p = 0.01f;
-        if (s.top_p > 1.0f) s.top_p = 1.0f;
+        if (s.top_p == 0.0f) s.top_p = 0.01f; // 0 keeps only the most likely token; the sampler needs a positive mass
     }
-    if (body.has("top_k") && body.at("top_k").type == JsonVal::Number) {
+    const bool explicit_top_k = body.has("top_k") && body.at("top_k").type == JsonVal::Number;
+    if (explicit_top_k) {
         int64_t k = body.at("top_k").as_int(defaults.top_k);
         // Out-of-int values used to wrap through the (int) cast (2^32 became 0 = "disabled").
         if (k < 0) k = 0;
         if (k > 2147483647LL) k = 2147483647LL;
         s.top_k = (int)k;
+    } else if (s.temperature > 0.0f && s.top_k == 0 && model_card_top_k > 0) {
+        // OpenAI clients omit top_k; inherit the model-card top_k when sampling is enabled and the
+        // server default had top_k=0 (e.g. started with --greedy), never altering explicit top_k=0.
+        s.top_k = model_card_top_k;
     }
     if (!xe2::parse_sampling_filters(body, s, err)) return false;
     if (body.has("typical_p") && body.at("typical_p").type != JsonVal::Null) {
@@ -972,42 +1138,87 @@ bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& de
     return true;
 }
 
-std::vector<std::string> parse_stop_strings(const JsonVal& body) {
-    std::vector<std::string> stops;
-    if (!body.has("stop")) return stops;
+// Every generated piece is scanned against every stop string on the backend's token callback, so an
+// unbounded list is an unbounded per-token cost for the whole scheduler, and a long stop string holds
+// output back until that many bytes exist. Both are capped.
+constexpr size_t kMaxStopStrings = 16;
+constexpr size_t kMaxStopStringBytes = 1024;
+
+bool parse_stop_strings(const JsonVal& body, std::vector<std::string>& stops, std::string& err) {
+    stops.clear();
+    if (!body.has("stop") || body.at("stop").type == JsonVal::Null) return true;
     const auto& sv = body.at("stop");
-    if (sv.type == JsonVal::String && !sv.str.empty()) {
-        stops.push_back(sv.str);
-    } else if (sv.type == JsonVal::Array) {
-        for (const auto& item : sv.arr) {
-            if (item.type == JsonVal::String && !item.str.empty()) stops.push_back(item.str);
-        }
+    const std::vector<JsonVal> single = {sv};
+    if (sv.type != JsonVal::String && sv.type != JsonVal::Array) {
+        err = "stop must be a string or an array of strings";
+        return false;
     }
-    return stops;
+    const auto& items = sv.type == JsonVal::Array ? sv.arr : single;
+    if (items.size() > kMaxStopStrings) {
+        err = "stop accepts at most " + std::to_string(kMaxStopStrings) + " strings";
+        return false;
+    }
+    for (const auto& item : items) {
+        if (item.type != JsonVal::String) {
+            err = "stop must be a string or an array of strings";
+            return false;
+        }
+        if (item.str.size() > kMaxStopStringBytes) {
+            err = "each stop string must be at most " + std::to_string(kMaxStopStringBytes) + " bytes";
+            return false;
+        }
+        if (!item.str.empty()) stops.push_back(item.str);
+    }
+    return true;
 }
 
 std::string build_timings_json(const GenerateStats& st) {
-    int new_prompt_toks = std::max(0, st.prompt_tokens - st.cached_tokens);
+    // cache_n/processed follow the http_metrics.hpp contract: cached clamped to [0, prompt].
+    const int cache_n = st.cached_tokens < 0 ? 0 : std::min(st.cached_tokens, std::max(0, st.prompt_tokens));
+    const int new_prompt_toks = std::max(0, st.prompt_tokens - cache_n);
     double pre_tps = (st.prefill_ms > 0.0) ? (1000.0 * (new_prompt_toks > 0 ? new_prompt_toks : st.prompt_tokens) / st.prefill_ms) : 0.0;
-    double dec_tps = (st.decode_ms > 0.0) ? (1000.0 * st.completion_tokens / st.decode_ms) : 0.0;
-    char buf[512];
+    const int decoded = st.decode_tokens();
+    double dec_tps = (decoded > 0 && st.decode_ms > 0.0) ? (1000.0 * decoded / st.decode_ms) : 0.0;
+    // prompt_n is the llama-server contract: tokens actually processed
+    // (prompt_tokens - cached_tokens); the whole prompt is prompt_n + cache_n.
+    char buf[768];
+    std::string json;
     if (st.spec_drafted > 0) {
         double acc = 100.0 * (double)st.spec_accepted / (double)st.spec_drafted;
         std::snprintf(buf, sizeof(buf),
-            "{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
+            "{\"prompt_n\":%d,\"cache_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
             "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f,"
-            "\"spec_drafted\":%d,\"spec_accepted\":%d,\"spec_accept_rate\":%.2f}",
-            st.prompt_tokens, st.prefill_ms, pre_tps,
+            "\"spec_drafted\":%d,\"spec_accepted\":%d,\"spec_accept_rate\":%.2f,"
+            "\"draft_n\":%d,\"draft_n_accepted\":%d",
+            new_prompt_toks, cache_n, st.prefill_ms, pre_tps,
             st.completion_tokens, st.decode_ms, dec_tps,
-            st.spec_drafted, st.spec_accepted, acc);
+            st.spec_drafted, st.spec_accepted, acc,
+            st.spec_drafted, st.spec_accepted);
+        json = buf;
+        if (st.spec_batched_steps > 0)
+            json += ",\"spec_batched_steps\":" + std::to_string(st.spec_batched_steps);
+        if (st.spec_rounds > 0)
+            json += ",\"draft_rounds\":" + std::to_string(st.spec_rounds);
     } else {
         std::snprintf(buf, sizeof(buf),
-            "{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
-            "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f}",
-            st.prompt_tokens, st.prefill_ms, pre_tps,
+            "{\"prompt_n\":%d,\"cache_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
+            "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f",
+            new_prompt_toks, cache_n, st.prefill_ms, pre_tps,
             st.completion_tokens, st.decode_ms, dec_tps);
+        json = buf;
     }
-    return std::string(buf);
+    if (st.prefix_result != PrefixCacheResult::Disabled) {
+        json += ",\"cache_status\":\"";
+        json += prefix_cache_status_str(st.prefix_result);
+        json += "\",\"cache_matched\":" + std::to_string(st.cached_tokens);
+        if (st.prefix_result == PrefixCacheResult::Miss && st.cache_miss_pos >= 0) {
+            json += ",\"cache_miss_pos\":" + std::to_string(st.cache_miss_pos);
+            if (!st.cache_miss_reason.empty()) {
+                json += ",\"cache_miss_reason\":" + json_escape(st.cache_miss_reason);
+            }
+        }
+    }
+    return json + '}';
 }
 
 // Holdback filter ensuring stop strings spanning multiple tokens NEVER leak their prefix.
@@ -1076,6 +1287,7 @@ const char* http_status_text(int status) {
         case 404: return "Not Found";
         case 413: return "Payload Too Large";
         case 429: return "Too Many Requests";
+        case 501: return "Not Implemented";
         case 503: return "Service Unavailable";
         default: return "Internal Server Error";
     }
@@ -1091,6 +1303,64 @@ void send_openai_error(int fd, int status, const std::string& message, const std
     send_http_json(fd, status, http_status_text(status), xe2::responses::error_body(message, type, code), cors_origin);
 }
 
+// The body a guidance refusal carries. It names what was missing and the shape to use, so a
+// client that surfaces the message tells the user how to fix it instead of reading as a server
+// fault. The status is 422 and the type is guidance_violation_error for the same reason: the
+// reply failed validation, the server is healthy, and a retry with a different prompt can work.
+std::string guidance_refusal_body(const std::string& reason) {
+    return "Guidance violation: " + reason +
+           ". The reply did not begin with the header the loaded guidance set mandates: "
+           "Status: <complete | pending input | incomplete | cannot verify>; "
+           "Responsible owner: <person>; Author: <person or model>; Date: <YYYY-MM-DD>; "
+           "Scope: <task or subject>. No guidance is configured on this server beyond the "
+           "loaded set; running with --enforce-guidance instead of --strict-guidance records "
+           "the violation and serves the reply anyway.";
+}
+
+// One verdict for every response route, so /v1/chat/completions, /v1/messages and /v1/responses
+// cannot drift apart on what counts as a violation. Records into out and returns whether strict
+// mode must refuse.
+//
+//   --enforce-guidance  validate and record; the reply is served either way
+//   --strict-guidance   refuse a non-compliant reply
+//
+// A reply that produced tool calls carries no text and so has no header by construction;
+// validating it would reject every tool-using session, so it is skipped. An empty body is likewise
+// not a violation, it is nothing to validate. Returns false when nothing was examined.
+bool record_guidance_verdict(int& validated, int& failed, std::string& error,
+                             const std::string& full_content,
+                             const std::vector<ParsedToolCall>& tool_calls) {
+    const bool want_verdict = xe2::GuidanceState::enforce_enabled() ||
+                              xe2::GuidanceState::strict_enabled();
+    if (!want_verdict) return false;
+    if (!tool_calls.empty()) return false;  // tool-call reply: skip header check
+    if (full_content.empty()) return false;                         // nothing to validate
+
+    const auto verdict = xe2::GuidanceState::validate(full_content);
+    ++validated;
+    if (!verdict.valid) {
+        ++failed;
+        error = verdict.error_message;
+        return true;
+    }
+    return false;
+}
+
+// A response ID grants access to its continuation. Use unguessable IDs, including on loopback.
+std::string random_response_id() {
+    uint8_t bytes[24];
+    ssize_t n;
+    do { n = ::getrandom(bytes, sizeof(bytes), 0); } while (n < 0 && errno == EINTR);
+    if (n != sizeof(bytes)) throw std::runtime_error("Could not allocate a response ID");
+    const char* hex = "0123456789abcdef";
+    std::string id = "resp_";
+    for (uint8_t b : bytes) {
+        id += hex[b >> 4];
+        id += hex[b & 15];
+    }
+    return id;
+}
+
 struct PreparedChat {
     bool is_chat = true;
     bool stream = false;
@@ -1098,13 +1368,16 @@ struct PreparedChat {
     ChatTemplateOptions chat_opt;
     std::unordered_map<std::string, ToolParamSchema> tool_schemas;
     bool tools_enabled = false;
+    PromptReasoning prompt_reasoning = PromptReasoning::None; // Tokenizer::prompt_reasoning of greq.prompt_ids
     GenerateRequest greq;
 };
 
 struct PrepError {
     std::string message;
     bool context_overflow = false; // prompt does not leave room for one generated token
+    bool pool_limited = false;     // the limit is the KV pool capacity, not max_seq (message names the remedies)
     int prompt_tokens = 0;
+    int context_limit = 0;         // largest accepted prompt length (tokens), set with context_overflow
 };
 
 // Token length of a chat prompt's leading system / developer block (system prompt + tool definitions).
@@ -1114,17 +1387,24 @@ struct PrepError {
 // that share the block but differ in the user turn restore the Tier-2 prefix-cache state at the split.
 static int chat_system_prefix_tokens(const Tokenizer& tok, const std::string& model_family,
                                      const std::vector<ChatMessage>& msgs, const ChatTemplateOptions& opt,
-                                     const std::vector<int32_t>& full_ids) {
+                                     const std::vector<int32_t>& full_ids, int explicit_bp_msg_idx = -1) {
+    auto encode_prefix_n = [&](size_t n_msgs) -> int {
+        if (n_msgs == 0 || n_msgs >= msgs.size()) return 0;
+        ChatTemplateOptions head_opt = opt;
+        head_opt.add_generation_prompt = false;
+        const std::vector<int32_t> head = tok.encode_chat(
+            model_family, std::vector<ChatMessage>(msgs.begin(), msgs.begin() + (ptrdiff_t)n_msgs), head_opt);
+        if (head.empty() || head.size() >= full_ids.size()) return 0;
+        if (std::memcmp(head.data(), full_ids.data(), head.size() * sizeof(int32_t)) != 0) return 0;
+        return (int)head.size();
+    };
+    if (explicit_bp_msg_idx >= 0 && (size_t)(explicit_bp_msg_idx + 1) < msgs.size()) {
+        int bp_tok = encode_prefix_n((size_t)(explicit_bp_msg_idx + 1));
+        if (bp_tok > 0) return bp_tok;
+    }
     size_t n_sys = 0;
     while (n_sys < msgs.size() && (msgs[n_sys].role == "system" || msgs[n_sys].role == "developer")) ++n_sys;
-    if (n_sys == 0 || n_sys >= msgs.size()) return 0;
-    ChatTemplateOptions head_opt = opt;
-    head_opt.add_generation_prompt = false;
-    const std::vector<int32_t> head = tok.encode_chat(
-        model_family, std::vector<ChatMessage>(msgs.begin(), msgs.begin() + (ptrdiff_t)n_sys), head_opt);
-    if (head.empty() || head.size() >= full_ids.size()) return 0;
-    if (std::memcmp(head.data(), full_ids.data(), head.size() * sizeof(int32_t)) != 0) return 0;
-    return (int)head.size();
+    return encode_prefix_n(n_sys);
 }
 
 // Validates an OpenAI-shaped body and renders its prompt. All failures are client errors (HTTP 400).
@@ -1139,14 +1419,58 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                             StructuredVocabCache* vocab_cache = nullptr,
                             bool allow_prompt_ids = true, bool allow_empty_prompt = false) {
     p.is_chat = is_chat;
-    p.stream = jbody.has("stream") && jbody.at("stream").as_bool(false);
-    if (jbody.has("stream_options") && jbody.at("stream_options").type == JsonVal::Object) {
+    if (jbody.has("logit_bias")) {
+        const JsonVal& bias = jbody.at("logit_bias");
+        if (bias.type != JsonVal::Null && (bias.type != JsonVal::Object || !bias.obj.empty())) {
+            e.message = "logit_bias is not supported";
+            return false;
+        }
+    }
+    // Options that change the shape of the answer cannot be ignored: n=3 used to return one choice.
+    // Only the value that matches what the server does (one plain completion) is accepted.
+    for (const char* key : {"n", "best_of"}) {
+        if (!jbody.has(key) || jbody.at(key).type == JsonVal::Null) continue;
+        const JsonVal& v = jbody.at(key);
+        if (v.type != JsonVal::Number || !v.is_int || v.i64 != 1) {
+            e.message = std::string(key) + " is not supported: xe-serve returns exactly one choice (omit it or pass 1)";
+            return false;
+        }
+    }
+    if (!is_chat) {
+        if (jbody.has("echo") && jbody.at("echo").type != JsonVal::Null &&
+            !(jbody.at("echo").type == JsonVal::Bool && !jbody.at("echo").b)) {
+            e.message = "echo is not supported (omit it or pass false)";
+            return false;
+        }
+        if (jbody.has("suffix") && jbody.at("suffix").type != JsonVal::Null) {
+            e.message = "suffix is not supported (omit it)";
+            return false;
+        }
+    }
+    bool have_flag = false;
+    if (!read_optional_bool(jbody, "stream", p.stream, have_flag, e.message)) return false;
+    if (jbody.has("stream_options") && jbody.at("stream_options").type != JsonVal::Null) {
         const auto& so = jbody.at("stream_options");
-        if (so.has("include_usage")) p.include_usage = so.at("include_usage").as_bool(false);
+        if (so.type != JsonVal::Object) {
+            e.message = "stream_options must be an object";
+            return false;
+        }
+        if (!read_optional_bool(so, "include_usage", p.include_usage, have_flag, e.message)) {
+            e.message = "stream_options." + e.message;
+            return false;
+        }
     }
 
     p.chat_opt.add_generation_prompt = true;
-    parse_thinking_options(jbody, cfg.default_thinking, cfg.default_reasoning_effort, p.chat_opt);
+    if (!parse_thinking_options(jbody, cfg.default_thinking, cfg.default_reasoning_effort, p.chat_opt, e.message)) return false;
+    int req_think_budget = -1;
+    if (!xe2::parse_thinking_token_budget(jbody, cfg.default_thinking_token_budget, req_think_budget, e.message)) {
+        return false;
+    }
+    if (req_think_budget == 0) {
+        p.chat_opt.enable_thinking = false;
+        p.chat_opt.effort = ThinkEffort::Off;
+    }
     if (is_chat && jbody.has("functions") && jbody.at("functions").type == JsonVal::Array && !jbody.at("functions").arr.empty()) {
         e.message = "Legacy 'functions' / 'function_call' are not supported by xe-serve; use OpenAI 'tools' / 'tool_choice' instead.";
         return false;
@@ -1161,6 +1485,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             return false;
         }
         std::vector<ChatMessage> msgs;
+        std::vector<std::pair<size_t, size_t>> msg_images; // per message: [first, count) into greq.images
         const auto& jmsgs = jbody.at("messages");
         for (size_t mi = 0; mi < jmsgs.arr.size(); ++mi) {
             const auto& jm = jmsgs.arr[mi];
@@ -1177,6 +1502,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                             "]: expected system, user, assistant, tool or developer";
                 return false;
             }
+            const size_t first_image = greq.images.size();
             if (jm.has("content")) {
                 std::string cerr;
                 if (!extract_message_content(jm.at("content"), cfg.vision, cfg.vision_probe, m, greq.images, cerr)) {
@@ -1184,6 +1510,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                     return false;
                 }
             }
+            msg_images.emplace_back(first_image, greq.images.size() - first_image);
             if (m.role == "assistant") {
                 // Prior-turn reasoning is rendered back into the template; `reasoning` wins
                 // over the deprecated `reasoning_content` spelling.
@@ -1206,13 +1533,50 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             }
             msgs.push_back(std::move(m));
         }
+        // Guidance injection (matches the CLI --chat/--prompt/--repl path): prepend the loaded guidance
+        // set to the leading system/developer block before the template renders it. Doing this before
+        // encode_chat keeps chat_system_prefix_tokens measuring the same block the engine splits at,
+        // so Tier-2 prefix-cache keys stay valid. Requests with no system message get one.
+        //
+        // The current UTC date is appended to the same block, per request and outside the stored
+        // guidance string: the reply header mandates a Date field that no request supplies, so without
+        // a source the model completes it with a plausible value. Appending it here rather than baking
+        // it into GuidanceState::injection_string_ keeps the guidance bytes identical across requests,
+        // so the shared system prefix still matches within a day. The boundary therefore changes once
+        // per day, at the date rollover, and the cache is warm again after that.
+        if (!cfg.guidance_prefix.empty()) {
+            const std::string dated = cfg.guidance_prefix + "\n\n" + xe2::GuidanceInjector::date_directive();
+            size_t n_lead = 0;
+            while (n_lead < msgs.size() && (msgs[n_lead].role == "system" || msgs[n_lead].role == "developer")) ++n_lead;
+            if (n_lead == 0) {
+                msgs.insert(msgs.begin(), ChatMessage{"system", dated});
+            } else {
+                std::string& first = msgs[0].content;
+                first = dated + (first.empty() ? "" : "\n\n") + first;
+            }
+        }
         try {
             greq.prompt_ids = tok.encode_chat(cfg.model_family, msgs, p.chat_opt);
         } catch (const std::invalid_argument& ex) {
             e.message = ex.what();
             return false;
         }
-        greq.system_prefix_tokens = chat_system_prefix_tokens(tok, cfg.model_family, msgs, p.chat_opt, greq.prompt_ids);
+        if (!greq.images.empty()) {
+            // The vision encoder pairs images with <|image_pad|> runs by position, so images follow the
+            // rendered order (tool turns may be reordered to match assistant.tool_calls[].id).
+            std::vector<RequestImage> rendered;
+            rendered.reserve(greq.images.size());
+            for (size_t mi : tok.chat_image_message_order(cfg.model_family, msgs, p.chat_opt)) {
+                const auto [first, count] = msg_images[mi];
+                for (size_t k = 0; k < count; ++k) rendered.push_back(std::move(greq.images[first + k]));
+            }
+            greq.images = std::move(rendered);
+        }
+        int explicit_bp = -1;
+        if (jbody.has("_xe_cache_breakpoint_msg_idx") && jbody.at("_xe_cache_breakpoint_msg_idx").type == JsonVal::Number) {
+            explicit_bp = (int)jbody.at("_xe_cache_breakpoint_msg_idx").as_int(-1);
+        }
+        greq.system_prefix_tokens = chat_system_prefix_tokens(tok, cfg.model_family, msgs, p.chat_opt, greq.prompt_ids, explicit_bp);
     } else {
         if (!xe2::parse_completion_prompt(tok, jbody, allow_prompt_ids, greq.prompt_ids, e.message)) {
             return false;
@@ -1223,16 +1587,35 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         return false;
     }
     if (count_only) return true;
-    if ((int)greq.prompt_ids.size() >= cfg.max_seq) {
+    // Room for prompt + generation: max_seq, or the unified KV pool when it is smaller. A prompt that
+    // cannot prefill is the client's input (HTTP 400 here, before any SSE header), not an engine failure.
+    int context = cfg.max_seq;
+    if (cfg.kv_pool_capacity_tokens) {
+        const int pool = cfg.kv_pool_capacity_tokens();
+        if (pool > 0 && pool < context) {
+            context = pool;
+            e.pool_limited = true;
+        }
+    }
+    if ((int)greq.prompt_ids.size() >= context) {
         e.context_overflow = true;
         e.prompt_tokens = (int)greq.prompt_ids.size();
-        e.message = "Prompt length (" + std::to_string(greq.prompt_ids.size()) +
-                    ") exceeds server max_seq (" + std::to_string(cfg.max_seq) + ")";
+        e.context_limit = context - 1;
+        e.message = e.pool_limited
+            ? "Prompt length (" + std::to_string(greq.prompt_ids.size()) + " tokens) does not fit the unified KV pool (capacity " +
+                  std::to_string(context) + " tokens, one must stay free to generate" +
+                  (cfg.kv_pool_explain ? "; " + cfg.kv_pool_explain((int)greq.prompt_ids.size() + 1) : std::string()) +
+                  "); shorten the prompt, start the server with "
+                  "--kv-quant int8 or int4, lower --max-concurrent, or raise --kv-pool-mb"
+            : "Prompt length (" + std::to_string(greq.prompt_ids.size()) +
+                  ") exceeds server max_seq (" + std::to_string(cfg.max_seq) + ")";
         return false;
     }
 
-    int avail = cfg.max_seq - (int)greq.prompt_ids.size();
+    int avail = context - (int)greq.prompt_ids.size();
     int64_t max_tok64 = avail;
+    if (!check_optional_number(jbody, "max_completion_tokens", e.message) ||
+        !check_optional_number(jbody, "max_tokens", e.message)) return false;
     if (jbody.has("max_completion_tokens") && jbody.at("max_completion_tokens").type == JsonVal::Number) {
         max_tok64 = jbody.at("max_completion_tokens").as_int(avail);
     } else if (jbody.has("max_tokens") && jbody.at("max_tokens").type == JsonVal::Number) {
@@ -1243,13 +1626,23 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         return false;
     }
     greq.max_tokens = (max_tok64 > (int64_t)avail) ? avail : (int)max_tok64;
-    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message) ||
+    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message, cfg.model_card_top_k) ||
         !xe2::parse_logprobs(jbody, is_chat, greq.sampling, e.message)) return false;
-    greq.stop_strings = parse_stop_strings(jbody);
+    if (!parse_stop_strings(jbody, greq.stop_strings, e.message)) return false;
     greq.stop_on_eos = true;
+    // Read from the final prompt ids, so chat, completions, Messages, Responses and tool continuations agree.
+    p.prompt_reasoning = tok.prompt_reasoning(cfg.model_family, greq.prompt_ids,
+                                              is_chat ? tok.chat_tool_choice_prefill(cfg.model_family, p.chat_opt) : "");
+    const PromptReasoning prompt_reasoning = p.prompt_reasoning;
+    const Tokenizer::ReasoningSplitter rsplit(cfg.model_family, prompt_reasoning);
+    greq.thinking_close_id = rsplit.end_tag().empty() ? -1 : tok.token_to_id(rsplit.end_tag());
+    // Tool requests: a tool call that starts before </think> also ends the reasoning block (#48).
+    greq.thinking_tool_call_id =
+        (p.tools_enabled && rsplit.start_tag() == "<think>") ? tok.token_to_id("<tool_call>") : -1;
+    if (!request_thinking_budget(tok, cfg.model_family, prompt_reasoning, req_think_budget, cfg.thinking_budget_enforced,
+                                 greq.thinking_budget, e.message, greq.thinking_tool_call_id)) return false;
     if (vocab_cache) {
-        const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, p.chat_opt);
-        Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking);
+        const bool starts_in_thinking = prompt_reasoning == PromptReasoning::Open;
         try {
             const auto format = xe2::parse_response_format(jbody);
             if (format.grammar) {
@@ -1261,6 +1654,11 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                 const bool inkling = cfg.model_family == "inkling2" || cfg.model_family == "inkling2_loop";
                 const int thinking_start = is_chat && inkling && p.chat_opt.enable_thinking &&
                     p.chat_opt.effort != ThinkEffort::Off ? tok.token_to_id(rsplit.start_tag()) : -1;
+                // In a pre-closed reasoning prompt the close control token is impossible in the
+                // continuation. Structured requests always use full-vocabulary CPU selection, so
+                // this veto is exact there (including while the grammar is in its reasoning phase).
+                if (prompt_reasoning == PromptReasoning::Closed)
+                    greq.sampling.suppressed_token_id = greq.thinking_close_id;
                 greq.structured = std::make_shared<xe2::StructuredOutput>(format, tok,
                     vocab_cache->vocab, starts_in_thinking, rsplit.end_tag(), thinking_start);
             }
@@ -1295,16 +1693,13 @@ struct GenResult {
 // Runs generation for a prepared request: token stream -> UTF-8 decode -> reasoning split ->
 // stop strings (visible text only) -> tool-call parsing -> sink events.
 GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, const GenerateFn& generate_fn,
-                         PreparedChat& p, int cfd, const GenSink& sink) {
+                         PreparedChat& p, int cfd, const GenSink& sink, xe2::HttpMetricsRegistry& metrics) {
     GenResult r;
     const bool is_chat = p.is_chat;
     const bool tools_enabled = p.tools_enabled;
-    // Derived from the code that actually builds the prompt (not a hardcoded family list):
-    // true only when the generation prompt leaves an open reasoning block.
-    const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, p.chat_opt);
-
     Tokenizer::StreamDecoder sdec(tok, /*skip_special=*/false);
-    Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking);
+    Tokenizer::ReasoningSplitter rsplit(cfg.model_family, p.prompt_reasoning);
+    rsplit.set_tool_call_token(p.greq.thinking_tool_call_id);
     StopStringFilter stop_filter(p.greq.stop_strings);
     const bool gemma = (cfg.model_family == "gemma4");
     ToolCallStreamParser tool_parser(p.tool_schemas, gemma,
@@ -1387,6 +1782,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
         return stop_requested() || peer_disconnected();
     };
 
+    p.greq.on_generated_token = [&metrics] { metrics.record_live_token(); };
     try {
         r.stats = generate_fn(p.greq, [&](int32_t tid, const xe2::TokenLogprobInfo* info) -> bool {
             if (stop_requested()) return false;
@@ -1478,21 +1874,31 @@ bool is_loopback_host(const std::string& host) {
     return host == "127.0.0.1" || host == "localhost" || host.rfind("127.", 0) == 0;
 }
 
+// "/v1/sessions/{id}/branches" with a non-empty id that contains no '/'.
+bool is_session_branches_path(const std::string& path) {
+    constexpr std::string_view head = "/v1/sessions/", tail = "/branches";
+    if (path.size() <= head.size() + tail.size() || !path.starts_with(head) || !path.ends_with(tail)) return false;
+    const std::string_view id = std::string_view(path).substr(head.size(), path.size() - head.size() - tail.size());
+    return id.find('/') == std::string_view::npos;
+}
+
 std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer& tok) {
     ChatTemplateOptions think_opt;
     think_opt.enable_thinking = true;
     think_opt.effort = ThinkEffort::High;
-    const bool reasoning = tok.chat_prompt_opens_thinking(cfg.model_family, think_opt);
+    const bool reasoning = default_prompt_reasoning(tok, cfg.model_family, think_opt) == PromptReasoning::Open;
     const bool tools = family_supports_tools(cfg.model_family, tok);
     char idle[32];
     std::snprintf(idle, sizeof(idle), "%.0f", cfg.idle_exit_seconds > 0 ? cfg.idle_exit_seconds : 0.0);
-    const bool is_qwen4 = (cfg.model_family == "qwen4_moe" || cfg.model_family == "qwen4_moe_text" || cfg.model_family == "qwen4");
+    const bool is_qwen4 = (cfg.model_family == "qwen4_moe" || cfg.model_family == "qwen4_moe_text" || cfg.model_family == "qwen4_exp" || cfg.model_family == "qwen4_exp_text" || cfg.model_family == "qwen4");
     const std::string efforts_json = !reasoning ? "[]"
         : (is_qwen4 ? "[\"off\",\"low\",\"high\",\"xhigh\"]" : "[\"off\",\"high\"]");
     const ThinkEffort eff_def = (!reasoning || !cfg.default_thinking) ? ThinkEffort::Off : cfg.default_reasoning_effort;
     return std::string("{\"object\":\"capabilities\"") +
+           ",\"schema_version\":" + std::to_string(XE_SERVE_CAPABILITIES_SCHEMA) +
            ",\"protocols\":[\"chat\",\"completions\",\"messages\",\"responses\"]" +
-           ",\"endpoints\":[\"/v1/chat/completions\",\"/v1/completions\",\"/v1/messages\",\"/v1/messages/count_tokens\",\"/v1/responses\",\"/v1/models\",\"/v1/capabilities\",\"/health\"]" +
+           ",\"endpoints\":[\"/v1/chat/completions\",\"/v1/completions\",\"/v1/messages\",\"/v1/messages/count_tokens\","
+           "\"/v1/responses\",\"/v1/models\",\"/v1/capabilities\",\"/health\",\"/metrics\",\"/tokenize\",\"/detokenize\"]" +
            ",\"model\":" + json_escape(cfg.model_id) +
            ",\"family\":" + json_escape(cfg.model_family) +
            ",\"max_seq\":" + std::to_string(cfg.max_seq) +
@@ -1512,7 +1918,14 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"drafter\":" + json_escape(cfg.drafter.empty() ? "none" : cfg.drafter) +
            ",\"auth\":" + (cfg.api_key.empty() ? "false" : "true") +
            ",\"idle_exit_seconds\":" + idle +
-           ",\"version\":" + json_escape(cfg.version) + "}";
+           ",\"version\":" + json_escape(cfg.version) +
+           ",\"api_version\":\"" XE_SERVE_API_VERSION "\"" +
+           ",\"responses_stability\":\"beta\"" +
+           ",\"exact\":true" +      // non-streaming generations carry X-Xe-Exact
+           ",\"sessions\":false" +  // POST /v1/sessions/{id}/branches answers 501 until COW branching ships
+           ",\"kernel_pack\":{\"version\":\"" XE_SERVE_KERNEL_PACK_VERSION "\",\"schema\":" +
+           std::to_string(XE_SERVE_KERNEL_PACK_SCHEMA) + ",\"sha256\":\"" XE_SERVE_KERNEL_PACK_SHA256 "\"}" +
+           ",\"build\":{\"version\":\"" XE_SERVE_VERSION "\",\"commit\":\"" XE_SERVE_BUILD_COMMIT "\"}}";
 }
 
 } // namespace
@@ -1521,6 +1934,7 @@ int run_openai_http_server(
     const HttpServerConfig& cfg,
     const Tokenizer& tok,
     GenerateFn generate_fn) {
+    check_default_thinking_budget(cfg, tok);
     g_stop_server.store(0, std::memory_order_relaxed);
     ::signal(SIGPIPE, SIG_IGN);
     ::signal(SIGINT, handle_signal);
@@ -1584,14 +1998,27 @@ int run_openai_http_server(
     }
 
     StructuredVocabCache structured_vocab_cache;
-    auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes);
+    auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
+                                                              cfg.kv_pool_exhausted);
     xe2::GpuRequestGate gpu_gate;
+    const auto& history_limits = cfg.response_history;
+    xe2::responses::ResponseHistory response_history(history_limits);
+    xe2::responses::HistoryAdmission response_admission(history_limits.in_flight_bytes);
+    const size_t workers = (size_t)std::max(8, cfg.max_concurrent * 4);
+    std::cout << "[responses] history=" << (history_limits.enabled() ? "on" : "off")
+              << " bytes=" << history_limits.bytes << " count=" << history_limits.responses
+              << " expanded_bytes=" << history_limits.expanded_bytes
+              << " in_flight_bytes=" << history_limits.in_flight_bytes
+              << " ttl=" << (history_limits.ttl.count() ? std::to_string(history_limits.ttl.count()) + "s" : "off")
+              << " store_default=false http_workers=" << workers
+              << " vision_cache_bytes=" << (cfg.vision_image_cache_stats ? cfg.vision_image_cache_bytes : 0)
+              << '\n' << std::flush;
     std::mutex conn_mu;
     int active_conns = 0;
     // Last time a non-health request finished (guarded by conn_mu); drives --idle-exit.
     auto last_activity = std::chrono::steady_clock::now();
 
-    auto handle_request = [&](int cfd, const HttpRequest& req, bool keep_alive, bool& reused) {
+    auto handle_request = [&](int cfd, HttpRequest& req, bool keep_alive, bool& reused) {
         struct ActivityGuard {
             std::mutex& mu;
             int& count;
@@ -1610,33 +2037,50 @@ int run_openai_http_server(
         } guard{conn_mu, active_conns, last_activity};
 
         bool sse_started = false;
+        // Every backend failure goes through here first: the client may only see it as an event inside
+        // a 200 stream, so the server has to log and count it itself.
+        const auto note_failure = [&](const std::string& message) {
+            metrics->record_failure();
+            std::fprintf(stderr, "[http] %s %s failed: %s\n", req.method.c_str(), req.path.c_str(), message.c_str());
+        };
         const auto send_server_error = [&](const std::string& message) {
+            note_failure(message);
             if (sse_started) {
+                // No "[DONE]": it is the success terminator, and a client that sees it after an error
+                // chunk can treat a failed request as complete.
                 send_str(cfd, "data: {\"error\":{\"message\":" + json_escape(message) +
-                              ",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n");
+                              ",\"type\":\"server_error\"}}\n\n");
             } else {
                 send_http_error(cfd, 500, "Internal Server Error", message, cfg.cors_origin, "server_error");
             }
         };
         try {
             if (req.method == "OPTIONS") {
+                const auto requested = req.headers.find("access-control-request-headers");
                 std::string resp =
                     "HTTP/1.1 204 No Content\r\n" +
-                    build_cors_headers(cfg.cors_origin) +
+                    build_cors_headers(cfg.cors_origin,
+                                       requested == req.headers.end() ? std::string(kCorsDefaultHeaders)
+                                                                      : cors_preflight_allow_headers(requested->second),
+                                       /*preflight=*/true) +
                     "Connection: close\r\n\r\n";
                 send_str(cfd, resp);
                 return;
             }
 
-            const bool is_health = (req.path == "/health" || req.path == "/v1/health");
+            const bool is_health = is_health_path(req.path);
             if (is_health) guard.touch = false;
             if (req.method == "GET" && is_health) {
-                char vbuf[32];
-                std::snprintf(vbuf, sizeof(vbuf), "%.2f", cfg.vram_gib);
+                const double live_vram_gib = cfg.vram_bytes ? (double)cfg.vram_bytes() / 1073741824.0 : cfg.vram_gib;
+                const double kv_pool_gib = cfg.kv_pool_vram_bytes ? (double)cfg.kv_pool_vram_bytes() / 1073741824.0 : 0.0;
+                char vbuf[32], kvbuf[32];
+                std::snprintf(vbuf, sizeof(vbuf), "%.2f", live_vram_gib);
+                std::snprintf(kvbuf, sizeof(kvbuf), "%.2f", kv_pool_gib);
                 std::string body = "{\"status\":\"ok\",\"model\":" + json_escape(cfg.model_id) +
                                    ",\"architecture\":" + json_escape(cfg.model_family) +
                                    ",\"device\":" + json_escape(cfg.device_name) +
                                    ",\"vram_gib\":" + std::string(vbuf) +
+                                   ",\"vram_kv_pool_gib\":" + std::string(kvbuf) +
                                    ",\"max_seq\":" + std::to_string(cfg.max_seq) +
                                    ",\"loop_depth\":" + std::to_string(cfg.loop_depth > 1 ? cfg.loop_depth : 1) +
                                    ",\"version\":" + json_escape(cfg.version) + "}";
@@ -1675,7 +2119,11 @@ int run_openai_http_server(
             }
 
             if (req.method == "GET" && req.path == "/metrics") {
-                reused = send_http_body(cfd, 200, "OK", metrics->prometheus(), cfg.cors_origin,
+                const auto images = cfg.vision_image_cache_stats
+                    ? cfg.vision_image_cache_stats() : xe2::Qwen4ImageCache::Stats{};
+                reused = send_http_body(cfd, 200, "OK",
+                    metrics->prometheus(response_history.stats(), images,
+                                        response_admission.used_bytes(), response_admission.rejected()), cfg.cors_origin,
                                         "text/plain; version=0.0.4; charset=utf-8", keep_alive) && keep_alive;
                 return;
             }
@@ -1686,8 +2134,8 @@ int run_openai_http_server(
                                          req.path == "/v1/completions")) {
                 JsonVal jbody;
                 try {
-                    if (!JsonParser::try_parse_strict(req.body, jbody) || jbody.type != JsonVal::Object)
-                        throw std::runtime_error("Body must be a JSON object");
+                    jbody = JsonParser::parse_document(req.body);
+                    if (jbody.type != JsonVal::Object) throw std::runtime_error("Body must be a JSON object");
                 } catch (const std::exception& e) {
                     send_http_error(cfd, 400, "Bad Request", std::string("Invalid JSON: ") + e.what(), cfg.cors_origin);
                     return;
@@ -1707,7 +2155,12 @@ int run_openai_http_server(
                 if (!prepare_openai_request(cfg, tok, jbody, is_chat, /*count_only=*/tokenize, prep, perr,
                                             tokenize ? nullptr : &structured_vocab_cache,
                                             /*allow_prompt_ids=*/!tokenize, /*allow_empty_prompt=*/tokenize)) {
-                    send_http_error(cfd, 400, "Bad Request", perr.message, cfg.cors_origin);
+                    if (perr.context_overflow) {
+                        send_openai_error(cfd, 400, perr.message, "invalid_request_error", "context_length_exceeded",
+                                          cfg.cors_origin);
+                    } else {
+                        send_http_error(cfd, 400, "Bad Request", perr.message, cfg.cors_origin);
+                    }
                     return;
                 }
                 if (tokenize) {
@@ -1774,11 +2227,21 @@ int run_openai_http_server(
                 sink.on_token_logprob = [&](const xe2::TokenLogprobInfo* info, const std::string& raw_tok) {
                     token_reports.record(info, raw_tok);
                 };
+                // --strict-guidance on a streaming request cannot unsend tokens, so nothing is sent
+                // until the whole reply has been validated. Content accumulates here instead of going
+                // out, then either flushes or triggers a capped replay. Tool calls still stream
+                // immediately: they carry no text, so there is nothing to validate.
+                std::string buffered_content;
+                std::string buffered_reasoning;
+                int replay_count = 0;
+                const bool buffer_stream = stream && xe2::GuidanceState::strict_enabled();
                 if (stream) {
                     sink.on_reasoning = [&](const std::string& st) -> bool {
+                        if (buffer_stream) { buffered_reasoning += st; return true; }
                         return is_chat ? chat_chunk("{\"reasoning_content\":" + json_escape(st) + "}") : text_chunk(st);
                     };
                     sink.on_content = [&](const std::string& st) -> bool {
+                        if (buffer_stream) { buffered_content += st; return true; }
                         return is_chat ? chat_chunk("{\"content\":" + json_escape(st) + "}") : text_chunk(st);
                     };
                     sink.on_tool_call = [&](const ParsedToolCall& tc) -> bool {
@@ -1799,16 +2262,38 @@ int run_openai_http_server(
                     };
                 }
 
-                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink);
+                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
                 heartbeat.stop();
                 if (gen.failed) {
                     send_server_error(gen.error);
                     return;
                 }
-                metrics->record(gen.stats);
+
+                // Capped replay for a buffered strict stream. A non-compliant buffer is regenerated,
+                // up to kStreamReplayCap times. Each replay is a full turn, so the worst case is
+                // (cap + 1) turns of latency; exceeding the cap refuses rather than trying again.
+                // The replayed text is a new generation, not a correction of the discarded one, and
+                // nothing in the response implies the earlier attempt existed.
+                constexpr int kStreamReplayCap = 2;
+                if (buffer_stream && xe2::GuidanceState::strict_enabled()) {
+                    int replay = 0;
+                    while (!gen.full_content.empty() &&
+                           !xe2::GuidanceState::validate(gen.full_content).valid &&
+                           replay < kStreamReplayCap) {
+                        ++replay;
+                        buffered_content.clear();
+                        buffered_reasoning.clear();
+                        GenResult retry = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
+                        if (retry.failed) { send_server_error(retry.error); return; }
+                        if (retry.client_disconnected) return;
+                        gen = std::move(retry);
+                    }
+                    replay_count = replay;
+                }
                 prep.greq.on_start = {};
                 metric_request.reset();
                 GenerateStats& stats = gen.stats;
+                stats.guidance_replays = replay_count;
                 const bool client_disconnected = gen.client_disconnected;
                 const std::string& full_reasoning = gen.full_reasoning;
                 const std::string& full_content = gen.full_content;
@@ -1818,8 +2303,93 @@ int run_openai_http_server(
                     stats.finish_reason = "tool_calls";
                 }
 
+                // Guidance response validation. The shared helper keeps this route and the Anthropic
+                // and Responses routes judging a reply the same way.
+                record_guidance_verdict(stats.guidance_validated, stats.guidance_validation_failed,
+                                        stats.guidance_validation_error, full_content, all_tool_calls);
+
+                // Recorded after the verdict so the guidance counters are in the totals this request
+                // contributes. Recording earlier would report every request as zero.
+                metrics->record(stats);
+
+                // --strict-guidance refuses. The reply bytes are not served and nothing is
+                // synthesised in their place: the client gets an error and knows the contract was not
+                // met. This is the one path where the served output is not what the decoder produced,
+                // so it is opt-in and off by default.
+                //
+                // On a streaming request the content was buffered, so refusing costs nothing the
+                // client has seen. A non-compliant buffer is regenerated up to a fixed cap, then
+                // refused. The cap counts regenerations, not attempts: a cap of 2 means at most three
+                // generations in total. Each replay is a full turn, so the worst case is (cap + 1)
+                // times normal latency. A large cap would be a denial-of-service amplifier rather
+                // than a safety feature, which is why it is small and not configurable here.
+                const bool strict_refuse = xe2::GuidanceState::strict_enabled() &&
+                                           stats.guidance_validation_failed > 0;
+                if (strict_refuse) {
+                    stats.finish_reason = "guidance_violation";
+                    // Recorded before returning. A refused request is exactly the case the counters
+                    // exist to make visible, so it must reach the totals on the way out.
+                    metrics->record(stats);
+                    if (stream) {
+                        // The content was buffered, so nothing has been shown to the client. Send an
+                        // error event on the open stream and close it, rather than flushing the
+                        // non-compliant buffer.
+                        if (!client_disconnected && !xe2::peer_disconnected(cfd)) {
+                            // json_escape() supplies the surrounding quotes, so the literal text is
+                            // escaped as one string rather than concatenated inside them. Concatenating
+                            // produced "Guidance violation: "No header found in reply"", which is not
+                            // valid JSON and is silently dropped by a conforming client.
+                            send_str(cfd, "data: {\"error\":{\"message\":" +
+                                          json_escape("Guidance violation: " +
+                                                     stats.guidance_validation_error) +
+                                          ",\"type\":\"guidance_violation_error\"}}\n\n");
+                        }
+                        send_str(cfd, "data: [DONE]\n\n");
+                    } else {
+                        // 422, not 503: the reply failed validation, the server is healthy.
+                        send_http_error(cfd, 422, "Unprocessable Content",
+                                        guidance_refusal_body(stats.guidance_validation_error),
+                                        cfg.cors_origin, "guidance_violation_error");
+                    }
+                    return;
+                }
+
                 if (stream) {
                     if (!client_disconnected && !xe2::peer_disconnected(cfd)) {
+                        // A buffered stream flushes here, only after validation passed. Reasoning
+                        // goes out before content, matching the order the decoder produced it in.
+                        if (buffer_stream) {
+                            if (!buffered_reasoning.empty()) {
+                                if (is_chat) {
+                                    if (!send_str(cfd, "data: {\"id\":" + json_escape(req_id) +
+                                                       ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                                                       ",\"model\":" + json_escape(cfg.model_id) +
+                                                       ",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":" + json_escape(buffered_reasoning) + "},\"finish_reason\":null}]}\n\n"))
+                                        return;
+                                } else {
+                                    if (!send_str(cfd, "data: {\"id\":" + json_escape(req_id) +
+                                                       ",\"object\":\"text_completion\",\"created\":" + std::to_string(created) +
+                                                       ",\"model\":" + json_escape(cfg.model_id) +
+                                                       ",\"choices\":[{\"text\":" + json_escape(buffered_reasoning) + ",\"index\":0,\"logprobs\":null,\"finish_reason\":null}]}\n\n"))
+                                        return;
+                                }
+                            }
+                            if (!buffered_content.empty()) {
+                                if (is_chat) {
+                                    if (!send_str(cfd, "data: {\"id\":" + json_escape(req_id) +
+                                                       ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                                                       ",\"model\":" + json_escape(cfg.model_id) +
+                                                       ",\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json_escape(buffered_content) + "},\"finish_reason\":null}]}\n\n"))
+                                        return;
+                                } else {
+                                    if (!send_str(cfd, "data: {\"id\":" + json_escape(req_id) +
+                                                       ",\"object\":\"text_completion\",\"created\":" + std::to_string(created) +
+                                                       ",\"model\":" + json_escape(cfg.model_id) +
+                                                       ",\"choices\":[{\"text\":" + json_escape(buffered_content) + ",\"index\":0,\"logprobs\":null,\"finish_reason\":null}]}\n\n"))
+                                        return;
+                                }
+                            }
+                        }
                         std::string fin_chunk;
                         if (is_chat) {
                             fin_chunk = "data: {\"id\":" + json_escape(req_id) +
@@ -1891,7 +2461,8 @@ int run_openai_http_server(
                                ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}," +
                                "\"timings\":" + build_timings_json(stats) + "}";
                     }
-                    reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
+                    reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive,
+                                            build_generation_headers(stats, prep.greq.sampling)) && keep_alive;
                 }
                 return;
             }
@@ -1900,7 +2471,7 @@ int run_openai_http_server(
                 const bool count_only = (req.path == "/v1/messages/count_tokens");
                 JsonVal jbody;
                 try {
-                    jbody = JsonParser::parse(req.body);
+                    jbody = JsonParser::parse_document(req.body);
                     if (jbody.type != JsonVal::Object) throw std::runtime_error("Body must be a JSON object");
                 } catch (const std::exception& e) {
                     send_anthropic_error(cfd, 400, std::string("Invalid JSON: ") + e.what(), cfg.cors_origin);
@@ -1918,8 +2489,9 @@ int run_openai_http_server(
                 PrepError perr;
                 if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, count_only, prep, perr)) {
                     send_anthropic_error(cfd, 400,
-                        perr.context_overflow ? xe2::anthropic::prompt_too_long_message(perr.prompt_tokens, cfg.max_seq - 1)
-                                              : perr.message,
+                        perr.context_overflow && !perr.pool_limited
+                            ? xe2::anthropic::prompt_too_long_message(perr.prompt_tokens, perr.context_limit)
+                            : perr.message,
                         cfg.cors_origin);
                     return;
                 }
@@ -1958,23 +2530,92 @@ int run_openai_http_server(
                     return heartbeat.write([&] { return send_str(cfd, ev); });
                 };
                 GenSink sink;
-                sink.on_reasoning = [&](const std::string& st) { return send_ev(asm_msg.thinking(st)); };
-                sink.on_content = [&](const std::string& st) { return send_ev(asm_msg.text(st)); };
+                // --strict-guidance buffers here as well: the Anthropic assembler emits one SSE
+                // event per chunk, so a refusal after the fact would leave content already on the
+                // wire. Content accumulates instead and is replayed only once it has passed.
+                std::string anth_buffered_content;
+                std::string anth_buffered_reasoning;
+                const bool anth_buffer = stream && xe2::GuidanceState::strict_enabled();
+                sink.on_reasoning = [&](const std::string& st) {
+                    if (anth_buffer) { anth_buffered_reasoning += st; return true; }
+                    return send_ev(asm_msg.thinking(st));
+                };
+                sink.on_content = [&](const std::string& st) {
+                    if (anth_buffer) { anth_buffered_content += st; return true; }
+                    return send_ev(asm_msg.text(st));
+                };
                 sink.on_tool_call = [&](const ParsedToolCall& tc) {
                     return send_ev(asm_msg.tool_use(xe2::proto::ToolCallOut{tc.id, tc.name, tc.arguments_json}));
                 };
 
-                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink);
+                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
                 heartbeat.stop();
                 if (gen.failed) {
+                    note_failure(gen.error);
                     if (stream) send_str(cfd, xe2::anthropic::MessageAssembler::error_event("api_error", gen.error));
                     else send_anthropic_error(cfd, 500, gen.error, cfg.cors_origin);
                     return;
                 }
+
+                // Capped replay for a buffered strict stream, then the verdict. Same helper and same
+                // cap as the OpenAI route, so a caller cannot pick a protocol and get different
+                // enforcement.
+                int anth_replays = 0;
+                if (anth_buffer && xe2::GuidanceState::strict_enabled()) {
+                    constexpr int kStreamReplayCap = 2;
+                    int replay = 0;
+                    while (!gen.full_content.empty() &&
+                           !xe2::GuidanceState::validate(gen.full_content).valid &&
+                           replay < kStreamReplayCap) {
+                        ++replay;
+                        anth_buffered_content.clear();
+                        anth_buffered_reasoning.clear();
+                        GenResult retry = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
+                        if (retry.failed) { send_anthropic_error(cfd, 500, retry.error, cfg.cors_origin); return; }
+                        if (retry.client_disconnected) return;
+                        gen = std::move(retry);
+                    }
+                    anth_replays = replay;
+                }
+
+                int anth_validated = 0, anth_failed = 0;
+                std::string anth_error;
+                const bool anth_violation = record_guidance_verdict(
+                    anth_validated, anth_failed, anth_error, gen.full_content, gen.tool_calls);
+
+                if (anth_violation && xe2::GuidanceState::strict_enabled()) {
+                    // Nothing compliant reached the wire: the buffer was held back. Tell the client
+                    // and close rather than emitting the non-compliant text.
+                    if (stream) {
+                        send_str(cfd, xe2::anthropic::MessageAssembler::error_event(
+                            "guidance_error", guidance_refusal_body(anth_error)));
+                    } else {
+                        send_anthropic_error(cfd, 422, guidance_refusal_body(anth_error), cfg.cors_origin);
+                    }
+                    // Recorded before returning: a refused request is the case the counters exist to
+                    // make visible, so it must reach the totals on the way out.
+                    gen.stats.guidance_validated = anth_validated;
+                    gen.stats.guidance_validation_failed = anth_failed;
+                    metrics->record(gen.stats);
+                    return;
+                }
+
+                gen.stats.guidance_validated = anth_validated;
+                gen.stats.guidance_validation_failed = anth_failed;
+                gen.stats.guidance_validation_error = anth_error;
+                gen.stats.guidance_replays = anth_replays;
+                // Recorded after the counters are written, as on the OpenAI route.
                 metrics->record(gen.stats);
                 prep.greq.on_start = {};
                 metric_request.reset();
                 if (gen.client_disconnected) return;
+
+                // A buffered stream replays its content now, having passed validation.
+                if (anth_buffer) {
+                    if (!anth_buffered_reasoning.empty()) send_ev(asm_msg.thinking(anth_buffered_reasoning));
+                    if (!anth_buffered_content.empty()) send_ev(asm_msg.text(anth_buffered_content));
+                }
+
                 const xe2::proto::UsageCounts usage = usage_from(gen.stats);
                 const std::string stop_reason = xe2::anthropic::stop_reason_for(
                     gen.stats.finish_reason, asm_msg.tool_call_count() > 0, !gen.matched_stop.empty());
@@ -1983,7 +2624,7 @@ int run_openai_http_server(
                     send_str(cfd, asm_msg.finish(stop_reason, stop_seq, usage));
                 } else {
                     reused = send_http_json(cfd, 200, "OK", asm_msg.message_json(stop_reason, stop_seq, usage),
-                                            cfg.cors_origin, keep_alive) && keep_alive;
+                                            cfg.cors_origin, keep_alive, build_generation_headers(gen.stats, prep.greq.sampling)) && keep_alive;
                 }
                 return;
             }
@@ -1991,35 +2632,76 @@ int run_openai_http_server(
             if (req.method == "POST" && req.path == "/v1/responses") {
                 JsonVal jbody;
                 try {
-                    jbody = JsonParser::parse(req.body);
+                    jbody = JsonParser::parse_document(req.body);
                     if (jbody.type != JsonVal::Object) throw std::runtime_error("Body must be a JSON object");
                 } catch (const std::exception& e) {
                     send_openai_error(cfd, 400, std::string("Invalid JSON: ") + e.what(), "invalid_request_error", "", cfg.cors_origin);
                     return;
                 }
+                std::string{}.swap(req.body);
+                // Keep the reservation until history and prepared input are destroyed.
+                std::optional<xe2::responses::HistoryAdmission::Lease> history_lease;
+                xe2::responses::ResponseHistory::Request history;
+                using HistoryError = xe2::responses::ResponseHistory::Error;
+                switch (response_history.resolve(jbody, history)) {
+                    case HistoryError::None:
+                        break;
+                    case HistoryError::UnknownResponse:
+                        send_openai_error(cfd, 404, "Previous response is no longer available.",
+                                          "invalid_request_error", "previous_response_not_found", cfg.cors_origin);
+                        return;
+                    case HistoryError::TooLarge:
+                        send_openai_error(cfd, 413, "Expanded Responses input exceeds the server's memory limit.",
+                                          "invalid_request_error", "request_too_large", cfg.cors_origin);
+                        return;
+                    case HistoryError::InvalidInput:
+                        send_openai_error(cfd, 400, "Invalid input, store, or previous_response_id.",
+                                          "invalid_request_error", "", cfg.cors_origin);
+                        return;
+                }
+                if (history.workspace_bytes) {
+                    history_lease.emplace(response_admission, history.workspace_bytes);
+                    if (!*history_lease) {
+                        send_openai_error(cfd, 503, "Responses history preparation budget is busy.",
+                                          "server_error", "response_history_busy", cfg.cors_origin);
+                        return;
+                    }
+                }
                 JsonVal chat_body;
                 std::string terr;
                 std::vector<std::string> warnings;
                 std::set<std::string> custom_tools;
-                if (!xe2::responses::translate_request(jbody, chat_body, terr, warnings, custom_tools, cfg.vision)) {
+                if (!xe2::responses::translate_request(jbody, chat_body, terr, warnings, custom_tools,
+                                                       cfg.vision, history.input_segments())) {
                     send_openai_error(cfd, 400, terr, "invalid_request_error", "", cfg.cors_origin);
                     return;
+                }
+                jbody = {};
+                if (!history.store) {
+                    history.previous.reset();
+                    std::vector<JsonVal>{}.swap(history.items);
                 }
                 log_warnings("responses", warnings);
                 PreparedChat prep;
                 PrepError perr;
-                if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, /*count_only=*/false, prep, perr, &structured_vocab_cache)) {
+                if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, /*count_only=*/false, prep, perr,
+                                            &structured_vocab_cache, /*allow_prompt_ids=*/true,
+                                            /*allow_empty_prompt=*/false)) {
                     if (perr.context_overflow) {
-                        send_openai_error(cfd, 400, xe2::responses::context_exceeded_message(perr.prompt_tokens, cfg.max_seq - 1),
+                        send_openai_error(cfd, 400,
+                                          perr.pool_limited ? perr.message
+                                                            : xe2::responses::context_exceeded_message(perr.prompt_tokens, perr.context_limit),
                                           "invalid_request_error", "context_length_exceeded", cfg.cors_origin);
                     } else {
                         send_openai_error(cfd, 400, perr.message, "invalid_request_error", "", cfg.cors_origin);
                     }
                     return;
                 }
+                chat_body = {};
                 const bool stream = prep.stream;
-                xe2::responses::ResponseAssembler asm_resp(xe2::proto::make_id("resp_"), cfg.model_id,
+                xe2::responses::ResponseAssembler asm_resp(random_response_id(), cfg.model_id,
                                                            (long long)std::time(nullptr), custom_tools);
+                asm_resp.history(history.previous_id, history.store);
 
                 auto metric_request = std::make_shared<xe2::HttpMetricsRegistry::Request>(metrics);
                 prep.greq.on_start = [metric_request] { metric_request->start(); };
@@ -2047,36 +2729,113 @@ int run_openai_http_server(
                     return heartbeat.write([&] { return send_str(cfd, ev); });
                 };
                 GenSink sink;
-                sink.on_reasoning = [&](const std::string& st) { return send_ev(asm_resp.reasoning(st)); };
-                sink.on_content = [&](const std::string& st) { return send_ev(asm_resp.text(st)); };
+                // --strict-guidance buffers here too, for the same reason as the other two routes:
+                // the Responses assembler emits one event per chunk.
+                std::string resp_buffered_content;
+                std::string resp_buffered_reasoning;
+                const bool resp_buffer = stream && xe2::GuidanceState::strict_enabled();
+                sink.on_reasoning = [&](const std::string& st) {
+                    if (resp_buffer) { resp_buffered_reasoning += st; return true; }
+                    return send_ev(asm_resp.reasoning(st));
+                };
+                sink.on_content = [&](const std::string& st) {
+                    if (resp_buffer) { resp_buffered_content += st; return true; }
+                    return send_ev(asm_resp.text(st));
+                };
                 sink.on_tool_call = [&](const ParsedToolCall& tc) {
                     return send_ev(asm_resp.tool_call(xe2::proto::ToolCallOut{tc.id, tc.name, tc.arguments_json}));
                 };
 
-                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink);
+                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
                 heartbeat.stop();
                 if (gen.failed) {
+                    note_failure(gen.error);
                     if (stream) send_str(cfd, asm_resp.failed(gen.error));
                     else send_openai_error(cfd, 500, gen.error, "server_error", "", cfg.cors_origin);
                     return;
                 }
+
+                // Capped replay for a buffered strict stream, then the verdict. Same helper and same
+                // cap as the other two routes.
+                int resp_replays = 0;
+                if (resp_buffer && xe2::GuidanceState::strict_enabled()) {
+                    constexpr int kStreamReplayCap = 2;
+                    int replay = 0;
+                    while (!gen.full_content.empty() &&
+                           !xe2::GuidanceState::validate(gen.full_content).valid &&
+                           replay < kStreamReplayCap) {
+                        ++replay;
+                        resp_buffered_content.clear();
+                        resp_buffered_reasoning.clear();
+                        GenResult retry = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
+                        if (retry.failed) { send_openai_error(cfd, 500, retry.error, "server_error", "", cfg.cors_origin); return; }
+                        if (retry.client_disconnected) return;
+                        gen = std::move(retry);
+                    }
+                    resp_replays = replay;
+                }
+
+                int resp_validated = 0, resp_failed = 0;
+                std::string resp_error;
+                const bool resp_violation = record_guidance_verdict(
+                    resp_validated, resp_failed, resp_error, gen.full_content, gen.tool_calls);
+
+                if (resp_violation && xe2::GuidanceState::strict_enabled()) {
+                    if (stream) {
+                        send_str(cfd, asm_resp.failed("Guidance violation: " + resp_error));
+                    } else {
+                        send_openai_error(cfd, 422, guidance_refusal_body(resp_error),
+                                          "guidance_violation_error", "", cfg.cors_origin);
+                    }
+                    // Recorded before returning, as on the other two routes.
+                    gen.stats.guidance_validated = resp_validated;
+                    gen.stats.guidance_validation_failed = resp_failed;
+                    metrics->record(gen.stats);
+                    return;
+                }
+
+                gen.stats.guidance_validated = resp_validated;
+                gen.stats.guidance_validation_failed = resp_failed;
+                gen.stats.guidance_validation_error = resp_error;
+                gen.stats.guidance_replays = resp_replays;
+                // Recorded after the counters are written, as on the other two routes.
                 metrics->record(gen.stats);
                 prep.greq.on_start = {};
                 metric_request.reset();
                 if (gen.client_disconnected) return;
+
+                // A buffered stream replays its content now, having passed validation.
+                if (resp_buffer) {
+                    if (!resp_buffered_reasoning.empty()) send_ev(asm_resp.reasoning(resp_buffered_reasoning));
+                    if (!resp_buffered_content.empty()) send_ev(asm_resp.text(resp_buffered_content));
+                }
+
                 xe2::proto::UsageCounts usage = usage_from(gen.stats);
                 if (!gen.full_reasoning.empty()) {
                     usage.reasoning_tokens = std::min(usage.completion_tokens,
                         (int)tok.encode(gen.full_reasoning, /*add_bos=*/false, /*allow_special=*/false).size());
                 }
                 const bool truncated = (gen.stats.finish_reason == "length");
+                const std::string timings = build_timings_json(gen.stats);
+                const std::string final_items = asm_resp.finish_items();
+                asm_resp.stored(response_history.remember(asm_resp.id(), std::move(history), asm_resp.output_items()));
                 if (stream) {
-                    send_str(cfd, asm_resp.finish(usage, truncated));
+                    send_str(cfd, final_items + asm_resp.finish(usage, truncated, timings));
                 } else {
-                    reused = send_http_json(cfd, 200, "OK",
-                                            asm_resp.response_json(truncated ? "incomplete" : "completed", &usage, truncated),
-                                            cfg.cors_origin, keep_alive) && keep_alive;
+                    const std::string json = asm_resp.response_json(
+                        truncated ? "incomplete" : "completed", &usage, truncated, timings);
+                    reused = send_http_json(cfd, 200, "OK", json,
+                                            cfg.cors_origin, keep_alive,
+                                            build_generation_headers(gen.stats, prep.greq.sampling)) && keep_alive;
                 }
+                return;
+            }
+
+            // Reserved v1 route for copy-on-write session branching. Fails closed until the engine has
+            // a COW KV pool; /v1/capabilities reports "sessions":false meanwhile.
+            if (req.method == "POST" && is_session_branches_path(req.path)) {
+                send_openai_error(cfd, 501, "Session branching is not available in this build",
+                                  "not_implemented_error", "branches_unavailable", cfg.cors_origin);
                 return;
             }
 
@@ -2090,15 +2849,17 @@ int run_openai_http_server(
 
     auto handle_client = [&](int cfd) {
         xe2::run_http_connection(cfd, stop_requested,
-            [&](int fd, HttpRequest& req, std::string& ra) { return read_http_request(fd, req, ra, cfg.max_body_bytes); },
+            [&](int fd, HttpRequest& req, std::string& ra) {
+                return read_http_request(fd, req, ra, cfg.max_body_bytes, cfg.api_key,
+                                           ReadLimits{cfg.header_timeout_seconds, cfg.request_timeout_seconds});
+            },
             handle_request, [&](int rc) {
             if (rc == 413) send_http_error(cfd, 413, "Payload Too Large", "Request exceeds size limit", cfg.cors_origin);
             else if (rc == 408) send_http_error(cfd, 408, "Request Timeout", "Timed out while reading the request", cfg.cors_origin);
             else send_http_error(cfd, 400, "Bad Request", "Malformed HTTP request", cfg.cors_origin);
-        });
+        }, cfg.keep_alive_idle_seconds);
     };
 
-    const size_t workers = (size_t)std::max(8, cfg.max_concurrent * 4);
     std::unique_ptr<xe2::HttpWorkerPool> pool;
     try {
         pool = std::make_unique<xe2::HttpWorkerPool>(workers, workers, handle_client);
@@ -2108,7 +2869,15 @@ int run_openai_http_server(
         return 1;
     }
 
+    auto next_history_expiry = xe2::responses::ResponseHistory::Clock::now();
     while (!stop_requested()) {
+        if (history_limits.enabled() && history_limits.ttl.count()) {
+            const auto now = xe2::responses::ResponseHistory::Clock::now();
+            if (now >= next_history_expiry) {
+                response_history.stats(now);
+                next_history_expiry = now + std::chrono::seconds(1);
+            }
+        }
         if (cfg.idle_exit_seconds > 0) {
             std::lock_guard<std::mutex> lk(conn_mu);
             const double idle_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - last_activity).count();

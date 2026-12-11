@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
 """GPU-free API-key tests for the OpenAI HTTP server (--api-key / XE_API_KEY).
 
 Builds tests/http_mock_server.cpp (the real src/http_server.cpp with a stub backend) and checks which
@@ -88,9 +91,13 @@ class MockServer:
 
 def build_mock(out_dir: Path) -> Path:
     binary = out_dir / "http_mock_server"
+    # src/guidance.cpp is required: http_server.cpp calls GuidanceState::validate/strict_/enforce_
+    # and GuidanceInjector::date_directive, so without it the link fails with undefined references.
+    # guidance.cpp needs OpenSSL (EVP, Ed25519 verify); sha256.hpp is header-only.
     cmd = ["g++", "-std=c++20", "-O1", "-Wall", "-Wextra", f"-I{ROOT / 'src'}",
            str(ROOT / "tests" / "http_mock_server.cpp"), str(ROOT / "src" / "http_server.cpp"),
-           str(ROOT / "src" / "tokenizer.cpp"), str(ROOT / "src" / "structured_output.cpp"), "-o", str(binary), "-lpthread"]
+           str(ROOT / "src" / "tokenizer.cpp"), str(ROOT / "src" / "structured_output.cpp"),
+           str(ROOT / "src" / "guidance.cpp"), "-o", str(binary), "-lpthread", "-lcrypto"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit(f"building the mock server failed:\n{r.stderr}")
