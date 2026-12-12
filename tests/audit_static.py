@@ -653,6 +653,68 @@ def check_release_claim_and_sha_hygiene():
     print(f"[PASS] Release claim, SHA parity ({pack_sha[:12]}...), VRAM-cap provenance & bench version gate")
 
 
+def check_readme_hygiene():
+    """Enforce concise, evergreen README.md & clean release onboarding structure (no changelog walls)."""
+    readme_path = f"{ROOT}/README.md"
+    text = open(readme_path).read()
+    lines = text.splitlines()
+    bad = []
+    if len(lines) > 200:
+        bad.append(f"README.md has {len(lines)} lines (max 200). Keep README concise and move details to CHANGELOG.md / docs/.")
+    forbidden_headings = re.compile(
+        r'^#{1,3}\s+(?:What\'?s\s+New|Release\s+Notes|Changelog|Reference\s+`?v\d+\.\d+)',
+        re.IGNORECASE | re.MULTILINE,
+    )
+    for m in forbidden_headings.finditer(text):
+        bad.append(f"README.md contains changelog/release-delta heading: {m.group(0)!r} (put release deltas in CHANGELOG.md)")
+    top35 = "\n".join(lines[:35])
+    top50 = "\n".join(lines[:50])
+    if "docs/CASCADIA.md" not in top35:
+        bad.append("README.md must keep the Cascadia multi-PC/Windows/AI-PC signpost within the first 35 lines")
+    if not re.search(r'^##\s+Quick\s+Start\b', top50, re.IGNORECASE | re.MULTILINE):
+        bad.append("README.md must place '## Quick Start' within the first 50 lines (never bury install/launch below walls of text)")
+    for req_token, desc in [
+        ("CHANGELOG.md", "CHANGELOG.md link"),
+        ("xe-serve quickstart", "`xe-serve quickstart` command"),
+        ("xe_release_bench.py report", "optional `xe_release_bench.py report` command"),
+        ("native-hardware-benchmark.yml", "native hardware benchmark issue template link"),
+        ("model-request.yml", "model support request issue template link"),
+    ]:
+        if req_token not in text:
+            bad.append(f"README.md missing required onboarding element: {desc} ({req_token!r})")
+
+    bench_tmpl = f"{ROOT}/.github/ISSUE_TEMPLATE/native-hardware-benchmark.yml"
+    if os.path.exists(bench_tmpl):
+        bt = open(bench_tmpl).read()
+        m_title = re.search(r'^title:\s*(.+)$', bt, re.MULTILINE)
+        if m_title and re.search(r'v\d+\.\d+\.\d+', m_title.group(1)):
+            bad.append(f"native-hardware-benchmark.yml title hardcodes a release version ({m_title.group(1).strip()}); keep it version-agnostic (<version>)")
+
+    cascadia_path = f"{ROOT}/docs/CASCADIA.md"
+    if os.path.exists(cascadia_path):
+        c_lines = open(cascadia_path).read().splitlines()
+        if len(c_lines) > 90:
+            bad.append(f"docs/CASCADIA.md has {len(c_lines)} lines (max 90). Keep it simple, direct, and free of bloat.")
+
+    for lang_file in ("README.zh-CN.md", "README.ja.md"):
+        lp = f"{ROOT}/{lang_file}"
+        if not os.path.exists(lp):
+            continue
+        ltxt = open(lp).read()
+        llines = ltxt.splitlines()
+        if len(llines) > 200:
+            bad.append(f"{lang_file} has {len(llines)} lines (max 200)")
+        for m in forbidden_headings.finditer(ltxt):
+            bad.append(f"{lang_file} contains changelog/release-delta heading: {m.group(0)!r}")
+        for tok in ("README.md", "docs/CASCADIA.md", "./install.sh --install-bin", "xe-serve quickstart", "xe_release_bench.py report", "native-hardware-benchmark.yml", "model-request.yml", "CHANGELOG.md"):
+            if tok not in ltxt:
+                bad.append(f"{lang_file} drifted from README.md: missing {tok!r}")
+
+    if bad:
+        raise AssertionError("README & onboarding hygiene failures:\n  " + "\n  ".join(bad))
+    print(f"[PASS] README.md, translations, CASCADIA.md & issue-template onboarding gate (README {len(lines)}/200 lines)")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
@@ -667,4 +729,5 @@ if __name__ == "__main__":
     check_xe_core_contract()
     check_doc_cli_flags_and_env()
     check_release_claim_and_sha_hygiene()
+    check_readme_hygiene()
     print("ALL STATIC STABILITY GATES PASSED!")
