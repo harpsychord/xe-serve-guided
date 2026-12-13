@@ -597,12 +597,16 @@ bool parse_tool_call_body(const std::string& body,
                 if (pit != schema->param_types.end()) declared = pit->second;
             }
             if (!pname.empty()) {
+                // Keep the order the model generated the parameters in (std::map sorts them); a repeated
+                // parameter keeps its first position and the last value (json_stringify_ordered skips a key it
+                // has already emitted, so a repeat in key_order is harmless).
+                args_obj.key_order.push_back(pname);
                 args_obj.obj[pname] = coerce_tool_param_value(raw_val, declared);
             }
             cur = p_end + 12;
         }
         out.name = std::move(fn_name);
-        out.arguments_json = json_stringify(args_obj);
+        out.arguments_json = json_stringify_ordered(args_obj);
         return true;
     }
 
@@ -610,25 +614,25 @@ bool parse_tool_call_body(const std::string& body,
     std::string trimmed = ascii_trim(body);
     if (!trimmed.empty() && trimmed[0] == '{') {
         JsonVal jv;
-        if (!JsonParser::try_parse_strict(trimmed, jv) || jv.type != JsonVal::Object) return false;
+        if (!JsonParser::try_parse_strict(trimmed, jv, false, JsonParser::Order::Arguments) || jv.type != JsonVal::Object) return false;
         if (!jv.has("name") || jv.at("name").type != JsonVal::String || jv.at("name").str.empty()) return false;
         out.name = jv.at("name").str;
         if (!jv.has("arguments") || jv.at("arguments").type == JsonVal::Null) {
             out.arguments_json = "{}";
         } else if (jv.at("arguments").type == JsonVal::Object) {
-            out.arguments_json = json_stringify(jv.at("arguments"));
+            out.arguments_json = json_stringify_ordered(jv.at("arguments"));
         } else if (jv.at("arguments").type == JsonVal::String) {
             std::string astr = ascii_trim(jv.at("arguments").str);
             JsonVal parsed_args;
             if (astr.empty()) {
                 out.arguments_json = "{}";
-            } else if (JsonParser::try_parse_strict(astr, parsed_args) && parsed_args.type == JsonVal::Object) {
-                out.arguments_json = json_stringify(parsed_args);
+            } else if (JsonParser::try_parse_strict(astr, parsed_args, false, JsonParser::Order::All) && parsed_args.type == JsonVal::Object) {
+                out.arguments_json = json_stringify_ordered(parsed_args);
             } else {
                 out.arguments_json = jv.at("arguments").str;
             }
         } else {
-            out.arguments_json = json_stringify(jv.at("arguments"));
+            out.arguments_json = json_stringify_ordered(jv.at("arguments"));
         }
         return true;
     }
@@ -873,18 +877,18 @@ bool parse_message_tool_calls(const JsonVal& jtc_arr, std::vector<ChatToolCall>&
         if (!fn->has("arguments") || fn->at("arguments").type == JsonVal::Null) {
             tc.arguments_json = "{}";
         } else if (fn->at("arguments").type == JsonVal::Object) {
-            tc.arguments_json = json_stringify(fn->at("arguments"));
+            tc.arguments_json = json_stringify_ordered(fn->at("arguments"));
         } else if (fn->at("arguments").type == JsonVal::String) {
             std::string astr = ascii_trim(fn->at("arguments").str);
             if (astr.empty()) {
                 tc.arguments_json = "{}";
             } else {
                 JsonVal parsed;
-                if (!JsonParser::try_parse_strict(astr, parsed) || parsed.type != JsonVal::Object) {
+                if (!JsonParser::try_parse_strict(astr, parsed, false, JsonParser::Order::All) || parsed.type != JsonVal::Object) {
                     err = "tool_calls[" + std::to_string(i) + "].function.arguments must be a valid JSON object string";
                     return false;
                 }
-                tc.arguments_json = json_stringify(parsed);
+                tc.arguments_json = json_stringify_ordered(parsed);
             }
         } else {
             err = "tool_calls[" + std::to_string(i) + "].function.arguments must be a JSON string or object";
@@ -1103,8 +1107,9 @@ bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& de
             err = "top_p must be between 0 and 1 (got " + json_number_text(body.at("top_p")) + ")";
             return false;
         }
+        // Both nucleus filters keep the first candidate before testing the cumulative mass.
+        // Zero therefore selects just the best token, even with an unrestricted vocabulary.
         s.top_p = (float)p;
-        if (s.top_p == 0.0f) s.top_p = 0.01f; // 0 keeps only the most likely token; the sampler needs a positive mass
     }
     const bool explicit_top_k = body.has("top_k") && body.at("top_k").type == JsonVal::Number;
     if (explicit_top_k) {
@@ -2136,7 +2141,7 @@ int run_openai_http_server(
                                          req.path == "/v1/completions")) {
                 JsonVal jbody;
                 try {
-                    jbody = JsonParser::parse_document(req.body);
+                    jbody = JsonParser::parse_document(req.body, false, JsonParser::Order::Arguments);
                     if (jbody.type != JsonVal::Object) throw std::runtime_error("Body must be a JSON object");
                 } catch (const std::exception& e) {
                     send_http_error(cfd, 400, "Bad Request", std::string("Invalid JSON: ") + e.what(), cfg.cors_origin);
@@ -2473,7 +2478,7 @@ int run_openai_http_server(
                 const bool count_only = (req.path == "/v1/messages/count_tokens");
                 JsonVal jbody;
                 try {
-                    jbody = JsonParser::parse_document(req.body);
+                    jbody = JsonParser::parse_document(req.body, false, JsonParser::Order::Arguments);
                     if (jbody.type != JsonVal::Object) throw std::runtime_error("Body must be a JSON object");
                 } catch (const std::exception& e) {
                     send_anthropic_error(cfd, 400, std::string("Invalid JSON: ") + e.what(), cfg.cors_origin);
@@ -2634,7 +2639,7 @@ int run_openai_http_server(
             if (req.method == "POST" && req.path == "/v1/responses") {
                 JsonVal jbody;
                 try {
-                    jbody = JsonParser::parse_document(req.body);
+                    jbody = JsonParser::parse_document(req.body, false, JsonParser::Order::Arguments);
                     if (jbody.type != JsonVal::Object) throw std::runtime_error("Body must be a JSON object");
                 } catch (const std::exception& e) {
                     send_openai_error(cfd, 400, std::string("Invalid JSON: ") + e.what(), "invalid_request_error", "", cfg.cors_origin);

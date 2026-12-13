@@ -3186,3 +3186,93 @@ __kernel void ink2_copy_tap(
         dp[c] = sp[c];
     }
 }
+
+inline float ink2_fwht16_lane(float x, const int lane) {
+    float o;
+    o = sub_group_shuffle_xor(x, 1); x = (lane & 1) ? (o - x) : (x + o);
+    o = sub_group_shuffle_xor(x, 2); x = (lane & 2) ? (o - x) : (x + o);
+    o = sub_group_shuffle_xor(x, 4); x = (lane & 4) ? (o - x) : (x + o);
+    o = sub_group_shuffle_xor(x, 8); x = (lane & 8) ? (o - x) : (x + o);
+    return x;
+}
+
+// ============================================================================
+// 36. EXL3 Softcapped SwiGLU + Down suh + FWHT128 -> FP16 (128-GRF 0-spill)
+// Grid: (I / 128, P, 1), Local: (16, 1, 1)
+// ============================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void ink2_exl3_swiglu_softcap_had128_f16(
+    __global const ushort* restrict Gate_bf16,
+    __global const ushort* restrict Up_bf16,
+    __global const half*   restrict Suh,
+    __global const int*    restrict Ids,
+    __global half*         restrict Out_f16,
+    const int P,
+    const int I,
+    const int E,
+    const float gate_cap,
+    const float up_cap
+) {
+    const int blk  = (int)get_group_id(0);
+    const int pos  = (int)get_group_id(1);
+    const int lane = (int)get_sub_group_local_id();
+    if (pos >= P) return;
+    const int k0 = blk * 128;
+    const int e  = Ids[pos];
+    if (e < 0 || e >= E) {
+        const ushort8 z = (ushort8)(0);
+        intel_sub_group_block_write_us8((__global ushort*)(Out_f16 + (long)pos * I + k0), z);
+        return;
+    }
+    const ushort8 graw = intel_sub_group_block_read_us8(Gate_bf16 + (long)pos * I + k0);
+    const ushort8 uraw = intel_sub_group_block_read_us8(Up_bf16   + (long)pos * I + k0);
+    const ushort8 sraw = intel_sub_group_block_read_us8((__global const ushort*)(Suh + (long)e * I + k0));
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float g = bf16_to_f32(graw[j]);
+        const float u = bf16_to_f32(uraw[j]);
+        v[j] = swiglu_softcap(g, u, gate_cap, up_cap) * (float)as_half(sraw[j]);
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = ink2_fwht16_lane(v[j], lane);
+    #pragma unroll
+    for (int j = 0; j < 8; j += 2) {
+        const float a = v[j], b = v[j + 1];
+        v[j] = a + b; v[j + 1] = a - b;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; j += 4) {
+        const float a0 = v[j], a1 = v[j + 1], b0 = v[j + 2], b1 = v[j + 3];
+        v[j] = a0 + b0; v[j + 2] = a0 - b0;
+        v[j + 1] = a1 + b1; v[j + 3] = a1 - b1;
+    }
+    const float inv_s = 0.08838834764831845f;
+    ushort8 out_h;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float a = v[j], b = v[j + 4];
+        out_h[j]     = as_ushort((half)((a + b) * inv_s));
+        out_h[j + 4] = as_ushort((half)((a - b) * inv_s));
+    }
+    intel_sub_group_block_write_us8((__global ushort*)(Out_f16 + (long)pos * I + k0), out_h);
+}
+
+// ============================================================================
+// 37. In-Place FP32 Logit Softcapping for EXL3 Unembed (128-GRF 0-spill)
+// Grid: (ceil(N / 256), M, 1), Local: (256, 1, 1)
+// ============================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void ink2_logit_softcap_f32(
+    __global float* restrict Logits,
+    const int M,
+    const int N,
+    const int stride,
+    const float softcap
+) {
+    const int col = (int)get_group_id(0) * 256 + (int)get_local_id(0);
+    const int m   = (int)get_group_id(1);
+    if (m >= M || col >= N || softcap <= 0.0f) return;
+    const long idx = (long)m * stride + col;
+    Logits[idx] = softcap_f32(Logits[idx], softcap);
+}

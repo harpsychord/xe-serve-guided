@@ -89,6 +89,8 @@ Important behavior:
 - Tool-choice prefill from `Tokenizer::chat_tool_choice_prefill` is pushed into the parser before generated tokens.
 - Structured `response_format` cannot combine with tools or stop strings; enforce the existing explicit error.
 
+Tool-call `arguments` keep the order the model generated the parameters in, end to end: `JsonVal::obj` is a sorted `std::map`, so the parser records the source order in `JsonVal::key_order` and every `arguments` hop (response parse in `parse_tool_call_body`, request parse in `parse_message_tool_calls`, Anthropic `tool_use` input, Responses `function_call` object arguments) serializes with `json_stringify_ordered`, while the Qwen4 render walks `key_order`. On the Qwen4/ChatML path do not use `json_stringify` or iterate `obj` for tool-call arguments (Gemma-4, `src/gemma_tool_format.hpp`, still sorts and is unchanged): the re-rendered prompt would stop matching the generated tokens, the Tier-1 strict prefix match would return 0 and the turn would fall back to a snapshot or a full recompute. `tests/test_tool_call_arg_order_cpu.cpp` covers the round trip on CPU and `tests/tool_call_order_live_check.py` checks it against a running server (turn 2 must be a `live` prefix-cache hit). The parser records the order only on demand (`JsonParser::Order::Arguments` for the three request handlers and for the Hermes `{"name":...,"arguments":{...}}` body in `parse_tool_call_body`, `All` for a string that holds one call's arguments), so use the matching mode wherever a new path parses tool-call arguments.
+
 Run `tests/test_tool_calling.py` for protocol/tool behavior and `tests/test_inspect_and_templates.cpp` when touching Gemma formatting.
 
 ## Anthropic Messages adapter

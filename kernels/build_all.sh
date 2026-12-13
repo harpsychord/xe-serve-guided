@@ -32,15 +32,16 @@ TARGETS = [
      64, True, None),
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     41, True, None),
+     43, True, None),
     ("inkling2_ops_decode128", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     41, False, (
+     43, False, (
          "ink2_embed_norm", "ink2_rms_norm", "ink2_pair_rms_norm", "ink2_blend_rms_norm", "ink2_msg_pair_rms",
          "ink2_attn_res", "ink2_attn_prologue_all", "ink2_rel_attn_", "ink2_sconv_", "ink2_moe_reduce_sconv",
          "ink2_bf16_gemv_f32", "ink2_ctrl_down_bf16", "ink2_ctrl_up_f32", "ink2_router_topk",
          "ink2_nvfp4_moe_w13_swiglu", "ink2_nvfp4_moe_w2_expert",
          "ink2_mxfp8_moe_w13_swiglu", "ink2_mxfp8_moe_w2_combine", "ink2_argmax",
+         "ink2_exl3_swiglu_softcap_had128_f16", "ink2_logit_softcap_f32",
      )),
     ("qwen3_gdn", "qwen3_gdn.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
@@ -104,10 +105,10 @@ TARGETS = [
      )),
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     144, True, None),
+     148, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     144, False, (
+     148, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
@@ -153,16 +154,16 @@ TARGETS = [
          "qwen4_moe_x4_", "qwen4_moe_x3_", "qwen4_moe_xebit3_", "qwen4_fwht128_", "qwen4_x4_dec_prerot_",
          "qwen4_moe_group_", "qwen4_moe_bucket_slm", "qwen4_moe_gather_bf16", "qwen4_silu_mul_vec_bf16",
          "qwen4_moe_gather_i8", "qwen4_moe_silu_actq8_had128", "qwen4_moe_bucket_scan_par",
-         "qwen4_moe_actq8_scatter_had128", "nh_moe_",
+         "qwen4_moe_actq8_scatter_had128", "qwen4_moe_reduce_add_shared_inv_w_bf16", "nh_moe_",
      )),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
-     37, True, None),
+     48, True, None),
     ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     37, False, (
+     48, False, (
          "qwen4_i8_g128_decode", "qwen4_i8_row_decode", "qwen4_i8_row_decode_nosplit", "qwen4_i8_row_decode_pf",
          "qwen4_i8_moe_decode", "qwen4_i8_silu_mul_had128", "qwen4_i8_silu_had128_row_decode", "qwen4_i8_lm_head_row_w8a16",
          "qwen4_silu_mul_fwht128_actq",
@@ -170,12 +171,34 @@ TARGETS = [
          "qwen4_hc_down_w8a16_dec_sk4", "qwen4_hc_down_sk4_reduce",
          "qwen4_hc_up_w8a16_dec_fast", "qwen4_hc_up_w8a16_dec_fast_sk4_m1", "qwen4_hc_up_w8a16_dec_fast_sk4_m8",
          "qwen4_hc_down_w8a16_pre_s16", "qwen4_hc_down_w8a16_pre_n64", "qwen4_hc_up_w8a16_pre_v2", "qwen4_hc_up_w8a16_pre_v3",
+         "qwen4_hc_down_w8g32_dec_sk4", "qwen4_hc_up_w8g32_dec_fast_sk4_m",
+         "qwen4_hc_down_w8g32_pre_s16", "qwen4_hc_down_w8g32_pre_n64", "qwen4_hc_up_w8g32_pre_v3",
      )),
     # Batched multi-slot pointer-table decode (kernels/qwen4_multislot.cl): one launch per step for all
     # concurrent slots. Pure 128-GRF decode kernels, so every kernel is on the all-kernel 0-spill gate.
     ("qwen4_multislot", "qwen4_multislot.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      14, True, None),
+    # Native EXL3 MUL1 Xe2 kernels (kernels/qwen4_exl3.cl): all 9 bitrates (b4..b16, incl. fractional b5/b7).
+    # 118 = 12 prep/glue + 9 dense dec + 4 lm_head FP32 dec + 7 MoE dec (grouped M=1..16 + dual gate/up)
+    #     + 6 dense i8 pre + 6 MoE i8 pre + 9 dense f16 pre + 7 MoE 128M f16 pre + 7 MoE 32M 128-GRF f16 pre
+    #     + 21 MoE 128M raw1024 fast H128/fused-SiLU pre (t128/t256/t256_silu x b4..b12)
+    #     + 30 MoE 128M Zero-Bias i8 x u8 fast H128/fused-SiLU pre (t256/t256_silu/t256_silu_row/t512/t512_silu_row x b4..b10).
+    ("qwen4_exl3", "qwen4_exl3.cl",
+     "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
+     118, True, None),
+    ("qwen4_exl3_decode128", "qwen4_exl3.cl",
+     "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
+     38, False, (
+         "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
+         "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
+     )),
+    # L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl): decode a 128-multiple column strip of the
+    # trellis weights into an L2-resident VNNI scratch once, then run a pure XMX GEMM with a fused H128/svh/bias epilogue.
+    # 17 = 6 INT8 strip dequant (b4,b5,b6,b7,b8,b10) + 9 exact FP16 strip dequant (b4..b16) + INT8 g128 GEMM + FP16 GEMM.
+    ("exl3_dense_prefill_l2", "exl3_dense_prefill_l2.cl",
+     "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
+     17, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

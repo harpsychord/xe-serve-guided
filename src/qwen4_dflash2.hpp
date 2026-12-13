@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "batched_spec_draft.hpp"
 #include "dspine_b16.hpp"
 #include "json_mini.hpp"
 #include "qwen4_adaptive_k.hpp"
@@ -339,6 +340,20 @@ inline int peek_dflash2_block_size(const std::string& draft_dir) {
     return (b >= 2 && b <= kQ4DraftMaxRows) ? (int)b : 0;
 }
 
+class Qwen4DFlash2Drafter;
+
+// One slot's inputs for Qwen4DFlash2Drafter::propose_batch_slots().
+// All slots in a batch must share immutable drafter weights (same target, config, precision, head mode).
+struct Q4DFlash2BatchSlot {
+    Qwen4DFlash2Drafter* drafter = nullptr;
+    int anchor_tok = 0;
+    int anchor_pos = 0;
+    int k = 0;
+    // Optional per-row token overrides for block rows 1..k (e.g. XeDraft forced/suffix-hint tokens);
+    // nullptr or negative entries use cfg_.mask_token_id (stock DFlash-2).
+    const int* row_tokens = nullptr;
+};
+
 class Qwen4DFlash2Drafter {
 public:
     // target_dir: the target checkpoint (BF16 lm_head.weight rows for compact-head ids beyond this rank's shard).
@@ -365,6 +380,7 @@ public:
     bool b16() const { return b16_; }
     bool kv_int8() const { return kv_i8_; }
     bool m16_proj() const { return m16_proj_; }
+    bool batch_propose_enabled() const { return batch_propose_; }
     int ring_cap() const { return ring_cap_; }
     // Step timing model for adaptive K. Slot drafters share the first drafter's, and it outlives every request.
     Qwen4VerifyCost& verify_cost() { return *verify_cost_; }
@@ -394,6 +410,15 @@ public:
     // propose_submit returns true when work was submitted asynchronously on the replay queue (caller must
     // sync the replay queue before propose_finish); returns false when eager path already synced.
     bool propose_submit(int anchor_tok, int anchor_pos, int K);
+    // Returns true when this drafter (the batch leader) can execute slots[0..n_slots-1] in ONE
+    // packed <= 16-row batched propose pass (reading shared drafter weights once instead of n_slots times).
+    bool can_batch_propose(const Q4DFlash2BatchSlot* slots, int n_slots) const;
+    // Batched multi-slot propose: runs shared linear/FFN/lm_head projections ONCE across M_tot = sum(1 + k_i) <= 16
+    // while keeping every slot's gconv boundaries, DSpine injection, RoPE positions, KV ring, compact ring rows,
+    // and CandidateSelector edge scores 100% isolated (bit-exact with serial propose_submit). Writes each slot's
+    // h_cand_idx_ and h_edge_scores_ so per-slot propose_finish() runs unchanged.
+    // Returns true when submitted asynchronously on the replay queue (caller syncs before propose_finish).
+    bool propose_batch_slots(const Q4DFlash2BatchSlot* slots, int n_slots);
     void sync_propose(); // waits for the replay queue of every drafter GPU
     void propose_finish(int K, const SamplingParams& sp, Sampler& sampler,
                         int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr);
@@ -428,7 +453,7 @@ private:
     // head row; XE_DFLASH_HEAD_W4 requantizes these same rows by groups of 128, including LRU updates. On one GPU
     // under TP the far-row INT8 block is shared across slots (read-only). Each slot keeps its own ring.
     // With XE_DFLASH_TP=1 each GPU holds half the fixed rows and a ring of the ids its own lm-head shard owns.
-    enum class Head { Shadow, TargetInt8, TargetBf16, CompactInt8 };
+    enum class Head { Shadow, TargetInt8, TargetBf16, TargetExl3, CompactInt8 };
     static constexpr int kMaxSplits = 16; // key splits for block attention
 
     Qwen4Engine& target_;               // rank 0
@@ -468,12 +493,16 @@ private:
     bool kv_i8_ = false;
     // XE_DF_M16_PROJ (default 1; =0 falls back to 2x m8 slices): single-pass M=9..16 INT8 XMX DPAS projections.
     bool m16_proj_ = true;
-    int draft_rows_ = 8;  // rows of h_blk_emb_ and the propose scratch: 8, or kQ4DraftMaxRows with b16_
+    // XE_DFLASH_BATCH_PROPOSE (default 1; =0 rolls back to serial propose_submit per slot).
+    bool batch_propose_ = true;
+    int draft_rows_ = 8;   // single-slot block rows: 8, or kQ4DraftMaxRows with b16_
+    int scratch_rows_ = 8; // allocated propose scratch rows: 16 on batch leader when batch_propose_ && tp_size()==1
     std::shared_ptr<Qwen4VerifyCost> verify_cost_;
     int target_slot_ = 0;       // engine slot this drafter serves: the one selected at its latest ingest_context
 
     // Pinned per-step inputs. Every drafter GPU copies them (the --tp ranks share one L0 context).
     uint16_t* h_blk_emb_ = nullptr;     // pinned [draft_rows_, H]: row 0 = anchor embedding, then mask embeddings
+    uint16_t* h_batch_emb_ = nullptr;   // pinned [scratch_rows_, H]: packed multi-slot batch embeddings (leader only)
     int* h_anchor_ = nullptr;           // pinned [2] {anchor_pos, anchor_tok}
     int* h_ingest_args_ = nullptr;      // pinned [2] {pos0, r0}
     int* h_ingest_args2_ = nullptr;     // pinned [2] {pos0+8, r0+8} for n = 9..16 recorded ingest

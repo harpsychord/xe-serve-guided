@@ -912,7 +912,7 @@ public:
                     const int pos = pos0 + m;
                     const int tid = tok_hist[pos];
                     std::memcpy(dst_emb + (size_t)m * H, embed_table + (size_t)tid * H, H * 2);
-                    dst_pos[m] = pos;
+                    if (dst_pos) dst_pos[m] = pos;
                 }
             });
             gather_nvme_prefill(tok_hist, pos0, M, dst_ple);
@@ -929,7 +929,7 @@ public:
                 const int pos = pos0 + m;
                 const int tid = tok_hist[pos];
                 std::memcpy(dst_emb + (size_t)m * H, embed_table + (size_t)tid * H, H * 2);
-                dst_pos[m] = pos;
+                if (dst_pos) dst_pos[m] = pos;
                 hash_at(tok_hist, pos, rows);
                 uint16_t* out_row = dst_ple + (size_t)m * row_w;
                 for (int h = 0; h < nh; ++h) {

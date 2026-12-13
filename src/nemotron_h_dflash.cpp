@@ -299,10 +299,9 @@ void NemotronHDFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int*
         void* next_w = (l + 1 < cfg_.num_layers) ? layers_[(size_t)l + 1].input_layernorm : final_norm_w_;
         l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1, d_h_, d_mlp_out_, next_w, d_norm_, H, cfg_.rms_norm_eps);
     }
-    // Draft head over block rows 1..K: the target's BF16 lm_head, greedy argmax.
+    // Draft head over block rows 1..K: the target's own lm_head (BF16, or the EXL3 trellis read in place), greedy argmax.
     void* rows = static_cast<uint16_t*>(d_norm_) + (size_t)H;
-    l0_.launch(target_.k_gemv_f32_, (uint32_t)((V + 127) / 128), (uint32_t)((K + 15) / 16), 1, 64, 1, 1, rows, target_.lm_head_,
-               d_logits_, K, V, H, 0.0f);
+    target_.lm_head_rows(rows, d_logits_, K);
     l0_.launch(target_.k_argmax_s1_, (uint32_t)num_lm_wg_, (uint32_t)K, 1, 256, 1, 1, d_logits_, d_wg_val_, d_wg_idx_, V,
                num_lm_wg_);
     l0_.launch(target_.k_argmax_s2_, (uint32_t)K, 1, 1, 256, 1, 1, d_wg_val_, d_wg_idx_, d_out_tok_, num_lm_wg_);

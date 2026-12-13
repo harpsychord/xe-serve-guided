@@ -2978,8 +2978,8 @@ kernel void attn_gqa_i8_d128(
     if (sliding_window > 0) {
         row_splits = (pos < 128) ? 1 : 16;
     } else {
-        row_splits = (pos < 128) ? 1 : ((pos < 2048) ? 8 : ((pos < 8192) ? 16 :
-                     ((pos < 32768) ? 32 : ((pos < 65536) ? 64 : 128))));
+        row_splits = (pos < 128) ? 1 : ((pos < 1024) ? 16 : ((pos < 4096) ? 32 :
+                     ((pos < 16384) ? 64 : 128)));
     }
     if (row_splits > num_splits) row_splits = num_splits;
     if (sp >= row_splits) {
@@ -3015,26 +3015,58 @@ kernel void attn_gqa_i8_d128(
     float m_max = -1e30f;
     float l_sum = 0.0f;
 
-    for (int t = s0; t < s1; ++t) {
+    int t = s0;
+    for (; t + 1 < s1; t += 2) {
+        int slot0 = (ring_cap > 0) ? (t % ring_cap) : t;
+        int slot1 = (ring_cap > 0) ? ((t + 1) % ring_cap) : (t + 1);
+        long kv_off0 = ((long)slot0 * Hkv + hkv) * D;
+        long kv_off1 = ((long)slot1 * Hkv + hkv) * D;
+        const uint2 ku0 = vload2((size_t)lane, (global const uint*)(k_cache + kv_off0));
+        const uint2 vu0 = vload2((size_t)lane, (global const uint*)(v_cache + kv_off0));
+        const uint2 ku1 = vload2((size_t)lane, (global const uint*)(k_cache + kv_off1));
+        const uint2 vu1 = vload2((size_t)lane, (global const uint*)(v_cache + kv_off1));
+        const float ks0 = k_scale[(long)slot0 * Hkv + hkv];
+        const float vs0 = v_scale[(long)slot0 * Hkv + hkv];
+        const float ks1 = k_scale[(long)slot1 * Hkv + hkv];
+        const float vs1 = v_scale[(long)slot1 * Hkv + hkv];
+        {
+            const float8 kf = convert_float8(as_char8(ku0));
+            const float8 dp = qv * kf;
+            float sc = sub_group_reduce_add((dp.s0 + dp.s1) + (dp.s2 + dp.s3) + (dp.s4 + dp.s5) + (dp.s6 + dp.s7)) * ks0;
+            float new_m = fmax(m_max, sc);
+            float alpha = native_exp2((m_max - new_m) * LOG2E);
+            float beta  = native_exp2((sc - new_m) * LOG2E);
+            ov = fma(convert_float8(as_char8(vu0)), (float8)(beta * vs0), ov * alpha);
+            l_sum = fma(l_sum, alpha, beta);
+            m_max = new_m;
+        }
+        {
+            const float8 kf = convert_float8(as_char8(ku1));
+            const float8 dp = qv * kf;
+            float sc = sub_group_reduce_add((dp.s0 + dp.s1) + (dp.s2 + dp.s3) + (dp.s4 + dp.s5) + (dp.s6 + dp.s7)) * ks1;
+            float new_m = fmax(m_max, sc);
+            float alpha = native_exp2((m_max - new_m) * LOG2E);
+            float beta  = native_exp2((sc - new_m) * LOG2E);
+            ov = fma(convert_float8(as_char8(vu1)), (float8)(beta * vs1), ov * alpha);
+            l_sum = fma(l_sum, alpha, beta);
+            m_max = new_m;
+        }
+    }
+    for (; t < s1; ++t) {
         int slot = (ring_cap > 0) ? (t % ring_cap) : t;
         long kv_off = ((long)slot * Hkv + hkv) * D;
-        global const char8* kptr = (global const char8*)(k_cache + kv_off);
-        global const char8* vptr = (global const char8*)(v_cache + kv_off);
-        const char8 kc = kptr[lane];
-        const char8 vc = vptr[lane];
+        const uint2 ku = vload2((size_t)lane, (global const uint*)(k_cache + kv_off));
+        const uint2 vu = vload2((size_t)lane, (global const uint*)(v_cache + kv_off));
+        const char8 kc = as_char8(ku);
+        const char8 vc = as_char8(vu);
         const float ks = k_scale[(long)slot * Hkv + hkv];
         const float vs = v_scale[(long)slot * Hkv + hkv];
         const float8 kf = convert_float8(kc);
-        float dot = 0.0f;
-        dot = fma(qv.s0, kf.s0, dot); dot = fma(qv.s1, kf.s1, dot);
-        dot = fma(qv.s2, kf.s2, dot); dot = fma(qv.s3, kf.s3, dot);
-        dot = fma(qv.s4, kf.s4, dot); dot = fma(qv.s5, kf.s5, dot);
-        dot = fma(qv.s6, kf.s6, dot); dot = fma(qv.s7, kf.s7, dot);
-        float sc = sub_group_reduce_add(dot) * ks;
+        const float8 dp = qv * kf;
+        float sc = sub_group_reduce_add((dp.s0 + dp.s1) + (dp.s2 + dp.s3) + (dp.s4 + dp.s5) + (dp.s6 + dp.s7)) * ks;
         float new_m = fmax(m_max, sc);
         float alpha = native_exp2((m_max - new_m) * LOG2E);
         float beta  = native_exp2((sc - new_m) * LOG2E);
-
         ov = fma(convert_float8(vc), (float8)(beta * vs), ov * alpha);
         l_sum = fma(l_sum, alpha, beta);
         m_max = new_m;
@@ -3061,124 +3093,7 @@ kernel void attn_gqa_i8_d128(
     }
 }
 
-// Prefill GQA attention over INT8 K/V rows (D=128). Same 8-query-row tiling and causal/sliding-window
-// semantics as attn_prefill_gqa_bf16_d128; scales are applied exactly once to scores and values.
-__attribute__((intel_reqd_sub_group_size(16)))
-kernel void attn_prefill_gqa_i8_d128(
-    global const ushort* restrict q_in,
-    global const char*   restrict k_cache,
-    global const char*   restrict v_cache,
-    global const float*  restrict k_scale,
-    global const float*  restrict v_scale,
-    global const int*    restrict positions,
-    global ushort*       restrict out_direct,
-    const int M,
-    const int Hq,
-    const int Hkv,
-    const int D,
-    const int sliding_window,
-    const int ring_cap,
-    const float scale
-) {
-    const int wg_q = (int)get_group_id(0);
-    const int hq   = (int)get_group_id(1);
-    const int lid  = (int)get_local_id(0);
-    const int sg   = lid >> 4;
-    const int lane = lid & 15;
-    const int m    = wg_q * 8 + sg;
-    const int gqa  = Hq / Hkv;
-    const int hk   = hq / gqa;
-
-    const int m_first = wg_q * 8;
-    const int m_last  = (m_first + 7 < M) ? (m_first + 7) : (M - 1);
-    const int pos_min = positions[m_first];
-    const int pos_max = positions[m_last];
-    const int pos_m   = (m < M) ? positions[m] : -1;
-
-    const int k_start = (sliding_window > 0 && pos_min + 1 > sliding_window)
-                        ? (pos_min + 1 - sliding_window) : 0;
-    const int k_end   = pos_max + 1;
-    const int win_min_m = (sliding_window > 0 && pos_m + 1 > sliding_window)
-                          ? (pos_m + 1 - sliding_window) : 0;
-
-    local uint2 k_tile[8][16];
-    local uint2 v_tile[8][16];
-    local float ks_tile[8];
-    local float vs_tile[8];
-
-    float8 qv;
-    float8 ov = (float8)(0.0f);
-    if (m < M) {
-        global const uint4* q4 = (global const uint4*)(q_in + ((long)m * Hq + hq) * D);
-        uint4 pk = q4[lane];
-        qv = (float8)(
-            as_float((pk.x & 0xFFFFu) << 16), as_float(pk.x & 0xFFFF0000u),
-            as_float((pk.y & 0xFFFFu) << 16), as_float(pk.y & 0xFFFF0000u),
-            as_float((pk.z & 0xFFFFu) << 16), as_float(pk.z & 0xFFFF0000u),
-            as_float((pk.w & 0xFFFFu) << 16), as_float(pk.w & 0xFFFF0000u)
-        ) * scale;
-    } else {
-        qv = (float8)(0.0f);
-    }
-
-    const float LOG2E = 1.4426950408889634f;
-    float m_max = -1e30f;
-    float l_sum = 0.0f;
-
-    for (int t_base = k_start; t_base < k_end; t_base += 8) {
-        int t_load = t_base + sg;
-        if (t_load < k_end) {
-            int slot = (ring_cap > 0) ? (t_load % ring_cap) : t_load;
-            long kv_off = ((long)slot * Hkv + hk) * D;
-            global const uint2* k2 = (global const uint2*)(k_cache + kv_off);
-            global const uint2* v2 = (global const uint2*)(v_cache + kv_off);
-            k_tile[sg][lane] = k2[lane];
-            v_tile[sg][lane] = v2[lane];
-            if (lane == 0) {
-                ks_tile[sg] = k_scale[(long)slot * Hkv + hk];
-                vs_tile[sg] = v_scale[(long)slot * Hkv + hk];
-            }
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-
-        if (m < M) {
-            int j_lim = (k_end - t_base < 8) ? (k_end - t_base) : 8;
-            for (int j = 0; j < j_lim; ++j) {
-                int t = t_base + j;
-                if (t < win_min_m) continue;
-                if (t > pos_m) break;
-
-                float8 kv = convert_float8(as_char8(k_tile[j][lane]));
-                float8 dacc = qv * kv;
-                float psum = (dacc.s0 + dacc.s1) + (dacc.s2 + dacc.s3)
-                           + (dacc.s4 + dacc.s5) + (dacc.s6 + dacc.s7);
-                float score = sub_group_reduce_add(psum) * ks_tile[j];
-
-                float m_new = (score > m_max) ? score : m_max;
-                float alpha = (m_max > -1e29f) ? native_exp2((m_max - m_new) * LOG2E) : 0.0f;
-                float p     = native_exp2((score - m_new) * LOG2E);
-                l_sum = l_sum * alpha + p;
-                m_max = m_new;
-
-                float8 vv = convert_float8(as_char8(v_tile[j][lane]));
-                ov = fma((float8)(p * vs_tile[j]), vv, ov * alpha);
-            }
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
-
-    if (m < M) {
-        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-        global uint4* o4 = (global uint4*)(out_direct + ((long)m * Hq + hq) * D);
-        float8 r = ov * inv_l;
-        uint4 opk;
-        opk.x = (uint)f32_to_bf16(r.s0) | ((uint)f32_to_bf16(r.s1) << 16);
-        opk.y = (uint)f32_to_bf16(r.s2) | ((uint)f32_to_bf16(r.s3) << 16);
-        opk.z = (uint)f32_to_bf16(r.s4) | ((uint)f32_to_bf16(r.s5) << 16);
-        opk.w = (uint)f32_to_bf16(r.s6) | ((uint)f32_to_bf16(r.s7) << 16);
-        o4[lane] = opk;
-    }
-}
+// (attn_prefill_gqa_i8_d128 upgraded to Xe2 XMX DPAS below attn_prefill_gqa_xmx_d128)
 
 // SwiGLU activation: out[m, i] = silu(gu[m, i]) * gu[m, I + i]
 // Vectorized uint4 (8 BF16 elements/thread, 16B coalesced) when I % 8 == 0; exact scalar tail otherwise.
@@ -3248,6 +3163,64 @@ kernel void add_rmsnorm_bf16(
     global ushort* hr = hidden + (long)m * H;
     global const ushort* dr = delta + (long)m * H;
     global ushort* orow = norm_out + (long)m * H;
+
+    if ((H & 7) == 0 && H <= 8192) {
+        const int n_vec = H >> 3;
+        global uint4* hr4 = (global uint4*)hr;
+        global const uint4* dr4 = (global const uint4*)dr;
+        global const uint4* wr4 = (global const uint4*)w;
+        global uint4* or4 = (global uint4*)orow;
+        float8 vals[4];
+        float sum_sq = 0.0f;
+        int it = 0;
+        for (int vi = lid; vi < n_vec; vi += 256, ++it) {
+            const uint4 hp = hr4[vi];
+            const uint4 dp = dr4[vi];
+            float8 hv = (float8)(
+                as_float((hp.x & 0xFFFFu) << 16), as_float(hp.x & 0xFFFF0000u),
+                as_float((hp.y & 0xFFFFu) << 16), as_float(hp.y & 0xFFFF0000u),
+                as_float((hp.z & 0xFFFFu) << 16), as_float(hp.z & 0xFFFF0000u),
+                as_float((hp.w & 0xFFFFu) << 16), as_float(hp.w & 0xFFFF0000u)
+            ) + (float8)(
+                as_float((dp.x & 0xFFFFu) << 16), as_float(dp.x & 0xFFFF0000u),
+                as_float((dp.y & 0xFFFFu) << 16), as_float(dp.y & 0xFFFF0000u),
+                as_float((dp.z & 0xFFFFu) << 16), as_float(dp.z & 0xFFFF0000u),
+                as_float((dp.w & 0xFFFFu) << 16), as_float(dp.w & 0xFFFF0000u)
+            );
+            const ushort8 hq = intel_convert_bfloat168_as_ushort8(hv);
+            hr4[vi] = as_uint4(hq);
+            const float8 hf = (float8)(
+                as_float((uint)hq.s0 << 16), as_float((uint)hq.s1 << 16),
+                as_float((uint)hq.s2 << 16), as_float((uint)hq.s3 << 16),
+                as_float((uint)hq.s4 << 16), as_float((uint)hq.s5 << 16),
+                as_float((uint)hq.s6 << 16), as_float((uint)hq.s7 << 16)
+            );
+            vals[it] = hf;
+            const float8 sq = hf * hf;
+            sum_sq += (sq.s0 + sq.s1) + (sq.s2 + sq.s3) + (sq.s4 + sq.s5) + (sq.s6 + sq.s7);
+        }
+        sum_sq = sub_group_reduce_add(sum_sq);
+        if (lane == 0) sg_sums[sg] = sum_sq;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg == 0) {
+            float t = sub_group_reduce_add(sg_sums[lane]);
+            if (lane == 0) sg_sums[0] = rsqrt(t / (float)H + eps);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const float inv_rms = sg_sums[0];
+        it = 0;
+        for (int vi = lid; vi < n_vec; vi += 256, ++it) {
+            const uint4 wp = wr4[vi];
+            const float8 wv = (float8)(
+                as_float((wp.x & 0xFFFFu) << 16), as_float(wp.x & 0xFFFF0000u),
+                as_float((wp.y & 0xFFFFu) << 16), as_float(wp.y & 0xFFFF0000u),
+                as_float((wp.z & 0xFFFFu) << 16), as_float(wp.z & 0xFFFF0000u),
+                as_float((wp.w & 0xFFFFu) << 16), as_float(wp.w & 0xFFFF0000u)
+            );
+            or4[vi] = as_uint4(intel_convert_bfloat168_as_ushort8(vals[it] * inv_rms * wv));
+        }
+        return;
+    }
 
     float sum_sq = 0.0f;
     for (int i = lid; i < H; i += 256) {
@@ -3959,6 +3932,230 @@ kernel void attn_prefill_gqa_xmx_d128(
         NHX_STORE_ROW(0) NHX_STORE_ROW(1) NHX_STORE_ROW(2) NHX_STORE_ROW(3)
         NHX_STORE_ROW(4) NHX_STORE_ROW(5) NHX_STORE_ROW(6) NHX_STORE_ROW(7)
         #undef NHX_STORE_ROW
+    }
+}
+
+// =========================================================================
+// GQA XMX FlashAttention prefill, D = 128, INT8 KV [max_seq, Hkv, 128] + FP32 per-head scales.
+// Grid: (ceil(M / 8), Hkv, 1), Local: (256, 1, 1) = 16 SGs = 16 GQA heads (Hq / Hkv <= 16).
+// Stages dequantized BF16 K and V tiles into double-buffered SLM and runs full Xe2 XMX DPAS!
+// =========================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void attn_prefill_gqa_i8_d128(
+    global const ushort* restrict q_in,
+    global const char*   restrict k_cache,
+    global const char*   restrict v_cache,
+    global const float*  restrict k_scale,
+    global const float*  restrict v_scale,
+    global const int*    restrict positions,
+    global ushort*       restrict out_direct,
+    const int M,
+    const int Hq,
+    const int Hkv,
+    const int D,
+    const int sliding_window,
+    const int ring_cap,
+    const float scale
+) {
+    (void)D;
+    local uint k_slm[2 * NHX_KT] __attribute__((aligned(64)));
+    local uint v_slm[2 * NHX_VT] __attribute__((aligned(64)));
+
+    const int wg_q  = (int)get_num_groups(0) - 1 - (int)get_group_id(0);
+    const int hk    = (int)get_group_id(1);
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    const int gqa_n = Hq / Hkv;
+    const int hvalid = sg < gqa_n;
+    const int hq    = hk * gqa_n + sg;
+    const int m0    = wg_q * 8;
+    const int q_cnt = min(8, M - m0);
+    const ulong kv_tok = (ulong)Hkv * 128;
+    const int vp    = sg & 7;
+    const int vh    = sg >> 3;
+    const float qk_scale = scale * 1.4426950408889634f;
+
+    const int pos_l = (lane < q_cnt) ? positions[m0 + lane] : -1;
+    int8 pr;
+    pr.s0 = sub_group_broadcast(pos_l, 0); pr.s1 = sub_group_broadcast(pos_l, 1);
+    pr.s2 = sub_group_broadcast(pos_l, 2); pr.s3 = sub_group_broadcast(pos_l, 3);
+    pr.s4 = sub_group_broadcast(pos_l, 4); pr.s5 = sub_group_broadcast(pos_l, 5);
+    pr.s6 = sub_group_broadcast(pos_l, 6); pr.s7 = sub_group_broadcast(pos_l, 7);
+    const int pos_last = sub_group_broadcast(pos_l, q_cnt - 1);
+    const int pos_min  = sub_group_reduce_min((lane < q_cnt) ? pos_l : INT_MAX);
+    const uint inv_rows = (0xFFu << q_cnt) & 0xFFu;
+
+    short8 q0 = (short8)(0), q1 = (short8)(0), q2 = (short8)(0), q3 = (short8)(0);
+    short8 q4 = (short8)(0), q5 = (short8)(0), q6 = (short8)(0), q7 = (short8)(0);
+    if (hvalid) {
+        #define NHXI_LOAD_Q_ROW(R) if ((R) < q_cnt) { \
+            const ushort8 _nv = intel_sub_group_block_read_us8(q_in + ((long)(m0 + (R)) * Hq + hq) * 128); \
+            q0.s##R = (short)_nv.s0; q1.s##R = (short)_nv.s1; q2.s##R = (short)_nv.s2; q3.s##R = (short)_nv.s3; \
+            q4.s##R = (short)_nv.s4; q5.s##R = (short)_nv.s5; q6.s##R = (short)_nv.s6; q7.s##R = (short)_nv.s7; \
+        }
+        NHXI_LOAD_Q_ROW(0) NHXI_LOAD_Q_ROW(1) NHXI_LOAD_Q_ROW(2) NHXI_LOAD_Q_ROW(3)
+        NHXI_LOAD_Q_ROW(4) NHXI_LOAD_Q_ROW(5) NHXI_LOAD_Q_ROW(6) NHXI_LOAD_Q_ROW(7)
+        #undef NHXI_LOAD_Q_ROW
+    }
+
+    const int k_start = (sliding_window > 0 && pos_min + 1 > sliding_window)
+                        ? ((pos_min + 1 - sliding_window) & ~15) : 0;
+    const int k_end   = pos_last + 1;
+    const int n_tiles = (k_end - k_start + 15) >> 4;
+
+    uint4   kr = (uint4)(0u);
+    ushort4 va = (ushort4)(0), vb = (ushort4)(0);
+    global const char* kc = k_cache + hk * 128 + sg * 8;
+    global const char* vc = v_cache + hk * 128 + vh * 64;
+
+    #define NHXI_LOAD_K(TL) { \
+        if ((TL) >= 0) { \
+            const int _sl = (ring_cap > 0) ? ((TL) % ring_cap) : (TL); \
+            const uint2 _k2 = vload2(0, (global const uint*)(kc + (ulong)(uint)_sl * kv_tok)); \
+            const float _ks = k_scale[(ulong)(uint)_sl * (ulong)Hkv + (ulong)hk]; \
+            kr = as_uint4(intel_convert_bfloat168_as_ushort8(convert_float8(as_char8(_k2)) * _ks)); \
+        } else { kr = (uint4)(0u); } \
+    }
+    #define NHXI_LOAD_V(TL) { \
+        const int _nta = sub_group_broadcast((TL), 2 * vp); \
+        const int _ntb = sub_group_broadcast((TL), 2 * vp + 1); \
+        if (_nta >= 0) { \
+            const int _sa = (ring_cap > 0) ? (_nta % ring_cap) : _nta; \
+            global const char* _pa = vc + (ulong)(uint)_sa * kv_tok; \
+            const float _vsa = v_scale[(ulong)(uint)_sa * (ulong)Hkv + (ulong)hk]; \
+            va = (ushort4)( \
+                f32_to_bf16((float)_pa[0  + lane] * _vsa), \
+                f32_to_bf16((float)_pa[16 + lane] * _vsa), \
+                f32_to_bf16((float)_pa[32 + lane] * _vsa), \
+                f32_to_bf16((float)_pa[48 + lane] * _vsa)); \
+        } else { va = (ushort4)(0); } \
+        if (_ntb >= 0) { \
+            const int _sb = (ring_cap > 0) ? (_ntb % ring_cap) : _ntb; \
+            global const char* _pb = vc + (ulong)(uint)_sb * kv_tok; \
+            const float _vsb = v_scale[(ulong)(uint)_sb * (ulong)Hkv + (ulong)hk]; \
+            vb = (ushort4)( \
+                f32_to_bf16((float)_pb[0  + lane] * _vsb), \
+                f32_to_bf16((float)_pb[16 + lane] * _vsb), \
+                f32_to_bf16((float)_pb[32 + lane] * _vsb), \
+                f32_to_bf16((float)_pb[48 + lane] * _vsb)); \
+        } else { vb = (ushort4)(0); } \
+    }
+    #define NHXI_STORE_K(B) intel_sub_group_block_write4(k_slm + (B) * NHX_KT + sg * 64, kr);
+    #define NHXI_STORE_V(B) { \
+        local uint* _nvs = v_slm + (B) * NHX_VT + vh * 512 + vp * 16; \
+        intel_sub_group_block_write(_nvs +   0, as_uint((ushort2)(va.s0, vb.s0))); \
+        intel_sub_group_block_write(_nvs + 128, as_uint((ushort2)(va.s1, vb.s1))); \
+        intel_sub_group_block_write(_nvs + 256, as_uint((ushort2)(va.s2, vb.s2))); \
+        intel_sub_group_block_write(_nvs + 384, as_uint((ushort2)(va.s3, vb.s3))); \
+    }
+    #define NHXI_TILE(J, TOK, AM) { \
+        const int _tk = k_start + ((J) << 4) + lane; \
+        TOK = (_tk < k_end) ? _tk : -1; \
+        if (sliding_window <= 0) { \
+            AM = g4x_tile_mask_dense((k_start >> 4) + (J), TOK, pr, pos_min); \
+        } else { \
+            uint _m = 0u; \
+            if (TOK >= 0) { \
+                if (TOK <= pr.s0 && TOK + sliding_window > pr.s0) _m |= 1u; \
+                if (TOK <= pr.s1 && TOK + sliding_window > pr.s1) _m |= 2u; \
+                if (TOK <= pr.s2 && TOK + sliding_window > pr.s2) _m |= 4u; \
+                if (TOK <= pr.s3 && TOK + sliding_window > pr.s3) _m |= 8u; \
+                if (TOK <= pr.s4 && TOK + sliding_window > pr.s4) _m |= 16u; \
+                if (TOK <= pr.s5 && TOK + sliding_window > pr.s5) _m |= 32u; \
+                if (TOK <= pr.s6 && TOK + sliding_window > pr.s6) _m |= 64u; \
+                if (TOK <= pr.s7 && TOK + sliding_window > pr.s7) _m |= 128u; \
+            } \
+            AM = _m; \
+        } \
+    }
+
+    int t0, t1, t2, t3;
+    uint am0, am1, am2, am3;
+    NHXI_TILE(0, t0, am0);
+    NHXI_TILE(1, t1, am1);
+    NHXI_TILE(2, t2, am2);
+    NHXI_TILE(3, t3, am3);
+    NHXI_LOAD_K(t0); NHXI_STORE_K(0);
+    NHXI_LOAD_K(t1); NHXI_STORE_K(1);
+    NHXI_LOAD_V(t0); NHXI_STORE_V(0);
+    NHXI_LOAD_K(t2);
+    NHXI_LOAD_V(t1);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
+    float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
+    float8 lp    = (float8)(0.0f);
+    float8 m_max = (float8)(-1e29f);
+
+    for (int i = 0; i < n_tiles; ++i) {
+        const int cur = i & 1;
+        float8 sc = (float8)(0.0f);
+        if (hvalid) {
+            local const uint* kb = k_slm + cur * NHX_KT;
+            #define NHXI_QK(N) sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q##N, as_int8(intel_sub_group_block_read8(kb + 128 * N)), sc);
+            NHXI_QK(0) NHXI_QK(1) NHXI_QK(2) NHXI_QK(3) NHXI_QK(4) NHXI_QK(5) NHXI_QK(6) NHXI_QK(7)
+            #undef NHXI_QK
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        NHXI_STORE_K(cur);
+        NHXI_LOAD_K(t3);
+        NHXI_STORE_V(cur ^ 1);
+        NHXI_LOAD_V(t2);
+        if (hvalid) {
+            sc *= qk_scale;
+            if (sub_group_ballot((am0 | inv_rows) != 0xFFu).x != 0u) {
+                #define NHXI_MASK_ROW(R) sc.s##R = ((am0 >> (R)) & 1u) ? sc.s##R : -1e30f;
+                NHXI_MASK_ROW(0) NHXI_MASK_ROW(1) NHXI_MASK_ROW(2) NHXI_MASK_ROW(3)
+                NHXI_MASK_ROW(4) NHXI_MASK_ROW(5) NHXI_MASK_ROW(6) NHXI_MASK_ROW(7)
+                #undef NHXI_MASK_ROW
+            }
+            const int inc = (sc.s0 > m_max.s0) | (sc.s1 > m_max.s1) | (sc.s2 > m_max.s2) | (sc.s3 > m_max.s3) |
+                            (sc.s4 > m_max.s4) | (sc.s5 > m_max.s5) | (sc.s6 > m_max.s6) | (sc.s7 > m_max.s7);
+            if (sub_group_ballot(inc != 0).x != 0u) {
+                float8 nm;
+                nm.s0 = fmax(m_max.s0, sub_group_reduce_max(sc.s0)); nm.s1 = fmax(m_max.s1, sub_group_reduce_max(sc.s1));
+                nm.s2 = fmax(m_max.s2, sub_group_reduce_max(sc.s2)); nm.s3 = fmax(m_max.s3, sub_group_reduce_max(sc.s3));
+                nm.s4 = fmax(m_max.s4, sub_group_reduce_max(sc.s4)); nm.s5 = fmax(m_max.s5, sub_group_reduce_max(sc.s5));
+                nm.s6 = fmax(m_max.s6, sub_group_reduce_max(sc.s6)); nm.s7 = fmax(m_max.s7, sub_group_reduce_max(sc.s7));
+                const float8 al = select((float8)(1.0f), native_exp2(m_max - nm), isgreater(nm, m_max));
+                m_max = nm;
+                o0 *= al; o1 *= al; o2 *= al; o3 *= al;
+                o4 *= al; o5 *= al; o6 *= al; o7 *= al;
+                lp *= al;
+            }
+            const float8 p = native_exp2(sc - m_max);
+            lp += p;
+            const ushort8 ph = intel_convert_bfloat168_as_ushort8(p);
+            const short8 pb = as_short8(ph);
+            const short8 pl = as_short8(intel_convert_bfloat168_as_ushort8(p - as_float8(convert_uint8(ph) << 16)));
+            local const uint* vb_ = v_slm + cur * NHX_VT;
+            #define NHXI_PV(N) { const int8 _nvb = as_int8(intel_sub_group_block_read8(vb_ + 128 * N)); \
+                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, _nvb, o##N); \
+                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, _nvb, o##N); }
+            NHXI_PV(0) NHXI_PV(1) NHXI_PV(2) NHXI_PV(3) NHXI_PV(4) NHXI_PV(5) NHXI_PV(6) NHXI_PV(7)
+            #undef NHXI_PV
+        }
+        am0 = am1; am1 = am2; am2 = am3;
+        t2 = t3;
+        NHXI_TILE(i + 4, t3, am3);
+    }
+    #undef NHXI_TILE
+    #undef NHXI_STORE_V
+    #undef NHXI_STORE_K
+    #undef NHXI_LOAD_V
+    #undef NHXI_LOAD_K
+
+    if (hvalid) {
+        #define NHXI_STORE_ROW(R) if ((R) < q_cnt) { \
+            const float _nl = sub_group_reduce_add(lp.s##R); \
+            const float _ni = (_nl > 0.0f) ? (1.0f / _nl) : 0.0f; \
+            intel_sub_group_block_write_us8(out_direct + ((long)(m0 + (R)) * Hq + hq) * 128, (ushort8)( \
+                f32_to_bf16(o0.s##R * _ni), f32_to_bf16(o1.s##R * _ni), f32_to_bf16(o2.s##R * _ni), f32_to_bf16(o3.s##R * _ni), \
+                f32_to_bf16(o4.s##R * _ni), f32_to_bf16(o5.s##R * _ni), f32_to_bf16(o6.s##R * _ni), f32_to_bf16(o7.s##R * _ni))); \
+        }
+        NHXI_STORE_ROW(0) NHXI_STORE_ROW(1) NHXI_STORE_ROW(2) NHXI_STORE_ROW(3)
+        NHXI_STORE_ROW(4) NHXI_STORE_ROW(5) NHXI_STORE_ROW(6) NHXI_STORE_ROW(7)
+        #undef NHXI_STORE_ROW
     }
 }
 

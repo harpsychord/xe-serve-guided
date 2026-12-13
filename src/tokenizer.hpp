@@ -14,7 +14,10 @@
 struct ChatToolCall {
     std::string id;
     std::string name;
-    std::string arguments_json; // canonical JSON object string, e.g. "{"city":"Madrid"}"
+    std::string arguments_json; // JSON object string, e.g. "{"city":"Madrid"}", in the key order the request carries
+                                // (the client's, or the stored response's with previous_response_id);
+                                // parse_message_tool_calls rejects anything else and maps a missing, null or blank
+                                // value to "{}".
 };
 
 struct ChatContentPart {
