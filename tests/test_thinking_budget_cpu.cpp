@@ -6,6 +6,7 @@
 //   g++ -std=c++20 -O2 -Wall -Wextra -Isrc tests/test_thinking_budget_cpu.cpp -o /tmp/test_thinking_budget_cpu && /tmp/test_thinking_budget_cpu
 
 #include "thinking_budget.hpp"
+#include "sampler.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -221,6 +222,121 @@ int main() {
         check(!xe2::thinking_budget_supported(no_block, true, "llama", err) &&
                   err.find("no reasoning block") != std::string::npos,
               "supported: a family without a closable block refuses");
+    }
+
+    // 13. Multi-token thinking-budget injection message: serial vs speculative apply_verify parity,
+    // budget == 0 skips message, reopening blocks do not repeat the cue, and sampleable_rows prevents penalty drift.
+    {
+        constexpr int M0 = 301, M1 = 302, M2 = 303, ANS = 401;
+        const std::vector<int> cue = {M0, M1, CLOSE, OPEN, M2}; // CLOSE and OPEN are filtered out
+        xe2::ThinkingBudget ser(2, true, OPEN, CLOSE, -1, cue);
+        check(ser.has_close_prefix() && ser.force_seq_len() == 4, "cue filters control tags and appends CLOSE");
+
+        std::vector<int> ser_out;
+        int picks = 0;
+        for (int step = 0; step < 8; ++step) {
+            bool forced = false;
+            const int tok = ser.step([&]() {
+                ++picks;
+                return step < 2 ? (10 + step) : ANS;
+            }, forced);
+            ser_out.push_back(tok);
+        }
+        check((ser_out == std::vector<int>{10, 11, M0, M1, M2, CLOSE, ANS, ANS}),
+              "serial emits budget tokens, cue tokens, CLOSE, then answer");
+        check(picks == 4 && ser.phase() == xe2::ThinkingBudget::Phase::Closed && ser.forced(),
+              "serial never calls pick() during cue/CLOSE injection");
+
+        // Speculative verify with multi-token drafts must match serial token-for-token.
+        xe2::ThinkingBudget spec(2, true, OPEN, CLOSE, -1, cue);
+        std::vector<int> spec_out;
+        {
+            // Round 1: drafts {10, 11, 99} -> budget hits at d=2 -> emits 10, 11, M0
+            const int d1[] = {10, 11, 99};
+            check(spec.sampleable_rows(d1, 3) == 2, "sampleable_rows stops before M0 at d=2");
+            int acc = 2, bonus = 777;
+            spec.apply_verify(d1, acc, bonus);
+            check(acc == 2 && bonus == M0, "spec round 1 truncates at budget and injects M0");
+            for (int d = 0; d < acc; ++d) spec_out.push_back(d1[d]);
+            spec_out.push_back(bonus);
+        }
+        // Subsequent steps while force_idx_ > 0: sampleable_rows == 0, emits M1, M2, CLOSE
+        for (int expect : {M1, M2, CLOSE}) {
+            const int d[] = {99, 98};
+            check(spec.must_force_close() && spec.sampleable_rows(d, 2) == 0, "mid-cue forces 0 sampleable rows");
+            int acc = 0, bonus = 777;
+            spec.apply_verify(d, acc, bonus);
+            check(acc == 0 && bonus == expect, "mid-cue emits exact next cue/CLOSE token");
+            spec_out.push_back(bonus);
+        }
+        check(spec.phase() == xe2::ThinkingBudget::Phase::Closed && !spec.must_force_close(),
+              "spec transitions to Closed right after CLOSE");
+        {
+            const int d_ans[] = {ANS};
+            int acc = 1, bonus = ANS;
+            spec.apply_verify(d_ans, acc, bonus);
+            spec_out.push_back(d_ans[0]);
+            spec_out.push_back(bonus);
+        }
+        check(spec_out == ser_out, "speculative cue+CLOSE output is bit-identical to serial");
+
+        // budget == 0 never injects the wrap-up cue.
+        xe2::ThinkingBudget zero(0, true, OPEN, CLOSE, -1, cue);
+        check(!zero.has_close_prefix() && zero.forced_close_token() == CLOSE,
+              "budget=0 skips cue and forces CLOSE directly");
+
+        // Reopening family (Gemma-4): cue fires once, subsequent reopens close immediately with CLOSE.
+        const xe2::ReasoningBlock g4{OPEN, 1, CLOSE, true};
+        xe2::ThinkingBudget rg(1, true, g4, -1, {M0, M1});
+        check(rg.apply_step(10) == 10, "g4 cue: counts 1 thinking token");
+        check(rg.apply_step(99) == M0 && rg.apply_step(99) == M1 && rg.apply_step(99) == CLOSE,
+              "g4 cue: emits M0, M1, CLOSE on first exhaustion");
+        rg.on_token(OPEN);
+        rg.on_token(50); // open_tail
+        check(rg.must_force_close() && rg.apply_step(99) == CLOSE && rg.phase() == xe2::ThinkingBudget::Phase::Closed,
+              "g4 reopen after cue closes immediately with CLOSE without repeating cue");
+
+        // Penalty history parity with sampleable_rows (PR #117 regression):
+        for (int k : {1, 2}) {
+            xe2::SamplingParams p;
+            p.frequency_penalty = 1.0f;
+            xe2::Sampler sampler(p, {});
+            xe2::ThinkingBudget b(2, true, 4, 3);
+            const float first[] = {5, 0, 0, 0, 0}, discarded[] = {0, 3, 1, 0, 0}, next[] = {0, 3, 2.5f, 0, 0};
+            b.on_token(sampler.sample_one(first, 5, p));
+            const int drafts[] = {0, 2};
+            const int rows = b.sampleable_rows(drafts, k);
+            check(rows == 1, "sampleable_rows stops before forced row");
+            int accepted = 0, bonus = -1;
+            for (; accepted < k && accepted < rows; ++accepted) {
+                if (!sampler.verify_draft_token(accepted ? discarded : first, 5, drafts[accepted], p, bonus)) break;
+            }
+            if (accepted == k && accepted < rows) bonus = sampler.sample_one(discarded, 5, p);
+            b.apply_verify(drafts, accepted, bonus);
+            check(accepted == 1 && bonus == 3 && b.forced(), "only one draft precedes forced close");
+            check(sampler.sample_one(next, 5, p) == 1, "discarded forced row never enters penalty history");
+        }
+
+        // parse_thinking_budget_message validation
+        {
+            std::string msg, err;
+            auto parse = [&](const char* js, const std::string& def) {
+                msg.clear(); err.clear();
+                return xe2::parse_thinking_budget_message(JsonParser::parse(js), def, msg, err);
+            };
+            check(parse("{}", xe2::kDefaultThinkingBudgetMessage) && msg == xe2::kDefaultThinkingBudgetMessage,
+                  "parse_msg: inherits default cue");
+            check(parse(R"({"thinking_budget_message":"default"})", "") && msg == xe2::kDefaultThinkingBudgetMessage,
+                  "parse_msg: 'default' selects built-in cue");
+            check(parse(R"({"thinking_budget_message":"none"})", xe2::kDefaultThinkingBudgetMessage) && msg.empty(),
+                  "parse_msg: 'none' disables cue");
+            check(parse(R"({"thinking_budget_message":""})", xe2::kDefaultThinkingBudgetMessage) && msg.empty(),
+                  "parse_msg: empty string disables cue");
+            check(parse(R"({"reasoning":{"budget_message":"Stop now."}})", "") && msg == "Stop now.",
+                  "parse_msg: reasoning.budget_message overrides default");
+            check(!parse(R"({"thinking_budget_message":123})", "") && err.find("must be a string") != std::string::npos,
+                  "parse_msg: non-string fails closed");
+        }
     }
 
     std::printf("[thinking-budget] %d passed, %d failed\n", g_pass, g_fail);

@@ -14,7 +14,7 @@ static void check(const std::string& name, bool ok) {
     std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", name.c_str());
     if (!ok) ++g_failed;
 }
-static bool pieces(const std::string& in, std::vector<std::string> want) {
+static bool pieces(const std::string& in, std::vector<std::string_view> want) {
     return pretokenize_qwen2(in) == want;
 }
 int main() {

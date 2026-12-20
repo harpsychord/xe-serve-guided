@@ -156,7 +156,12 @@ public:
         if (pool.pages_[old].refcount == 1) return XeCowStatus::Exclusive;
         const XePageId fresh = pool.acquire(pool.pages_[old].owner);
         if (fresh == kXeNoPage) return XeCowStatus::OutOfPages;
-        copy(old, fresh);
+        try {
+            copy(old, fresh);
+        } catch (...) {
+            pool.release(fresh);
+            throw;
+        }
         pool.release(old);
         entries_[i] = fresh;
         ++pool.cow_copies_;

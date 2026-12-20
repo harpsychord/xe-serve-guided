@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+#pragma once
+// High-throughput raw-syscall Linux io_uring O_DIRECT reader + hot-expert profile (.nchp)
+// for NemoChonk 3-tier VRAM -> Pinned RAM -> NVMe expert streaming (Flash 422B / 1x-GPU Nano 95B).
+
+#include "dsv41_engram_coalesce.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace xe2 {
+
+struct NemoChonkExpertReadJob {
+    int w1_fd = -1, w1s_fd = -1, w2_fd = -1, w2s_fd = -1;
+    int w1_dfd = -1, w1s_dfd = -1, w2_dfd = -1, w2s_dfd = -1;
+    uint64_t w1_off = 0, w1s_off = 0, w2_off = 0, w2s_off = 0;
+    bool contiguous = false;
+    bool padded_pieces = false; // true => each of 4 pieces lives at dst + piece_off[p] with >= piece_bytes + 8192 cap (0-copy O_DIRECT!)
+    size_t piece_off[4] = {0, 0, 0, 0};
+    size_t piece_cap[4] = {0, 0, 0, 0};
+    uint8_t* dst = nullptr; // must be 4096-byte aligned with at least total_bytes + 8192 headroom when using direct io_uring!
+    size_t dst_cap = 0;     // capacity of dst (>= total_bytes; >= total_bytes + 8192 enables zero-bounce unaligned O_DIRECT)
+};
+
+// Raw-syscall Linux io_uring O_DIRECT async reader for NemoChonk experts.
+// Submits all contiguous/4-piece reads in one non-blocking io_uring_enter batch and invokes
+// on_expert_ready(job_idx) in completion arrival order so BCS H2D overlaps remaining NVMe reads!
+class NemoChonkIoUringReader {
+public:
+    NemoChonkIoUringReader(size_t w1_b, size_t w1s_b, size_t w2_b, size_t w2s_b, unsigned qd = 128)
+        : w1_b_(w1_b), w1s_b_(w1s_b), w2_b_(w2_b), w2s_b_(w2s_b), total_b_(w1_b + w1s_b + w2_b + w2s_b) {
+#ifdef DSV41_HAVE_LINUX_IO_URING
+        ring_ = std::make_unique<Dsv41IoUring>(qd);
+        if (!ring_->valid()) ring_.reset();
+#else
+        (void)qd;
+#endif
+    }
+
+    bool active() const noexcept {
+#ifdef DSV41_HAVE_LINUX_IO_URING
+        return ring_ != nullptr && ring_->valid();
+#else
+        return false;
+#endif
+    }
+
+    struct PendingItem {
+        size_t job_idx = 0;
+        uint8_t* dst_final = nullptr;
+        uint8_t* dst_read = nullptr;
+        size_t head = 0;
+        size_t bytes = 0;
+        bool need_move = false;
+    };
+
+    bool submit_async(const std::vector<NemoChonkExpertReadJob>& jobs) {
+#ifdef DSV41_HAVE_LINUX_IO_URING
+        if (!active()) return false;
+        batch_.reset();
+        items_.clear();
+        rem_parts_.assign(jobs.size(), 0);
+        bounce_used_ = 0;
+        if (jobs.empty()) return true;
+
+        auto push_part = [&](size_t ji, int dfd, int bfd, uint64_t off, uint8_t* dst_final, size_t dst_room, size_t bytes, bool keep_head = false) {
+            (void)dst_room;
+            Dsv41ReadTask t;
+            t.fd_buf = bfd;
+            const uint64_t off_al = off & ~4095ULL;
+            const size_t head = (size_t)(off - off_al);
+            const size_t len_al = ((head + bytes + 4095ULL) & ~4095ULL);
+            // CRITICAL Linux Xe DRM rule: NEVER O_DIRECT straight into zeMemAllocHost GPU-pinned USM!
+            // Measured on Battlemage/Xe: O_DIRECT into zeMemAllocHost drops NVMe 4.05x (8.2 -> 2.02 GB/s)
+            // due to GTT page-table/mmap_lock serialization. Always O_DIRECT into posix_memalign anonymous
+            // bounce_ (8.2 GB/s!) and copy into pinned USM on CQE arrival (overlapped with in-flight NVMe!).
+            uint8_t* target_dst = keep_head ? (dst_final + head) : dst_final;
+            if (dfd >= 0) {
+                const size_t need_off = (bounce_used_ + 4095ULL) & ~4095ULL;
+                const size_t want_cap = need_off + len_al;
+                if (want_cap > bounce_.size()) {
+                    t.fd = bfd;
+                    t.direct = false;
+                    t.off = off;
+                    t.len = bytes;
+                    t.need = bytes;
+                    t.dst = target_dst;
+                    t.drop_cache = true;
+                    items_.push_back({ji, target_dst, target_dst, 0, bytes, false});
+                } else {
+                    uint8_t* bp = bounce_.data() + need_off;
+                    bounce_used_ = want_cap;
+                    t.fd = dfd;
+                    t.direct = true;
+                    t.align = 4096;
+                    t.off = off_al;
+                    t.len = len_al;
+                    t.need = head + bytes;
+                    t.dst = bp;
+                    items_.push_back({ji, target_dst, bp, head, bytes, true});
+                }
+            } else {
+                t.fd = bfd;
+                t.direct = false;
+                t.off = off;
+                t.len = bytes;
+                t.need = bytes;
+                t.dst = target_dst;
+                t.drop_cache = true;
+                items_.push_back({ji, target_dst, target_dst, 0, bytes, false});
+            }
+            batch_.tasks.push_back(t);
+            ++rem_parts_[ji];
+        };
+
+        // Pre-compute worst-case anonymous bounce_ size so bounce_.data() never reallocates mid-loop
+        size_t need_bounce = 0;
+        for (const auto& j : jobs) {
+            if (!j.padded_pieces && j.contiguous) {
+                const size_t head = (size_t)(j.w1_off & 4095ULL);
+                const size_t len_al = ((head + total_b_ + 4095ULL) & ~4095ULL);
+                if (j.w1_dfd >= 0) need_bounce += len_al + 4096ULL;
+            } else {
+                const size_t sz[4] = {w1_b_, w1s_b_, w2_b_, w2s_b_};
+                const uint64_t of[4] = {j.w1_off, j.w1s_off, j.w2_off, j.w2s_off};
+                const int df[4] = {j.w1_dfd, j.w1s_dfd, j.w2_dfd, j.w2s_dfd};
+                for (int p = 0; p < 4; ++p) {
+                    const size_t head = (size_t)(of[p] & 4095ULL);
+                    const size_t len_al = ((head + sz[p] + 4095ULL) & ~4095ULL);
+                    if (df[p] >= 0) need_bounce += len_al + 4096ULL;
+                }
+            }
+        }
+        if (need_bounce > bounce_.size()) bounce_.reset(need_bounce, 4096);
+
+        batch_.tasks.reserve(jobs.size() * 4);
+        items_.reserve(jobs.size() * 4);
+        for (size_t ji = 0; ji < jobs.size(); ++ji) {
+            const auto& j = jobs[ji];
+            if (j.padded_pieces) {
+                // Zero-copy padded O_DIRECT: DMA straight from NVMe into 4KB-aligned pinned piece slots (0 bounce, 0 memcpy)!
+                push_part(ji, j.w1_dfd, j.w1_fd, j.w1_off, j.dst + j.piece_off[0], j.piece_cap[0], w1_b_, true);
+                push_part(ji, j.w1s_dfd, j.w1s_fd, j.w1s_off, j.dst + j.piece_off[1], j.piece_cap[1], w1s_b_, true);
+                push_part(ji, j.w2_dfd, j.w2_fd, j.w2_off, j.dst + j.piece_off[2], j.piece_cap[2], w2_b_, true);
+                push_part(ji, j.w2s_dfd, j.w2s_fd, j.w2s_off, j.dst + j.piece_off[3], j.piece_cap[3], w2s_b_, true);
+            } else if (j.contiguous) {
+                push_part(ji, j.w1_dfd, j.w1_fd, j.w1_off, j.dst, j.dst_cap, total_b_);
+            } else {
+                // Pass exact piece size as dst_room: when off%4096==0 and size%4096==0 and dst%4096==0,
+                // O_DIRECT DMAs straight into pinned dst with 0 bounce and 0 overwrite of adjacent pieces!
+                push_part(ji, j.w1_dfd, j.w1_fd, j.w1_off, j.dst, w1_b_, w1_b_);
+                push_part(ji, j.w1s_dfd, j.w1s_fd, j.w1s_off, j.dst + w1_b_, w1s_b_, w1s_b_);
+                push_part(ji, j.w2_dfd, j.w2_fd, j.w2_off, j.dst + w1_b_ + w1s_b_, w2_b_, w2_b_);
+                push_part(ji, j.w2s_dfd, j.w2s_fd, j.w2s_off, j.dst + w1_b_ + w1s_b_ + w2_b_, w2s_b_, w2s_b_);
+            }
+        }
+        return ring_->submit_async(batch_);
+#else
+        (void)jobs;
+        return false;
+#endif
+    }
+
+    void wait_async(const std::function<void(size_t)>& on_expert_ready) {
+#ifdef DSV41_HAVE_LINUX_IO_URING
+        if (!batch_.active) return;
+        std::string err;
+        ring_->wait_async(
+            batch_,
+            [&](size_t ti) {
+                const PendingItem& it = items_[ti];
+                if (it.need_move) {
+                    if (it.dst_final == it.dst_read) {
+                        std::memmove(it.dst_final, it.dst_read + it.head, it.bytes);
+                    } else {
+                        std::memcpy(it.dst_final, it.dst_read + it.head, it.bytes);
+                    }
+                }
+                if (rem_parts_[it.job_idx] > 0 && --rem_parts_[it.job_idx] == 0) {
+                    if (on_expert_ready) on_expert_ready(it.job_idx);
+                }
+            },
+            nullptr, err);
+        if (!err.empty()) throw std::runtime_error(err);
+#else
+        (void)on_expert_ready;
+#endif
+    }
+
+private:
+    size_t w1_b_ = 0, w1s_b_ = 0, w2_b_ = 0, w2s_b_ = 0, total_b_ = 0;
+#ifdef DSV41_HAVE_LINUX_IO_URING
+    std::unique_ptr<Dsv41IoUring> ring_;
+    Dsv41IoUring::AsyncBatch batch_;
+    std::vector<PendingItem> items_;
+    std::vector<int> rem_parts_;
+    Dsv41AlignedBuffer bounce_;
+    size_t bounce_used_ = 0;
+#endif
+};
+
+// Compact binary hot-expert profile (.nchp) for instant warm-start VRAM + RAM preloading!
+struct NemoChonkHotProfileHeader {
+    uint32_t magic = 0x5048434Eu; // "NCHP"
+    uint32_t version = 1;
+    uint32_t dim = 0;
+    uint32_t num_experts = 0;
+    int32_t bb = 0;
+    int32_t be = 0;
+    uint32_t count = 0;
+    uint32_t reserved = 0;
+};
+
+struct NemoChonkHotProfileEntry {
+    uint64_t key = 0; // (uint64_t(layer_tag) << 32) | uint32_t(expert_id)
+    uint32_t freq = 0;
+    uint32_t pad = 0;
+};
+
+inline std::string nemochonk_hot_profile_stage_path(const std::string& base_path, int bb, int be,
+                                                    int ep_rk = 0, int ep_sz = 1) {
+    std::string s = base_path + ".b" + std::to_string(bb) + "-" + std::to_string(be);
+    if (ep_sz > 1) s += ".r" + std::to_string(ep_rk);
+    return s;
+}
+
+inline bool nemochonk_save_hot_profile(const std::string& path, uint32_t dim, uint32_t num_experts,
+                                       int bb, int be, const std::unordered_map<uint64_t, uint32_t>& freq_map) {
+    if (path.empty() || freq_map.empty()) return false;
+    std::vector<NemoChonkHotProfileEntry> entries;
+    entries.reserve(freq_map.size());
+    for (const auto& kv : freq_map) {
+        if (kv.second > 0) entries.push_back({kv.first, kv.second, 0});
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+        return (a.freq != b.freq) ? (a.freq > b.freq) : (a.key < b.key);
+    });
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    NemoChonkHotProfileHeader hdr;
+    hdr.dim = dim;
+    hdr.num_experts = num_experts;
+    hdr.bb = bb;
+    hdr.be = be;
+    hdr.count = (uint32_t)entries.size();
+    bool ok = (std::fwrite(&hdr, sizeof(hdr), 1, f) == 1) &&
+              (entries.empty() || std::fwrite(entries.data(), sizeof(NemoChonkHotProfileEntry), entries.size(), f) == entries.size());
+    std::fclose(f);
+    if (!ok) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return std::rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+inline std::vector<NemoChonkHotProfileEntry> nemochonk_load_hot_profile(const std::string& path,
+                                                                        uint32_t dim, uint32_t num_experts,
+                                                                        int bb, int be) {
+    std::vector<NemoChonkHotProfileEntry> out;
+    if (path.empty()) return out;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return out;
+    NemoChonkHotProfileHeader hdr{};
+    if (std::fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != 0x5048434Eu || hdr.version != 1 ||
+        hdr.dim != dim || hdr.num_experts != num_experts || hdr.bb != bb || hdr.be != be ||
+        hdr.count == 0 || hdr.count > 2000000u) {
+        std::fclose(f);
+        return out;
+    }
+    out.resize(hdr.count);
+    if (std::fread(out.data(), sizeof(NemoChonkHotProfileEntry), hdr.count, f) != hdr.count) {
+        out.clear();
+    }
+    std::fclose(f);
+    return out;
+}
+
+} // namespace xe2

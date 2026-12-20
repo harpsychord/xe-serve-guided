@@ -11,6 +11,7 @@
 #include <string>
 #include <thread>
 
+#include <poll.h>
 #include <sys/socket.h>
 
 namespace xe2 {
@@ -41,11 +42,43 @@ class HttpSseHeartbeat {
             const auto sent = ::send(fd_, frame_.data(), size, MSG_NOSIGNAL | MSG_DONTWAIT);
             if (sent == static_cast<ssize_t>(size)) {
                 deadline_ = Clock::now() + interval_;
+            } else if (sent > 0) {
+                // Drain the remaining bytes of the tiny keep-alive frame with a short poll budget so a
+                // momentary socket buffer fill on congested WiFi never tears down a healthy SSE stream.
+                size_t off = static_cast<size_t>(sent);
+                const auto finish_by = Clock::now() + std::chrono::seconds(2);
+                bool ok = true;
+                while (off < size && !stopped_) {
+                    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(finish_by - Clock::now()).count();
+                    if (rem_ms <= 0) { ok = false; break; }
+                    pollfd pfd{fd_, POLLOUT, 0};
+                    const int pr = ::poll(&pfd, 1, static_cast<int>(std::min<long long>(rem_ms, 200)));
+                    if (pr < 0) {
+                        if (errno == EINTR) continue;
+                        ok = false;
+                        break;
+                    }
+                    if (pr == 0) continue;
+                    const auto more = ::send(fd_, frame_.data() + off, size - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+                    if (more > 0) {
+                        off += static_cast<size_t>(more);
+                    } else if (more < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                        continue;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok && off == size) {
+                    deadline_ = Clock::now() + interval_;
+                } else {
+                    ::shutdown(fd_, SHUT_RDWR);
+                    return;
+                }
             } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
                 // Backpressure on the socket must not stall the timer or the HTTP worker.
                 deadline_ = Clock::now() + std::min(interval_, std::chrono::milliseconds(250));
             } else {
-                // A partial frame cannot be followed by application data safely.
                 ::shutdown(fd_, SHUT_RDWR);
                 return;
             }

@@ -1,38 +1,64 @@
+# syntax=docker/dockerfile:1.7
 # Official xe-serve container for Intel Arc Battlemage (Xe2 / BMG G21 & G31) GPUs.
 # Multi-stage build: compiles native C++20 binary + prepares Xe2 AOT & SPIR-V kernels,
 # then ships a minimal Level Zero runtime image (no Python, no PyTorch, no compiler).
 
-FROM ubuntu:26.04 AS builder
+FROM ubuntu:26.04 AS base
 
 ARG DEBIAN_FRONTEND=noninteractive
+
+# Keep downloaded packages in the BuildKit cache instead of clearing them on install.
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+    && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+
+FROM base AS builder
+RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=xe-serve-resolute-lists,target=/var/lib/apt/lists,sharing=locked \
+    apt-get --error-on=any -o Acquire::Retries=3 update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ccache \
+        cmake \
+        libssl-dev \
+        libze-dev \
+        lld \
+        ninja-build
+
+ENV CCACHE_DIR=/ccache \
+    CCACHE_MAXSIZE=4G \
+    CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
+
+WORKDIR /src
+RUN --mount=type=cache,target=/ccache \
+    --mount=type=bind,source=CMakeLists.txt,target=/src/CMakeLists.txt \
+    --mount=type=bind,source=src,target=/src/src \
+    --mount=type=bind,source=third_party,target=/src/third_party \
+    --mount=type=bind,source=tests,target=/src/tests \
+    --mount=type=bind,source=tools,target=/src/tools \
+    cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /build --target xe-serve --parallel "$(nproc)" \
+    && ccache -s
+COPY --link LICENSE NOTICE ./
+
+FROM base AS kernels
+RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=xe-serve-resolute-lists,target=/var/lib/apt/lists,sharing=locked \
+    apt-get --error-on=any -o Acquire::Retries=3 update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        intel-ocloc \
+        libigc2 \
+        libigdfcl2 \
+        python3
+
 ARG XE_SERVE_VERSION=""
 ARG KERNEL_PACK_VERSION=""
 ARG KERNELS_SHA256=""
 ARG BUILD_KERNELS="auto"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential \
-        ca-certificates \
-        cmake \
-        curl \
-        intel-ocloc \
-        libigc2 \
-        libigdfcl2 \
-        libze-dev \
-        libze1 \
-        python3 \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /src
-COPY CMakeLists.txt install.sh LICENSE NOTICE README.md ./
-COPY src ./src
-COPY third_party ./third_party
-COPY kernels ./kernels
-COPY tests ./tests
-COPY tools ./tools
-
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build build -j"$(nproc)"
+COPY kernels/*.cl kernels/*.h kernels/build_all.sh ./kernels/
 
 RUN set -eux; \
     used_pack=0; \
@@ -50,11 +76,53 @@ RUN set -eux; \
         bash kernels/build_all.sh; \
     fi; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
-    test "${count}" -ge 87
+    test "${count}" -ge 114
 
-FROM ubuntu:26.04 AS runtime
+FROM base AS runtime-deps
+# Ubuntu 26.04 apt ships compute-runtime 26.05.37020.3, which only exposes 30.3 GiB
+# on 32 GB Arc Pro B70 cards. Pin compute-runtime 26.44.40734.8 + Level Zero v1.37.0
+# (and matching IGC core + gmmlib) to recover +0.95 GiB (31.25 GiB usable).
+ARG INTEL_CR_VERSION="26.44.40734.8"
+ARG INTEL_CR_GMMLIB_VERSION="22.10.2"
+ARG INTEL_IGC_VERSION="2.43.9"
+ARG INTEL_IGC_BUILD="23453"
+ARG LEVEL_ZERO_VERSION="1.37.0"
+RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=xe-serve-resolute-lists,target=/var/lib/apt/lists,sharing=locked \
+    apt-get --error-on=any -o Acquire::Retries=3 update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        libwebp7 \
+        libzstd1 \
+        zlib1g \
+    && mkdir -p /tmp/intel-runtime \
+    && curl -fsSL --retry 3 -o "/tmp/intel-runtime/intel-igc-core-2_${INTEL_IGC_VERSION}+${INTEL_IGC_BUILD}_amd64.deb" \
+        "https://github.com/intel/intel-graphics-compiler/releases/download/v${INTEL_IGC_VERSION}/intel-igc-core-2_${INTEL_IGC_VERSION}%2B${INTEL_IGC_BUILD}_amd64.deb" \
+    && curl -fsSL --retry 3 -o "/tmp/intel-runtime/libigdgmm12_${INTEL_CR_GMMLIB_VERSION}_amd64.deb" \
+        "https://github.com/intel/compute-runtime/releases/download/${INTEL_CR_VERSION}/libigdgmm12_${INTEL_CR_GMMLIB_VERSION}_amd64.deb" \
+    && curl -fsSL --retry 3 -o "/tmp/intel-runtime/libze-intel-gpu1_${INTEL_CR_VERSION}-0_amd64.deb" \
+        "https://github.com/intel/compute-runtime/releases/download/${INTEL_CR_VERSION}/libze-intel-gpu1_${INTEL_CR_VERSION}-0_amd64.deb" \
+    && curl -fsSL --retry 3 -o "/tmp/intel-runtime/libze1_${LEVEL_ZERO_VERSION}+u24.04_amd64.deb" \
+        "https://github.com/oneapi-src/level-zero/releases/download/v${LEVEL_ZERO_VERSION}/libze1_${LEVEL_ZERO_VERSION}%2Bu24.04_amd64.deb" \
+    && printf '%s\n' \
+        "552916f771d8ec69a04e88f7c5a760f29c9cb2302dbf721ebde2144eae94817f  /tmp/intel-runtime/intel-igc-core-2_${INTEL_IGC_VERSION}+${INTEL_IGC_BUILD}_amd64.deb" \
+        "053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d  /tmp/intel-runtime/libigdgmm12_${INTEL_CR_GMMLIB_VERSION}_amd64.deb" \
+        "9e0a335ffeee6d38974b275d074ef2a95c48ddddbd507af810418857278e8142  /tmp/intel-runtime/libze-intel-gpu1_${INTEL_CR_VERSION}-0_amd64.deb" \
+        "e32b60a15a1947dd1aa1bc30fbe2c8892ebe8ef7143effbd27d7b2f6cfe46420  /tmp/intel-runtime/libze1_${LEVEL_ZERO_VERSION}+u24.04_amd64.deb" \
+        | sha256sum -c - \
+    && dpkg -i /tmp/intel-runtime/*.deb \
+    && dpkg --audit \
+    && ldconfig \
+    && rm -rf /tmp/intel-runtime
 
-ARG DEBIAN_FRONTEND=noninteractive
+FROM runtime-deps AS runtime
+WORKDIR /opt/xe-serve
+COPY --link --from=builder /build/xe-serve /opt/xe-serve/build/xe-serve
+COPY --link --from=kernels /src/kernels/*.bin /src/kernels/*.spv /opt/xe-serve/kernels/
+COPY --from=builder /src/LICENSE /src/NOTICE /opt/xe-serve/
+RUN ln -sf /opt/xe-serve/build/xe-serve /usr/local/bin/xe-serve
+
 ARG XE_SERVE_VERSION="dev"
 
 LABEL org.opencontainers.image.title="xe-serve" \
@@ -63,19 +131,6 @@ LABEL org.opencontainers.image.title="xe-serve" \
       org.opencontainers.image.source="https://github.com/SergiioB/xe-serve" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${XE_SERVE_VERSION}"
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        libigc2 \
-        libze-intel-gpu1 \
-        libze1 \
-    && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /opt/xe-serve
-COPY --from=builder /src/build/xe-serve /opt/xe-serve/build/xe-serve
-COPY --from=builder /src/kernels/*.bin /src/kernels/*.spv /opt/xe-serve/kernels/
-COPY --from=builder /src/LICENSE /src/NOTICE /opt/xe-serve/
-RUN ln -sf /opt/xe-serve/build/xe-serve /usr/local/bin/xe-serve
 
 EXPOSE 8000
 ENTRYPOINT ["/usr/local/bin/xe-serve"]

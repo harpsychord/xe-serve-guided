@@ -81,7 +81,8 @@ inline int run_cli_repl(const HttpServerConfig& cfg, const Tokenizer& tok, const
         const PromptReasoning prompt_reasoning = tok.prompt_reasoning(cfg.model_family, request.prompt_ids);
         std::string budget_err;
         if (!request_thinking_budget(tok, cfg.model_family, prompt_reasoning, cfg.default_thinking_token_budget,
-                                     cfg.thinking_budget_enforced, request.thinking_budget, budget_err)) {
+                                     cfg.thinking_budget_enforced, request.thinking_budget, budget_err, -1,
+                                     cfg.default_thinking_budget_message)) {
             out << "--thinking-token-budget: " << budget_err << '\n';
             history.pop_back();
             continue;

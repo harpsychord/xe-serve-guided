@@ -55,6 +55,11 @@ inline constexpr bool exl3_valid_bits2(int bits2) noexcept {
            bits2 == 8 || bits2 == 10 || bits2 == 12 || bits2 == 14 || bits2 == 16;
 }
 
+// Extended bitrate predicate including 1.5 bpw (bits2 = 3, used by DeepSeek-V4.1-Flash 1.68bpw EXL3).
+inline constexpr bool exl3_valid_bits2_with_b3(int bits2) noexcept {
+    return bits2 == 3 || exl3_valid_bits2(bits2);
+}
+
 inline constexpr int exl3_bits2_index(int bits2) noexcept {
     switch (bits2) {
         case 4:  return 0;
@@ -102,6 +107,10 @@ inline constexpr size_t exl3_supertile_words(int K, int N, int bits2) noexcept {
     return static_cast<size_t>(K / 128) * static_cast<size_t>(2 * bits2) * static_cast<size_t>(N);
 }
 
+inline constexpr size_t exl3_weight_bytes(int K, int N, int bits2) noexcept {
+    return sizeof(uint32_t) * exl3_supertile_words(K, N, bits2) + sizeof(uint16_t) * (size_t(K) + N);
+}
+
 // =========================================================================
 // --exl3-prefill-dtype Policy (auto | int8 | fp16)
 // =========================================================================
@@ -110,7 +119,8 @@ enum class Exl3PrefillDtype {
     Auto = 0, // Routed MoE & Gemma-4: exact FP16 DPAS (Gemma-4 uses exact FP16 L2-strip at M >= 1536).
               // Dense EXL3 on Qwen3 hybrid & Llama (exl3_dense_prefill_plan.hpp): INT8 L2-strip prefill for bits2 <= 10, exact FP16 above.
     Int8 = 1, // Zero-Bias INT8 (W8 x g128 A8) for all bits2 <= 10 (K <= 5); exact FP16 for bits2 >= 12 and lm_head
-    Fp16 = 2  // Exact FP16 DPAS everywhere
+    Fp16 = 2, // Exact FP16 DPAS everywhere
+    Int4 = 3  // Opt-in 734 TOPS INT4xINT4 DPAS (K=64) L2-strip for dense projections bits2 <= 10 (falls back to Int8/Fp16 elsewhere)
 };
 
 inline const char* exl3_prefill_dtype_name(Exl3PrefillDtype d) noexcept {
@@ -118,6 +128,7 @@ inline const char* exl3_prefill_dtype_name(Exl3PrefillDtype d) noexcept {
         case Exl3PrefillDtype::Auto: return "auto";
         case Exl3PrefillDtype::Int8: return "int8";
         case Exl3PrefillDtype::Fp16: return "fp16";
+        case Exl3PrefillDtype::Int4: return "int4";
     }
     return "auto";
 }
@@ -127,9 +138,10 @@ inline Exl3PrefillDtype parse_exl3_prefill_dtype(const char* raw) {
         return Exl3PrefillDtype::Auto;
     }
     if (std::strcmp(raw, "int8") == 0) return Exl3PrefillDtype::Int8;
+    if (std::strcmp(raw, "int4") == 0) return Exl3PrefillDtype::Int4;
     if (std::strcmp(raw, "fp16") == 0) return Exl3PrefillDtype::Fp16;
     throw std::runtime_error(
-        "Fail-closed: --exl3-prefill-dtype / XE_EXL3_PREFILL_DTYPE must be auto, int8, or fp16 (got '" +
+        "Fail-closed: --exl3-prefill-dtype / XE_EXL3_PREFILL_DTYPE must be auto, int8, int4, or fp16 (got '" +
         std::string(raw) + "')");
 }
 
@@ -144,6 +156,7 @@ inline constexpr bool exl3_prefill_uses_int8(Exl3PrefillDtype policy, int bits2,
         case Exl3PrefillDtype::Auto:
             return false;
         case Exl3PrefillDtype::Int8:
+        case Exl3PrefillDtype::Int4:
             return bits2 <= 10;
     }
     return false;
@@ -280,6 +293,29 @@ struct Q4Exl3Part {
     void* suh = nullptr;      // [K] fp16 (device)
     void* svh = nullptr;      // [N] fp16 (device)
 };
+
+template<class Parts>
+inline size_t exl3_parts_bytes(const Parts& parts) {
+    size_t bytes = 0;
+    for (const auto& part : parts) {
+        const Q4Exl3Part& p = [&]() -> const Q4Exl3Part& {
+            if constexpr (requires { part.base; }) return part.base;
+            else return part;
+        }();
+        bytes += exl3_weight_bytes(p.K, p.N, p.bits2);
+    }
+    return bytes;
+}
+
+// XeBit packed codes, group offsets, row scales and optional bias correction.
+template<class Linear>
+inline size_t packed_linear_bytes(const Linear& lin) {
+    if (!lin.exl3_parts.empty()) return exl3_parts_bytes(lin.exl3_parts);
+    int bits = 4;
+    if constexpr (requires { lin.bits; }) bits = lin.bits;
+    return size_t(lin.N) * (size_t(lin.K) * bits / 8 + (lin.u_pack ? lin.K / 32 : 0)
+                            + (lin.d_row ? 4 : 0) + (lin.bias_corr ? 4 : 0));
+}
 
 // =========================================================================
 // Fast Streaming Fail-Closed Parser for EXL3 quantization_config.json
@@ -669,7 +705,7 @@ inline void exl3_pack_supertile_block(const uint16_t* raw_u16, int K, int N, int
 inline void exl3_pack_supertile_slice_into(const uint16_t* raw_u16, int full_K, int full_N, int bits2,
                                            int k_start, int k_len, int n_start, int n_len,
                                            uint32_t* w_pack, int num_threads = 1) {
-    if (!exl3_valid_bits2(bits2)) {
+    if (!exl3_valid_bits2_with_b3(bits2)) {
         throw std::runtime_error("Fail-closed: exl3_pack_supertile_slice unsupported bits2=" + std::to_string(bits2));
     }
     if (full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 15) != 0) {
@@ -707,7 +743,7 @@ inline void exl3_pack_supertile_slice_into(const uint16_t* raw_u16, int full_K, 
 inline void exl3_pack_supertile_slice(const uint16_t* raw_u16, int full_K, int full_N, int bits2,
                                       int k_start, int k_len, int n_start, int n_len,
                                       std::vector<uint32_t>& w_pack, int num_threads = 0) {
-    if (!exl3_valid_bits2(bits2) || full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 15) != 0 ||
+    if (!exl3_valid_bits2_with_b3(bits2) || full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 15) != 0 ||
         k_start < 0 || k_len <= 0 || (k_start & 127) != 0 || (k_len & 127) != 0 || k_start + k_len > full_K ||
         n_start < 0 || n_len <= 0 || (n_start & 15) != 0 || (n_len & 15) != 0 || n_start + n_len > full_N) {
         exl3_pack_supertile_slice_into(raw_u16, full_K, full_N, bits2, k_start, k_len, n_start, n_len, nullptr, 1);
@@ -837,7 +873,7 @@ inline void exl3_decode_tile16_fast(const uint16_t* tile, int nwords,
 // Decodes raw HF EXL3 trellis [K/16, N/16, 8*bits2] uint16 -> exact FP32 T[K, N] (pre-H128).
 inline void exl3_decode_raw_trellis_to_T(const uint16_t* raw_u16, int K, int N, int bits2,
                                          std::vector<float>& T_kn) {
-    if (!exl3_valid_bits2(bits2) || K <= 0 || (K & 15) != 0 || N <= 0 || (N & 15) != 0) {
+    if (!exl3_valid_bits2_with_b3(bits2) || K <= 0 || (K & 15) != 0 || N <= 0 || (N & 15) != 0) {
         throw std::runtime_error("Fail-closed: exl3_decode_raw_trellis_to_T invalid geometry/bits2");
     }
     const auto& lut  = exl3_mul1_lut();
@@ -1062,6 +1098,111 @@ inline std::vector<uint16_t> exl3_unpack_matrix_bf16(const uint16_t* raw_u16,
         }
     }
     return out;
+}
+
+// Fast multi-threaded cache-tiled EXL3 mul1 -> [out_N, out_K] BF16 unpacker with optional
+// 128-padded source cropping (e.g., Vision ViT linear_fc1/fc2 padded 4304 -> 4352).
+// Computes W(in, out) = diag(suh) * H128 * T * H128 * diag(svh) and writes transposed
+// [out_N, out_K] BF16 (RTNE) into out_bf16 using only ~64 KiB scratch per worker thread.
+inline void exl3_unpack_matrix_bf16_crop(const uint16_t* raw_u16,
+                                         const float* suh,
+                                         const float* svh,
+                                         int full_K, int full_N,
+                                         int out_K, int out_N,
+                                         int bits2,
+                                         uint16_t* out_bf16,
+                                         int num_threads = 0) {
+    if (!exl3_valid_bits2(bits2) ||
+        full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 127) != 0 ||
+        out_K <= 0 || out_K > full_K || out_N <= 0 || out_N > full_N) {
+        throw std::runtime_error("Fail-closed: exl3_unpack_matrix_bf16_crop invalid geometry/bits2 (full=" +
+                                 std::to_string(full_K) + "x" + std::to_string(full_N) +
+                                 ", out=" + std::to_string(out_K) + "x" + std::to_string(out_N) +
+                                 ", bits2=" + std::to_string(bits2) + ")");
+    }
+    if (!raw_u16 || !suh || !svh || !out_bf16) {
+        throw std::runtime_error("Fail-closed: exl3_unpack_matrix_bf16_crop null pointer");
+    }
+    const auto& lut  = exl3_mul1_lut();
+    const auto  win  = exl3_make_bit_windows(bits2);
+    const int n_kblk = (out_K + 127) / 128;
+    const int n_nblk = (out_N + 127) / 128;
+    const int full_tn = full_N / 16;
+    const int nw16   = 8 * bits2;
+    const int nwords = 4 * bits2;
+
+    auto run_nblks = [&](int nb0, int nb1) {
+        alignas(64) float tile128[128 * 128];
+        for (int nb = nb0; nb < nb1; ++nb) {
+            const int n0 = nb * 128;
+            const int n_lim = std::min(128, out_N - n0);
+            const float* sv_blk = svh + n0;
+            for (int kb = 0; kb < n_kblk; ++kb) {
+                const int k0 = kb * 128;
+                const int k_lim = std::min(128, out_K - k0);
+                const float* su_blk = suh + k0;
+
+                for (int kt = 0; kt < 8; ++kt) {
+                    const size_t tr_row = static_cast<size_t>(kb * 8 + kt) * static_cast<size_t>(full_tn) +
+                                          static_cast<size_t>(nb * 8);
+                    for (int nt = 0; nt < 8; ++nt) {
+                        const uint16_t* tsrc = raw_u16 + (tr_row + static_cast<size_t>(nt)) * static_cast<size_t>(nw16);
+                        exl3_decode_tile16_fast(tsrc, nwords, win, lut,
+                                                tile128 + static_cast<size_t>(kt * 16) * 128u + static_cast<size_t>(nt * 16),
+                                                128u);
+                    }
+                }
+
+                // Left H128 along K
+                for (int len = 1; len < 128; len <<= 1) {
+                    for (int i = 0; i < 128; i += 2 * len) {
+                        for (int j = 0; j < len; ++j) {
+                            float* r0 = tile128 + static_cast<size_t>(i + j) * 128u;
+                            float* r1 = tile128 + static_cast<size_t>(i + j + len) * 128u;
+                            for (int c = 0; c < 128; ++c) {
+                                const float a = r0[c];
+                                const float b = r1[c];
+                                r0[c] = a + b;
+                                r1[c] = a - b;
+                            }
+                        }
+                    }
+                }
+
+                // Apply 1/sqrt(128), then suh[k] (matching exl3_unpack_matrix_bf16 bit-for-bit),
+                // Right H128 along N, svh[n], transpose -> out_bf16[out_N, out_K]
+                const float inv_s128 = 1.0f / std::sqrt(128.0f);
+                for (int k = 0; k < k_lim; ++k) {
+                    float* row = tile128 + static_cast<size_t>(k) * 128u;
+                    const float su = su_blk[k];
+                    for (int c = 0; c < 128; ++c) row[c] = (row[c] * inv_s128) * su;
+                    exl3_fwht_inplace(row, 128);
+                    const size_t k_col = static_cast<size_t>(k0 + k);
+                    for (int c = 0; c < n_lim; ++c) {
+                        out_bf16[static_cast<size_t>(n0 + c) * static_cast<size_t>(out_K) + k_col] =
+                            exl3_f32_to_bf16_rtne(row[c] * sv_blk[c]);
+                    }
+                }
+            }
+        }
+    };
+
+    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    int nt = (num_threads > 0) ? num_threads : std::max(1, std::min(16, hw > 0 ? hw : 4));
+    nt = std::max(1, std::min(nt, n_nblk));
+    if (nt <= 1 || static_cast<size_t>(out_K) * static_cast<size_t>(out_N) < (1ULL << 18)) {
+        run_nblks(0, n_nblk);
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(nt - 1));
+    for (int t = 1; t < nt; ++t) {
+        const int nb0 = (t * n_nblk) / nt;
+        const int nb1 = ((t + 1) * n_nblk) / nt;
+        workers.emplace_back([=]() { run_nblks(nb0, nb1); });
+    }
+    run_nblks(0, n_nblk / nt);
+    for (auto& w : workers) w.join();
 }
 
 // =========================================================================

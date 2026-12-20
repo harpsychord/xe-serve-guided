@@ -12,9 +12,7 @@ inline float bf16_to_f32(ushort b) {
     return as_float(((uint)b) << 16);
 }
 inline ushort f32_to_bf16(float f) {
-    uint u = as_uint(f);
-    uint lsb = (u >> 16) & 1u;
-    return (ushort)((u + 0x7FFFu + lsb) >> 16);
+    return intel_convert_bfloat16_as_ushort(f);
 }
 inline float dot8(float8 a, float8 b) {
     float8 p = a * b;
@@ -1393,49 +1391,4 @@ kernel void qwen3_attn_gate_mul_fwht128_actq(
         intel_sub_group_block_write_uc8(row_out + (blk << 7), vload8(0, o));
     }
     #undef Q3_AGM_FUSED_BLK
-}
-
-// 9. Stage-2 Argmax returning BOTH winning local token ID and winning FP32 logit value
-//    (enables exact O(tp_size) host merge across TP-vocab-sharded lm_head ranks).
-//    Grid: (M, 1, 1), Local: (256, 1, 1)
-__attribute__((intel_reqd_sub_group_size(16)))
-kernel void qwen3_argmax_stage2_val(
-    global const float* restrict wg_max_val,
-    global const int*   restrict wg_max_idx,
-    global int*         restrict out_tok,
-    global float*       restrict out_val,
-    const int num_wg
-) {
-    const int m   = (int)get_group_id(0);
-    const int lid = (int)get_local_id(0);
-    local float s_val[256];
-    local int   s_idx[256];
-
-    global const float* vp = wg_max_val + (long)m * num_wg;
-    global const int*   ip = wg_max_idx + (long)m * num_wg;
-
-    float bv = -INFINITY;
-    int   bi = 0x7FFFFFFF;
-    for (int i = lid; i < num_wg; i += 256) {
-        const float v = vp[i];
-        const int idx = ip[i];
-        if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
-    }
-    s_val[lid] = bv;
-    s_idx[lid] = bi;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (int stride = 128; stride > 0; stride >>= 1) {
-        if (lid < stride) {
-            if (s_val[lid + stride] > s_val[lid] ||
-                (s_val[lid + stride] == s_val[lid] && s_idx[lid + stride] < s_idx[lid])) {
-                s_val[lid] = s_val[lid + stride];
-                s_idx[lid] = s_idx[lid + stride];
-            }
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    if (lid == 0) {
-        out_tok[m] = (s_idx[0] == 0x7FFFFFFF) ? 0 : s_idx[0];
-        out_val[m] = s_val[0];
-    }
 }

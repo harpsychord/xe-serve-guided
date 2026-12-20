@@ -136,6 +136,12 @@ int main() {
         try { merge({"exe", "--config", config}); } catch (const std::invalid_argument&) { rejected = true; }
         assert(rejected);
     }
+    // --log-requests is a plain boolean flag: true expands to it, false emits nothing, and the CLI spelling never duplicates it.
+    std::ofstream(config) << R"({"log_requests":true})";
+    assert((merge({"exe", "--config", config}) == std::vector<std::string>{"exe", "--log-requests"}));
+    assert((merge({"exe", "--config", config, "--log-requests"}) == std::vector<std::string>{"exe", "--log-requests"}));
+    std::ofstream(config) << R"({"log_requests":false})";
+    assert((merge({"exe", "--config", config}) == std::vector<std::string>{"exe"}));
     std::ofstream(config) << R"({"dflash_model":"/draft","loop_adapter":"/loop"})";
     assert((merge({"exe", "--config", config}) ==
             std::vector<std::string>{"exe", "--dflash-model", "/draft", "--loop-adapter", "/loop"}));

@@ -18,6 +18,10 @@ struct ChatToolCall {
                                 // (the client's, or the stored response's with previous_response_id);
                                 // parse_message_tool_calls rejects anything else and maps a missing, null or blank
                                 // value to "{}".
+    std::string arguments_raw{};  // a string `arguments` as sent (chat messages, Responses input items), compacted
+                                  // outside strings; only the O11y-1 Flash renderer reads it (its template passes
+                                  // string arguments through as text). Empty for object arguments and for text that
+                                  // is not strict JSON (raw control characters, invalid escapes, duplicate keys).
 };
 
 struct ChatContentPart {
@@ -25,6 +29,7 @@ struct ChatContentPart {
     Kind kind = Kind::Text;
     std::string text;
     int num_image_tokens = 0; // for Kind::Image: (grid_h / 2) * (grid_w / 2)
+    int image_cols = 0;       // for Kind::Image: merged tokens per row (grid_w / 2); NemoChonk emits [IMG_BREAK] per row
 };
 
 struct ChatMessage {
@@ -34,6 +39,7 @@ struct ChatMessage {
     std::string tool_call_id = {};             // tool turns only: correlates with preceding assistant.tool_calls[].id
     std::vector<ChatToolCall> tool_calls = {}; // assistant turns only
     std::vector<ChatContentPart> parts = {};   // optional multimodal content parts (text + image placeholders)
+    std::string name = {};                     // optional tool name (muse_glimmer tool turns)
 };
 
 struct ReasoningDelta {
@@ -74,6 +80,10 @@ inline bool parse_think_effort_str(const std::string& raw, ThinkEffort& out) {
 // Templates, reasoning tags and engines know only these names.
 inline std::string canonical_model_family(const std::string& model_type) {
     if (model_type == "gemma4_text" || model_type == "gemma4_unified" || model_type == "gemma4_unified_text") return "gemma4";
+    if (model_type == "deepseek_v41_text") return "deepseek_v41";
+    if (model_type == "glm5_next_text") return "glm5_next";
+    if (model_type == "mistral5" || model_type == "mistral_large5" || model_type == "nemochonk_text") return "nemochonk";
+    if (model_type == "muse_glimmer" || model_type == "muse_glimmer_text") return "muse_glimmer";
     return model_type;
 }
 
@@ -90,25 +100,96 @@ struct ChatTemplateOptions {
     bool add_generation_prompt = true;
     bool enable_thinking = true;
     ThinkEffort effort = ThinkEffort::High; // only meaningful while enable_thinking is true
-    bool preserve_thinking = true;          // Qwen4: keep the reasoning of every assistant turn
+    bool effort_explicit = false;           // true when request/CLI explicitly set reasoning_effort
+    bool is_medium_effort = false;          // true when explicit reasoning_effort was "medium"
+    int effort_numeric = 0;                 // deepseek_v41: optional integer effort in [1, 100]; 0 uses named effort
+    bool preserve_thinking = true;          // Qwen4 / O11y-1 Flash: keep reasoning of every assistant turn
     std::vector<std::string> tools_json;    // canonical compact JSON strings for each OpenAI tool spec
     std::string tool_choice_mode;           // "", "auto", "none", "required", "function"
     std::string tool_choice_name;           // required when tool_choice_mode == "function"
+    std::string current_date;               // muse_glimmer: optional YYYY-MM-DD for "Current date: ..."
 };
 
+// Muse Glimmer reasoning_effort tiers: low (8), medium (32), high (256), xhigh (512; default).
+inline int muse_glimmer_reasoning_strength(const ChatTemplateOptions& opt) {
+    if (!opt.enable_thinking || opt.effort == ThinkEffort::Off) return 8;
+    if (!opt.effort_explicit) return 512; // default: xhigh
+    if (opt.effort == ThinkEffort::Low) return 8;
+    if (opt.effort == ThinkEffort::High && opt.is_medium_effort) return 32;
+    if (opt.effort == ThinkEffort::High) return 256;
+    return 512;
+}
+
+inline const char* muse_glimmer_reasoning_tier_name(const ChatTemplateOptions& opt) {
+    if (!opt.enable_thinking || opt.effort == ThinkEffort::Off) return "low";
+    if (!opt.effort_explicit) return "xhigh";
+    if (opt.effort == ThinkEffort::Low) return "low";
+    if (opt.effort == ThinkEffort::High && opt.is_medium_effort) return "medium";
+    if (opt.effort == ThinkEffort::High) return "high";
+    return "xhigh";
+}
+
 class Tokenizer {
+    // One piece of a rendered chat prompt. `scaffold` text is template-owned and may contain
+    // control tokens; request text (message content / reasoning) is encoded with special tokens
+    // disabled so chat markup typed by a user can never become a control token.
+    struct ChatSpan {
+        std::string text;
+        bool scaffold = false;
+        int32_t direct_token = -1;
+        int direct_count = 0;
+        bool operator==(const ChatSpan&) const = default;
+    };
+
 public:
+    // Only the rendered prefix can be shared. A new request may change earlier
+    // spans through template options, tool ordering, or reasoning visibility.
+    class ChatEncoding {
+        friend class Tokenizer;
+        const Tokenizer* owner_ = nullptr;
+        std::vector<ChatSpan> spans_;
+        std::vector<size_t> ends_;
+        std::vector<int32_t> ids_;
+    public:
+        bool empty() const { return ids_.empty(); }
+        size_t allocation_bytes() const {
+            size_t bytes = spans_.capacity() * sizeof(ChatSpan) + ends_.capacity() * sizeof(size_t)
+                         + ids_.capacity() * sizeof(int32_t);
+            for (const auto& s : spans_) bytes += s.text.capacity() + 1;
+            return bytes;
+        }
+    };
+    struct ChatReuse {
+        const ChatEncoding* previous = nullptr;
+        ChatEncoding* capture = nullptr;
+        size_t reused_tokens = 0;
+        size_t capture_limit = SIZE_MAX;
+    };
+
     enum class Mode {
         ByteLevelQwen2,
+        ByteLevelGpt2,
         ByteLevelO200k,
+        ByteLevelDeepseek,
         MetaspaceFirst,
         ReplaceSpace,
+        TekkenV15,
     };
 
     bool load(const std::string& model_dir);
     bool is_loaded() const { return loaded_; }
     size_t vocab_size() const { return id_to_token_.size(); }
     Mode mode() const { return mode_; }
+    // grafanalabs/o11y-1-flash chat_template.jinja (revision fa9d1604) that the C++ renderer reproduces.
+    static constexpr const char* kO11yFlashChatTemplateSha256 =
+        "3722d48a6c46eeafef1aeff9295620e5544325adb7d48b72dabedb0ca4f30ee9";
+    bool is_o11y_flash_template() const { return is_o11y_flash_; }
+    // Non-empty when the checkpoint's template carries the O11y-1 Flash markers but has another SHA-256.
+    const std::string& o11y_template_unknown_sha256() const { return o11y_template_unknown_sha256_; }
+    void set_o11y_flash_template(bool v) {
+        is_o11y_flash_ = v;
+        if (v) o11y_template_unknown_sha256_.clear();
+    }
 
     // Message roles a request may carry. Anything else is refused by the HTTP layer before it can
     // reach a template: the role name is spliced into control-token scaffolding.
@@ -119,7 +200,17 @@ public:
     std::vector<int32_t> encode_chat(
         const std::string& model_family,
         const std::vector<ChatMessage>& messages,
-        const ChatTemplateOptions& opt) const;
+        const ChatTemplateOptions& opt, ChatReuse* reuse = nullptr) const;
+    // Encodes `messages` once and also computes the exact token prefix length of the leading
+    // `prefix_msg_count` messages (when `prefix_msg_count > 0 && prefix_msg_count < messages.size()`)
+    // without re-tokenizing shared spans. Sets `*out_prefix_tokens = 0` when the prefix template does
+    // not match an exact token prefix of the full rendered chat.
+    std::vector<int32_t> encode_chat_with_prefix(
+        const std::string& model_family,
+        const std::vector<ChatMessage>& messages,
+        const ChatTemplateOptions& opt,
+        size_t prefix_msg_count,
+        int* out_prefix_tokens, ChatReuse* reuse = nullptr) const;
     // Legacy convenience overload: thinking on at the default (high) effort, or off.
     std::vector<int32_t> encode_chat(
         const std::string& model_family,
@@ -167,6 +258,7 @@ public:
             : tok_(tok), skip_special_(skip_special), strip_initial_space_(strip_initial_space) {}
         std::string push(int32_t id);
         std::string finish();
+        size_t buffered_bytes() const { return pending_bytes_.size(); }
     private:
         const Tokenizer& tok_;
         bool skip_special_ = true;
@@ -187,13 +279,17 @@ public:
         void set_tool_call_token(int32_t id) { tool_call_id_ = id; }
         ReasoningDelta push(int32_t id, const std::string& decoded_piece);
         ReasoningDelta finish();
+        size_t buffered_bytes() const { return hold_.size(); }
     private:
         ReasoningDelta push_gemma4(int32_t id, const std::string& decoded_piece);
+        ReasoningDelta push_muse_glimmer(int32_t id, const std::string& decoded_piece);
+        enum class MuseState { Header, BodySelf, BodyContent };
         std::string family_;
         bool in_thinking_ = false;
         bool seen_end_ = false;
         bool trim_nl_after_end_ = false;
         bool hold_block_ = false; // prompt closed reasoning: emit a model-opened block only once it closes
+        MuseState muse_state_ = MuseState::Header;
         int32_t tool_call_id_ = -1;
         bool ended_by_tool_call_ = false;
         std::string hold_;
@@ -210,29 +306,32 @@ private:
         bool rstrip = false;
     };
 
+    struct MergeEntry {
+        uint32_t rank = 0;
+        int32_t merged_id = -1;
+    };
+    struct BpeWorkspace;
+
     bool loaded_ = false;
     Mode mode_ = Mode::ByteLevelQwen2;
     bool byte_fallback_ = false;
     bool strip_leading_space_ = false;
     bool gemma4_native_thinking_ = false;
+    bool can_split_before_metaspace_ = false;
+    bool is_o11y_flash_ = false;
+    std::string o11y_template_unknown_sha256_;
     int32_t bos_id_ = -1;
 
     std::vector<std::string> id_to_token_;
     std::unordered_map<std::string, int32_t> vocab_;
-    std::unordered_map<uint64_t, uint32_t> merges_; // (id_a << 32) | id_b -> rank
+    std::unordered_map<uint64_t, MergeEntry> merges_; // (id_a << 32) | id_b -> {rank, merged_id}
+    std::array<int32_t, 128> ascii_char_id_{};
+    std::array<int32_t, 256> byte_level_id_{};
+    std::array<int32_t, 256> byte_fallback_id_{};
     std::unordered_set<int32_t> special_ids_;
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<size_t>, 256> added_by_first_byte_;
 
-    // One piece of a rendered chat prompt. `scaffold` text is template-owned and may contain
-    // control tokens; request text (message content / reasoning) is encoded with special tokens
-    // disabled so chat markup typed by a user can never become a control token.
-    struct ChatSpan {
-        std::string text;
-        bool scaffold = false;
-        int32_t direct_token = -1;
-        int direct_count = 0;
-    };
     // Renders the template, then fails closed (std::invalid_argument) when a message carries image
     // parts the template did not render: every image must become exactly one <|image_pad|> run.
     void build_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
@@ -246,9 +345,70 @@ private:
     std::array<std::string, 256> byte_to_utf8_;
     std::unordered_map<uint32_t, uint8_t> cp_to_byte_;
 
+    // Tekken v15 (tiktoken rank-based BPE) tables
+    int32_t tekken_num_special_ = 0;
+    std::unordered_map<std::string, uint32_t> tekken_rank_;
+    std::array<int32_t, 256> tekken_byte_id_{};
+    std::string tekken_default_effort_;
+    std::vector<std::string> tekken_effort_values_;
+    bool tekken_has_model_settings_ = false;
+
+    bool load_tekken(const std::string& path);
     void init_byte_level_tables();
-    void bpe_encode_piece(const std::string& piece, std::vector<int32_t>& out) const;
-    void encode_segment_bytelevel(const std::string& seg, std::vector<int32_t>& out) const;
-    void encode_segment_metaspace(const std::string& seg, bool prepend_space, std::vector<int32_t>& out) const;
+    void run_bpe_nodes(BpeWorkspace& ws, std::vector<int32_t>& out) const;
+    void bpe_encode_piece(std::string_view piece, BpeWorkspace& ws, std::vector<int32_t>& out) const;
+    void bpe_encode_bytelevel_piece(std::string_view raw_piece, BpeWorkspace& ws, std::vector<int32_t>& out) const;
+    void bpe_encode_tekken_piece(std::string_view raw_piece, BpeWorkspace& ws, std::vector<int32_t>& out) const;
+    void encode_segment_bytelevel(std::string_view seg, BpeWorkspace& ws, std::vector<int32_t>& out) const;
+    void encode_segment_tekken(std::string_view seg, BpeWorkspace& ws, std::vector<int32_t>& out) const;
+    void encode_segment_metaspace(std::string_view seg, bool prepend_space, BpeWorkspace& ws, std::vector<int32_t>& out) const;
+    // `scaffold_mask` (allow_special only): one byte per byte of `text`; an added token is matched only where every
+    // byte it covers is non-zero, so request text inside a joined chat prompt never becomes a control token.
+    void encode_into(std::string_view text, bool add_bos, bool allow_special, BpeWorkspace& ws, std::vector<int32_t>& out,
+                     const std::vector<uint8_t>* scaffold_mask = nullptr) const;
+    // Encodes the spans as one text (the way Hugging Face tokenizes a rendered template), added tokens matched only
+    // inside scaffold spans. Used by templates whose span edges are not pre-tokenizer boundaries (deepseek_v41).
+    void encode_spans_joined(const std::vector<ChatSpan>& spans, BpeWorkspace& ws, std::vector<int32_t>& out) const;
     std::string decode_token_bytes(int32_t id, bool skip_special) const;
 };
+
+namespace xe2 {
+
+struct MuseAtemToolCall {
+    int index = 0;
+    std::string name;
+    std::string arguments_json;
+};
+
+struct MuseAtemParseOut {
+    std::string content;
+    std::vector<MuseAtemToolCall> calls;
+};
+
+// Optional per-tool parameter type map: tool_name -> (param_name -> JSON Schema type string).
+using MuseAtemSchemaMap = std::unordered_map<std::string, std::unordered_map<std::string, std::string>>;
+
+// Parses one `<atem:function_calls>...</atem:function_calls>` inner body (one or more `<atem:invoke>` elements).
+// Preserves parameter insertion order and exact string spacing per the official muse_glimmer template.
+bool parse_muse_atem_block(std::string_view block_inner,
+                           const MuseAtemSchemaMap* schemas,
+                           std::vector<MuseAtemToolCall>& out_calls);
+
+// Non-streaming parser: splits visible content and all `<atem:function_calls>...</atem:function_calls>` blocks.
+MuseAtemParseOut parse_muse_atem_text(std::string_view text, const MuseAtemSchemaMap* schemas = nullptr);
+
+// Streaming parser for Muse Glimmer `<atem:function_calls>` tool calls across arbitrary chunk boundaries.
+class MuseAtemStreamParser {
+public:
+    explicit MuseAtemStreamParser(const MuseAtemSchemaMap* schemas = nullptr) : schemas_(schemas) {}
+    MuseAtemParseOut push(const std::string& text);
+    MuseAtemParseOut finish(bool length_limited = false);
+
+private:
+    const MuseAtemSchemaMap* schemas_ = nullptr;
+    std::string hold_;
+    bool in_block_ = false;
+    int next_index_ = 0;
+};
+
+} // namespace xe2

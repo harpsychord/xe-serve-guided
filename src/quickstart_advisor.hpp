@@ -235,6 +235,7 @@ inline QuickstartPlan build_quickstart_plan(const HardwareInput& in) {
             " --port 8000";
         p.notes.push_back("For peak aggregate throughput at C=16/32 (515-536 tok/s), omit --dflash and run plain --max-concurrent 16 (or 32) with XE_GDN_SSTATE=bf16 (halves GDN state VRAM 60 -> 30 MiB/slot).");
         p.notes.push_back("Full 1M (1,048,576) single-card allocation fit (measured live to 505K): add --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1.");
+        p.notes.push_back("Very large-model alternative: GLM-5.3-Flash EXL3 2.5 bpw uses the native glm5_next engine with --pp auto and 3-tier expert streaming; use the launcher recipe on 48+ GB host RAM.");
     } else if (card.id == "b60_24g") {
         p.tier_id = "b60_24g";
         p.tier_label = "1x " + card.card_name;

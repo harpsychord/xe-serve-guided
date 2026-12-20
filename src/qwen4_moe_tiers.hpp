@@ -76,7 +76,7 @@ class MoeHostTier {
 public:
     MoeHostTier(int n_keys, int n_slots)
         : slot_of_key_(n_keys, -1), key_of_slot_(n_slots, -1), prev_(n_slots, -1), next_(n_slots, -1),
-          pin_(n_slots, 0), hold_(n_slots, 0) {
+          pin_(n_slots, 0), hold_(n_slots, 0), freq_(n_keys, 0) {
         if (n_keys <= 0 || n_slots <= 0) throw std::invalid_argument("MoeHostTier: needs keys and slots");
         for (int s = 0; s < n_slots; ++s) push_tail(s);
     }
@@ -87,9 +87,71 @@ public:
         std::fill(next_.begin(), next_.end(), -1);
         std::fill(pin_.begin(), pin_.end(), 0);
         std::fill(hold_.begin(), hold_.end(), 0);
+        std::fill(freq_.begin(), freq_.end(), 0);
+        freq_ops_ = 0;
         resident_ = 0;
         head_ = tail_ = -1;
         for (int s = 0; s < slots(); ++s) push_tail(s);
+    }
+    void note_hit(int key, uint64_t decay_interval = 65536) {
+        uint16_t& f = freq_.at((size_t)key);
+        if (f < 65000u) ++f;
+        if (++freq_ops_ >= decay_interval) {
+            freq_ops_ = 0;
+            for (uint16_t& x : freq_) x >>= 1;
+        }
+    }
+    uint16_t hit_freq(int key) const { return freq_.at((size_t)key); }
+    void seed_freq(int key, uint16_t f) { freq_.at((size_t)key) = f > 65000u ? 65000u : f; }
+    const std::vector<uint16_t>& freq_table() const { return freq_; }
+    // Frequency-aware victim selection:
+    //  1) Always prefers ANY unpinned/unheld free (unmapped) slot first (O(1) when evict_key pushes to head_).
+    //  2) Else inspects the oldest `scan_k` unpinned/unheld mapped LRU slots using `ext_freq` (or own `freq_`)
+    //     and evicts the lowest-frequency key (ties broken by oldest), provided its freq <= max_victim_freq.
+    int take_victim_lfu(uint64_t epoch, int scan_k = 8, int* out_evicted_key = nullptr,
+                        const std::vector<uint16_t>* ext_freq = nullptr, uint16_t max_victim_freq = 65535u) {
+        if (out_evicted_key) *out_evicted_key = -1;
+        if (resident_ < slots()) {
+            for (int s = head_; s >= 0; s = next_[s]) {
+                if (pin_[s] == epoch || hold_[s] > 0) continue;
+                if (key_of_slot_[s] < 0) return s;
+            }
+        }
+        const auto& ftab = ext_freq ? *ext_freq : freq_;
+        int best_s = -1;
+        uint16_t best_f = 65535u;
+        int seen = 0;
+        for (int s = head_; s >= 0; s = next_[s]) {
+            if (pin_[s] == epoch || hold_[s] > 0) continue;
+            const int k = key_of_slot_[s];
+            if (k < 0) return s;
+            const uint16_t f = ftab[(size_t)k];
+            if (best_s < 0 || f < best_f) {
+                best_s = s;
+                best_f = f;
+                if (best_f == 0u) break;
+            }
+            if (++seen >= scan_k) break;
+        }
+        if (best_s < 0 || best_f > max_victim_freq) return -1;
+        const int ek = key_of_slot_[best_s];
+        if (out_evicted_key) *out_evicted_key = ek;
+        slot_of_key_[ek] = -1;
+        key_of_slot_[best_s] = -1;
+        --resident_;
+        return best_s;
+    }
+    // Unmap a specific key currently resident in this tier (used for strict exclusive L1<->L2 swaps).
+    // Moves the newly free slot to head_ so future victim selection reuses holes in O(1) once unpinned.
+    int evict_key(int key) {
+        const int s = slot_of_key_.at(key);
+        if (s < 0) return -1;
+        slot_of_key_[key] = -1;
+        key_of_slot_[s] = -1;
+        --resident_;
+        unlink(s);
+        push_head(s);
+        return s;
     }
     int slots() const { return (int)key_of_slot_.size(); }
     int lookup(int key) const { return slot_of_key_.at(key); }
@@ -112,6 +174,35 @@ public:
         }
         return -1;
     }
+    // Exclusive-aware victim selection for an L2 host tier smaller than the L1 VRAM tier:
+    // 1. Free slot (unmapped) first.
+    // 2. If more than `keep_dup` host slots are redundant copies already resident in L1 (`in_l1(key)`),
+    //    evict the NEWEST redundant copy (tail -> head) so older L1 entries survive in L2 until L1 evicts them.
+    // 3. Otherwise fall back to standard LRU (head -> tail) so exclusive L2 entries age naturally.
+    template <class InL1Pred>
+    int take_victim_exclusive(uint64_t epoch, int keep_dup, InL1Pred&& in_l1) {
+        for (int s = head_; s >= 0; s = next_[s]) {
+            if (pin_[s] == epoch || hold_[s] > 0) continue;
+            if (key_of_slot_[s] < 0) return s;
+        }
+        int dup_count = 0;
+        int newest_dup = -1;
+        for (int s = tail_; s >= 0; s = prev_[s]) {
+            const int k = key_of_slot_[s];
+            if (k >= 0 && in_l1(k)) {
+                ++dup_count;
+                if (newest_dup < 0 && pin_[s] != epoch && hold_[s] == 0) newest_dup = s;
+            }
+        }
+        if (dup_count > keep_dup && newest_dup >= 0) {
+            const int k = key_of_slot_[newest_dup];
+            slot_of_key_[k] = -1;
+            key_of_slot_[newest_dup] = -1;
+            --resident_;
+            return newest_dup;
+        }
+        return take_victim(epoch);
+    }
     void assign(int slot, int key) {
         if (key_of_slot_.at(slot) >= 0 || slot_of_key_.at(key) >= 0) throw std::logic_error("MoeHostTier::assign: slot or key already mapped");
         key_of_slot_[slot] = key;
@@ -124,6 +215,14 @@ public:
     int take_free() {
         if (resident_ >= slots()) return -1;
         for (int s = head_; s >= 0; s = next_[s]) {
+            if (key_of_slot_[s] < 0) return s;
+        }
+        return -1;
+    }
+    int take_free_unpinned(uint64_t epoch) const {
+        if (resident_ >= slots()) return -1;
+        for (int s = head_; s >= 0; s = next_[s]) {
+            if (pin_[s] == epoch || hold_[s] > 0) continue;
             if (key_of_slot_[s] < 0) return s;
         }
         return -1;
@@ -150,12 +249,19 @@ private:
     std::vector<int> slot_of_key_, key_of_slot_, prev_, next_;
     std::vector<uint64_t> pin_;
     std::vector<uint32_t> hold_;
+    std::vector<uint16_t> freq_;
+    uint64_t freq_ops_ = 0;
     int resident_ = 0;
     int head_ = -1, tail_ = -1;
     void unlink(int s) {
         if (prev_[s] >= 0) next_[prev_[s]] = next_[s]; else head_ = next_[s];
         if (next_[s] >= 0) prev_[next_[s]] = prev_[s]; else tail_ = prev_[s];
         prev_[s] = next_[s] = -1;
+    }
+    void push_head(int s) {
+        prev_[s] = -1; next_[s] = head_;
+        if (head_ >= 0) prev_[head_] = s; else tail_ = s;
+        head_ = s;
     }
     void push_tail(int s) {
         prev_[s] = tail_; next_[s] = -1;
@@ -593,6 +699,8 @@ public:
     const MoeTierStats& stats_decode() const { return dec_; }
     const MoeTierStats& stats_prefill() const { return pre_; }
     int free_slots() const { return host_.free_count(); }
+    uint16_t host_hit_freq(int key) const { return (key >= 0 && key < E_ * (int)cold_.size()) ? host_.hit_freq(key) : 0; }
+    void host_note_hit(int key) { if (key >= 0 && key < E_ * (int)cold_.size()) host_.note_hit(key, 65536); }
     int layer_resident(int layer) const {
         int n = 0;
         const int base = layer * E_;
@@ -627,7 +735,11 @@ public:
 
     // Decode prepare: tier-2 hits are valid immediately (`ready[i] = 1`); misses take unpinned victims and their jobs
     // are ready to run as one slice or expert-by-expert. Pinned slots are never victims, so copies queued next stay valid.
-    void prepare_decode(int layer, const int* experts, int n, const uint8_t** out, MoeIoPlan& io) {
+    // count_hits: decode passes true (durable host LFU hits); verify / draft passes false so rejected rows never inflate
+    // the host frequency table. Reject-proof speculative admission: a verify/draft miss only takes a genuinely free
+    // unpinned host slot (0 accepted hits) or displaces a strictly colder accepted entry; when neither exists it
+    // streams through the bounce ring (io.uses_ring) and never evicts a mapped RAM resident.
+    void prepare_decode(int layer, const int* experts, int n, const uint8_t** out, MoeIoPlan& io, bool count_hits = true) {
         const int T = tensors(layer);
         io.clear();
         io.job_begin.assign((size_t)n, 0);
@@ -636,12 +748,14 @@ public:
         ++epoch_;
         std::vector<int> miss;
         std::vector<int> hs((size_t)n, -1);
+        std::vector<uint8_t*> ring_bases((size_t)n, nullptr);
         for (int i = 0; i < n; ++i) {
             const int key = layer * E_ + experts[i];
             const int s = host_.lookup(key);
             if (s >= 0) {
                 host_.touch(s);
                 host_.pin(s, epoch_);
+                if (count_hits) host_.note_hit(key, 65536);
                 hs[(size_t)i] = s;
                 io.ready[(size_t)i] = 1;
                 ++dec_.t2_hits;
@@ -649,20 +763,52 @@ public:
                 miss.push_back(i);
             }
         }
+        size_t ring_used = 0;
         try {
             for (int i : miss) {
-                const int s = host_.take_victim(epoch_);
-                if (s < 0) throw std::runtime_error("Fail-closed: every tier-2 host slot is pinned by this decode step");
+                const int key = layer * E_ + experts[i];
+                int s = -1;
+                if (count_hits) {
+                    s = host_.take_victim_lfu(epoch_, 32);
+                    if (s < 0) throw std::runtime_error("Fail-closed: every tier-2 host slot is pinned by this decode step");
+                } else {
+                    const uint16_t f = host_.hit_freq(key);
+                    if (f == 0) {
+                        s = host_.take_free_unpinned(epoch_);   // reject-proof: never evict a mapped resident
+                    } else {
+                        s = host_.take_victim_lfu(epoch_, 64, nullptr, nullptr, (uint16_t)(f - 1));
+                    }
+                    if (s < 0) {
+                        // Reject-proof overflow: stream this speculative expert through the bounce ring. Tier 2 is
+                        // untouched (no hot resident evicted, no mapping for a possibly rejected draft row).
+                        if (ring_ == nullptr || ring_used >= (size_t)ring_slots_) {
+                            throw std::runtime_error("Fail-closed: reject-proof tier-2 admission has no free host slot, "
+                                                     "colder victim, or ring slot (ring=" + std::to_string(ring_slots_) + ")");
+                        }
+                        uint8_t* rb = ring_ + ring_used++ * slot_bytes_;
+                        io.job_begin[(size_t)i] = io.jobs.size();
+                        add_jobs(io.jobs, layer, experts[i], rb);
+                        io.job_end[(size_t)i] = io.jobs.size();
+                        io.uses_ring = true;
+                        ring_bases[(size_t)i] = rb;
+                        ++io.n_t3;
+                        continue;
+                    }
+                }
                 io.host_mutated = true;   // take_victim may already have evicted a mapping
                 io.job_begin[(size_t)i] = io.jobs.size();
                 add_jobs(io.jobs, layer, experts[i], slot_base(s));
                 io.job_end[(size_t)i] = io.jobs.size();
-                host_.assign(s, layer * E_ + experts[i]);
+                host_.assign(s, key);
                 host_.pin(s, epoch_);
+                if (count_hits) host_.note_hit(key, 65536);
                 hs[(size_t)i] = s;
                 ++io.n_t3;
             }
-            for (int i = 0; i < n; ++i) fill_out(layer, experts[i], slot_base(hs[(size_t)i]), out + (size_t)i * T);
+            for (int i = 0; i < n; ++i) {
+                uint8_t* base = ring_bases[(size_t)i] ? ring_bases[(size_t)i] : slot_base(hs[(size_t)i]);
+                fill_out(layer, experts[i], base, out + (size_t)i * T);
+            }
         } catch (...) {
             if (io.host_mutated) { host_.reset(); epoch_ = 0; }
             io.clear();
@@ -797,9 +943,9 @@ public:
     void run_prefill_io(const MoeIoPlan& io, int first, int last) { if (start_prefill_io(io, first, last)) finish_io(); }
 
     // Synchronous compatibility wrappers: prepare, run the whole tier-3 range, and roll back tier-2 admissions on failure.
-    void resolve_decode(int layer, const int* experts, int n, const uint8_t** out) {
+    void resolve_decode(int layer, const int* experts, int n, const uint8_t** out, bool count_hits = true) {
         MoeIoPlan io;
-        prepare_decode(layer, experts, n, out, io);
+        prepare_decode(layer, experts, n, out, io, count_hits);
         try {
             run_decode_io(io, 0, n);
         } catch (...) {

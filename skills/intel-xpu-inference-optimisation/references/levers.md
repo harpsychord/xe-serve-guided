@@ -48,3 +48,12 @@ Every number below comes from controlled B70 measurements recorded across the In
 13. **Fused multi-token MoE verify (`mul_mat_vec_q_moe_mt`, `M=2..8`):** Essential for MTP/DSpark MoE verify so `M=4..8` does not degrade to `k` serial GEMVs or padded `BM=16` prefill tiles.
 14. **Prefix-attention DPAS kernel (`XPU_ATTN_PREF=256`):** Lifted TensorFold Qwen3.8-27B long-context decode to `90 tok/s @ 32K` and `51 tok/s @ 131K` (avoid naive 256-lane SLM K/V staging which spilled registers `-5x`, `DNR-018`).
 15. **True `s8 x s8` INT8 prefill GEMMs (`367 TOPS`):** The only 2x prefill compute lever on Xe2 (`exl3xpu` int8 prefill + oneDNN SDPA). Keep decode bit-exact or lossless and label prefill precision explicitly.
+
+## 3. Hardware-Portable Levers for Large MoE (`xe-serve v0.15.0`)
+
+| Lever | When it wins | When it loses | How to choose |
+|---|---|---|---|
+| `--moe-cpu-cold auto\|on\|off` | Many-core host whose measured CPU decode rate is `>= 1.25x` the PCIe BCS rate, EXL3/XeBit experts resident in RAM | 8-core AVX2 hosts (`~5 GB/s` vs `~15 GB/s`), scalar CPUs, unsupported formats | `xe-serve doctor [--json]` prints the decision, the reason and the rejected alternative |
+| `--yoco-prefill-keep N --yoco-prefill-mode exact` | Long prompts on DeepSeek-V4.1-Flash (`+73.5%` at `45.4K`, `2× B70`) | Short prompts (no layer skipping to save) | Start at `128` with `exact`; compare output with `0` |
+| Host expert tier size (`--moe-host-gb`) | Always the first knob: RAM hits skip NVMe | Over-allocating starves the OS | `Total RAM GiB - 24 GiB` |
+| NVMe generation | Offload `> 100 GiB` of experts | Resident models | Gen4 `6.5 GB/s` vs Gen3 `2.4 GB/s`; keep the drive below `90%` full |

@@ -7,9 +7,11 @@
 // ties, non-finite logits, penalties, min_p, top_p and every top_k regime, and reports the cost per row.
 #include "sampler_reference.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -41,6 +43,58 @@ std::vector<float> random_row(std::mt19937& g, int V, int style) {
     for (int i = 0; i < 4; ++i) row[(size_t)pick(g)] = -INFINITY;
     row[(size_t)pick(g)] = NAN;
     return row;
+}
+
+void compare_min_p_nucleus() {
+    std::mt19937 rng(9182);
+    int draws = 0, fallbacks = 0;
+    for (int V : {64, 65, 257, 4096}) {
+        for (int style = 0; style < 6; ++style) {
+            auto row = random_row(rng, V, style % 3);
+            for (auto& v : row) if (!std::isfinite(v)) v = -40.0f;
+            if (style == 3) std::fill(row.begin(), row.end(), 1.0f);
+            if (style == 4) {
+                std::fill(row.begin(), row.end(), -100.0f);
+                row[0] = 0.0f;
+                row[1] = std::log(0.5f);  // inclusive min_p boundary at T=1
+                row[2] = std::nextafter(row[1], -INFINITY);
+            }
+            std::vector<int> ids(V);
+            std::iota(ids.begin(), ids.end(), 0);
+            std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return row[a] > row[b]; });
+            GpuTop64Mass g{};
+            for (int i = 0; i < g.K; ++i) {
+                g.idx[i] = ids[i];
+                g.val[i] = row[ids[i]];
+            }
+            for (float t : {0.1f, 0.7f, 1.0f, 3.0f}) {
+                g.mass = 0;
+                for (float v : row) if (v > g.val[0] - 30 * t) g.mass += std::exp((v - g.val[0]) / t);
+                for (float mp : {1e-20f, 0.01f, 0.05f, 0.5f, 0.99f, 1.0f})
+                for (float tp : {0.1f, 0.8f, 0.95f, 0.999999f})
+                for (unsigned seed : {1u, 42u, 719u}) {
+                    SamplingParams p;
+                    p.temperature = t;
+                    p.min_p = mp;
+                    p.top_p = tp;
+                    p.seed = seed;
+                    Sampler fast(p, {}), full(p, {});
+                    for (int n = 0; n < 4; ++n) {
+                        int tok = -1;
+                        const bool hit = fast.sample_nucleus_from_topk(g, V, p, tok);
+                        if (V == g.K || style == 4) check(hit, "complete filtered set uses top64", V);
+                        if (style == 3 && V > g.K) check(!hit, "unseen ties require fallback", V);
+                        if (!hit) {
+                            ++fallbacks;
+                            tok = fast.sample_one(row.data(), V, p);
+                        }
+                        check(tok == full.sample_one(row.data(), V, p), "min_p top64 stream parity", draws++);
+                    }
+                }
+            }
+        }
+    }
+    std::printf("min_p nucleus: %d draws (%d fallbacks)\n", draws, fallbacks);
 }
 
 void compare_streams() {
@@ -79,6 +133,33 @@ void compare_streams() {
                         ++cases;
                     }
     std::printf("same token in %d draws over %d parameter sets\n", draws, cases);
+}
+
+void compare_masked_tails() {
+    // Exercise every lane, unaligned loads, short rows and maxima after skipped blocks.
+    for (int n = 1; n <= 35; ++n) {
+        for (int mask = 0; mask < n; ++mask) {
+            std::vector<float> row(n + 1, -2.0f);
+            float* x = row.data() + 1;
+            x[0] = INFINITY;
+            x[n / 2] = NAN;
+            x[n - 1] = 1.0f;
+            x[mask] = 100.0f;
+            SamplingParams p;
+            p.temperature = 1.0f;
+            p.top_k = 3;
+            p.top_p = 1.0f;
+            p.suppressed_token_id = mask;
+            Sampler fast(p, {});
+            ReferenceSampler ref(p, {});
+            for (int draw = 0; draw < 8; ++draw) {
+                const int actual = fast.sample_one(x, n, p);
+                x[mask] = -INFINITY;
+                check(actual == ref.sample_one(x, n, p), "masked row matches full sort", n);
+                x[mask] = 100.0f;
+            }
+        }
+    }
 }
 
 void compare_rejection() {
@@ -145,7 +226,9 @@ void report_cost() {
 } // namespace
 
 int main() {
+    compare_min_p_nucleus();
     compare_streams();
+    compare_masked_tails();
     compare_rejection();
     report_cost();
     if (failures) {

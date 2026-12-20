@@ -23,6 +23,30 @@ static void check(const std::string& name, bool ok) {
     if (!ok) ++g_failed;
 }
 
+// PR #114: a batched DFlash round commits only up to the token that ends the request.
+static void check_dflash_commit_count() {
+    using namespace xe2;
+    constexpr int kEos = 99;
+    const std::array<int, 7> plain{1, 2, 3, 4, 5, 6, 7}, eos_mid{1, 2, kEos, 4, 5, 6, 7},
+        eos_first{kEos, 2, 3, 4, 5, 6, 7}, eos_last{1, 2, 3, 4, 5, 6, kEos};
+    auto is_eos = [](int t) { return t == kEos; };
+    auto never = [](int) { return false; };
+    auto count = [](const std::array<int, 7>& d, int accepted, int done, int max_tokens, auto eos) {
+        return q4_dflash_commit_count(d.data(), accepted, done, max_tokens, eos);
+    };
+    check("dflash commit: no stop commits the anchor and every accepted draft", count(plain, 7, 10, 1000, is_eos) == 8);
+    check("dflash commit: nothing accepted commits the anchor only", count(eos_first, 0, 10, 1000, is_eos) == 1);
+    check("dflash commit: EOS in the span is not fed", count(eos_mid, 7, 10, 1000, is_eos) == 3);
+    check("dflash commit: EOS as the first draft commits the anchor only", count(eos_first, 7, 10, 1000, is_eos) == 1);
+    check("dflash commit: EOS as the last accepted draft is not fed", count(eos_last, 7, 10, 1000, is_eos) == 7);
+    check("dflash commit: EOS after the accepted prefix is ignored", count(eos_mid, 2, 10, 1000, is_eos) == 3);
+    check("dflash commit: ignore_eos commits the full span", count(eos_mid, 7, 10, 1000, never) == 8);
+    check("dflash commit: max_tokens inside the span stops there", count(plain, 7, 10, 14, is_eos) == 4);
+    check("dflash commit: max_tokens on the bonus token commits the full span", count(plain, 7, 10, 18, is_eos) == 8);
+    check("dflash commit: the earlier of EOS and max_tokens wins",
+          count(eos_mid, 7, 10, 12, is_eos) == 2 && count(eos_mid, 7, 10, 16, is_eos) == 3);
+}
+
 static void check_mtp_logits() {
     using namespace xe2;
     constexpr int shadow = 320, local = 256, vocab = 512;
@@ -70,9 +94,38 @@ static void check_mtp_logits() {
           p.uses_gpu_topk() && proposal == reference.sample_one(logits.data(), count, p));
 }
 
+static void check_mtp_options() {
+    using namespace xe2;
+    constexpr int vocab = 248320;
+    check("unconfigured draft uses the entire head",
+          q4_exl3_mtp_cols(nullptr, vocab) == 0 && q4_exl3_mtp_cols("0", vocab) == 0);
+    check("aligned EXL3 prefix", q4_exl3_mtp_cols("32768", vocab) == 32768);
+    check("second row may abut its source", q4_exl3_mtp_cols("512", 1024) == 512);
+    for (const char* bad : {"", "x", "-128", " 128", "128 ", "128x", "64", "129", "124288", "99999999999"}) {
+        bool rejected = false;
+        try { (void)q4_exl3_mtp_cols(bad, vocab); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(std::string("reject malformed or overlapping draft width ") + bad, rejected);
+    }
+    check("batch K never raises the configured limit",
+          q4_mtp_batch_k(nullptr, 5) == 5 && q4_mtp_batch_k("3", 5) == 3 &&
+          q4_mtp_batch_k("7", 3) == 3 && q4_mtp_batch_k("3", 0) == 0);
+    check("adaptive K sees the effective two-slot depth",
+          q4_mtp_round_k(q4_mtp_batch_k("3", 5), 2, 2, true) == 2 &&
+          q4_mtp_round_k(q4_mtp_batch_k("3", 5), 2, 2, false) == 3);
+    for (const char* bad : {"", "0", "8", "3x", "-1"}) {
+        bool rejected = false;
+        try { (void)q4_mtp_batch_k(bad, 5); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(std::string("reject invalid batch K ") + bad, rejected);
+    }
+}
+
 int main() {
     using namespace xe2;
     check_mtp_logits();
+    check_dflash_commit_count();
+    check_mtp_options();
 
     bool exact_range = true;
     for (int rows = 1; rows <= 32; ++rows) {
@@ -117,6 +170,41 @@ int main() {
     check("an engine buffer of 8 rows keeps the old limit", q4_spec_draft_cap(8, 2, 2) == 3);
     check("no drafting slot: cap 0", q4_spec_draft_cap(16, 2, 0) == 0);
     check("no room left: cap 0", q4_spec_draft_cap(4, 4, 4) == 0);
+
+    check("MTP adaptive K: solo, two drafters, solo again",
+          q4_mtp_round_k(3, 1, 1, true) == 3 && q4_mtp_round_k(3, 2, 2, true) == 2 &&
+          q4_mtp_round_k(3, 1, 1, true) == 3);
+    check("a priming, finishing or sparse peer leaves the remaining draft at K=3",
+          q4_mtp_round_k(3, 2, 1, true) == 3);
+    check("only active drafts ending before the first sparse row qualify",
+          !q4_mtp_dense_draft(128, 0, 2051) && q4_mtp_dense_draft(2047, 3, 2051) &&
+          !q4_mtp_dense_draft(2048, 3, 2051) && !q4_mtp_dense_draft(4096, 2, 2051) &&
+          q4_mtp_dense_draft(250, 1, 252) && !q4_mtp_dense_draft(251, 1, 252));
+    bool pair_limits = true;
+    for (int a = 0; a <= 3; ++a) {
+        for (int b = 0; b <= 3; ++b) {
+            for (int pos : {2047, 2048, 2049, 2050, 2051}) {
+                const int dense = int(q4_mtp_dense_draft(pos, a, 2051)) + int(q4_mtp_dense_draft(128, b, 2051));
+                const int k = q4_mtp_round_k(3, 2, dense, true);
+                const bool cap_pair = a > 0 && b > 0 && pos + a < 2051;
+                pair_limits &= std::min(a, k) == (cap_pair && a == 3 ? 2 : a);
+                pair_limits &= std::min(b, k) == (cap_pair && b == 3 ? 2 : b);
+            }
+        }
+    }
+    check("both drafts respect partial budgets and the original sparse boundary", pair_limits);
+    bool adaptive_scope = true;
+    for (int k = 0; k <= 7; ++k) {
+        for (int slots = 1; slots <= 8; ++slots) {
+            for (int proposing = 0; proposing <= slots; ++proposing) {
+                adaptive_scope &= q4_mtp_round_k(k, slots, proposing, false) == k;
+                const int depth = q4_mtp_round_k(k, slots, proposing, true);
+                if (k != 3 || slots != 2 || proposing != 2) adaptive_scope &= depth == k;
+                adaptive_scope &= depth <= k;
+            }
+        }
+    }
+    check("adaptive K preserves every other configuration and never raises the requested K", adaptive_scope);
 
     bool within = true, maximal = true;
     for (int buffer : {8, 12, 16, 24, 32}) {

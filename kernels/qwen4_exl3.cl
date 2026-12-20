@@ -142,6 +142,23 @@ inline uint4 exl3_tile_u8_from_v4(const uint v0, const uint v1, const uint v2, c
 inline uint exl3_sel_lo(const uint r, const uint rx, const int ch) { return (ch == 0) ? r : rx; }
 inline uint exl3_sel_hi(const uint r, const uint rx, const int ch) { return (ch == 0) ? rx : r; }
 
+// --- b3 (K=1.5, fractional MASK=0xAAAA): 3 rows per 4 tiles (6 rows/blk), shifts (15, 13, 12, 10) ---
+inline void exl3_b3_build_v4_from_w2(const uint w0, const uint w1, const int ch,
+                                     uint* v0, uint* v1, uint* v2, uint* v3) {
+    const uint wp_hi = intel_sub_group_shuffle_up(w1, w1, 1) >> 16;
+    if (ch == 0) {
+        *v0 = (wp_hi << 16) | (w0 >> 16);
+        *v1 = (wp_hi << 28) | (w0 >>  4);
+        *v2 = (w0 <<  8) | (w1 >> 24);
+        *v3 = (w0 << 20) | (w1 >> 12);
+    } else {
+        *v0 = (wp_hi << 22) | (w0 >> 10);
+        *v1 = (w0 <<  2) | (w1 >> 30);
+        *v2 = (w0 << 14) | (w1 >> 18);
+        *v3 = (w0 << 26) | (w1 >>  6);
+    }
+}
+
 // --- b4 (K=2.0): 1 row/tile, shifts (14, 12, 10, 8) ---
 inline void exl3_b4_build_v4(const uint r0, const int ch, uint* v0, uint* v1, uint* v2, uint* v3) {
     const uint r0x = sub_group_shuffle_xor(r0, 8);
@@ -503,12 +520,14 @@ kernel void exl3_input_had128_actq_g128(
         const float inv_s = (gmax > 1e-12f) ? (127.0f / gmax) : 0.0f;
 
         int gsum = 0;
+        uchar8 q_vec;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int q = clamp((int)rint(v[j] * inv_s), -127, 127);
-            op[k0 + j * 16 + lane] = (char)q;
+            q_vec[j] = (uchar)(char)q;
             gsum += q;
         }
+        intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
         gsum = sub_group_reduce_add(gsum);
         if (lane == 0) {
             Sx[(long)blk * M + m] = scale;
@@ -522,6 +541,194 @@ kernel void exl3_input_had128_actq_g128(
         #pragma unroll
         for (int s = 0; s < 8; ++s) tot += slm_sum[s];
         Xhat_sum[m] = tot;
+    }
+}
+
+// 1.2b 128-GRF 1-pass SLM per-row INT8 activation quantizer for exl3_dp_gemm_i8_row (K <= 8192 uses 16 KiB SLM).
+//      Grid: (M, 1, 1), Local: (128, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void exl3_input_had128_actq_row(
+    global const ushort* restrict X_bf16,
+    global const half*   restrict Suh,
+    global char*         restrict Out_i8,
+    global float*        restrict Sx,
+    global float*        restrict Xhat_sum,
+    const int M, const int K
+) {
+    local float  slm_red[8];
+    local ushort slm_rot[8192];
+    const int m     = (int)get_group_id(0);
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    if (m >= M) return;
+    const int n_blk = K >> 7;
+    const bool use_slm = (K <= 8192);
+
+    global const ushort* xp = X_bf16 + (long)m * K;
+    global char*         op = Out_i8 + (long)m * K;
+
+    float sg_max = 0.0f;
+    for (int blk = sg; blk < n_blk; blk += 8) {
+        const int k0 = blk * 128;
+        const ushort8 xraw = intel_sub_group_block_read_us8(xp + k0);
+        const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+        }
+        exl3_fwht128_sg16(v, lane);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sg_max = fmax(sg_max, fabs(v[j]));
+            if (use_slm) slm_rot[k0 + j * 16 + lane] = as_ushort((half)v[j]);
+        }
+    }
+    sg_max = sub_group_reduce_max(sg_max);
+    if (lane == 0) slm_red[sg] = sg_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float rmax = 0.0f;
+    #pragma unroll
+    for (int s_i = 0; s_i < 8; ++s_i) rmax = fmax(rmax, slm_red[s_i]);
+    const float scale = fmax(rmax / 127.0f, 1e-12f);
+    const float inv_s = (rmax > 1e-12f) ? (127.0f / rmax) : 0.0f;
+
+    int sg_qsum = 0;
+    if (use_slm) {
+        for (int blk = sg; blk < n_blk; blk += 8) {
+            const int k0 = blk * 128;
+            uchar8 q_vec;
+            int gsum = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float vj = (float)as_half(slm_rot[k0 + j * 16 + lane]);
+                const int q = clamp((int)rint(vj * inv_s), -127, 127);
+                q_vec[j] = (uchar)(char)q;
+                gsum += q;
+            }
+            intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
+            sg_qsum += sub_group_reduce_add(gsum);
+        }
+    } else {
+        for (int blk = sg; blk < n_blk; blk += 8) {
+            const int k0 = blk * 128;
+            const ushort8 xraw = intel_sub_group_block_read_us8(xp + k0);
+            const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+            }
+            exl3_fwht128_sg16(v, lane);
+            uchar8 q_vec;
+            int gsum = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int q = clamp((int)rint(v[j] * inv_s), -127, 127);
+                q_vec[j] = (uchar)(char)q;
+                gsum += q;
+            }
+            intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
+            sg_qsum += sub_group_reduce_add(gsum);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0) slm_red[sg] = (float)sg_qsum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int s_i = 0; s_i < 8; ++s_i) tot += slm_red[s_i];
+        Sx[m] = scale;
+        Xhat_sum[m] = scale * tot;
+    }
+}
+
+// 1.2c 128-GRF fused SwiGLU silu(gate) * up + H128 + per-row INT8 quantization using Scratch_f16 cache:
+//      Pass 1 reads Gate+Up ONCE, computes silu*up*suh + FWHT128, caches half in Scratch_f16 (reuses d_mlp_act);
+//      Pass 2 reads only Scratch_f16 (0 native_exp, 0 FWHT128 recompute, 2x less GDDR6 read traffic!).
+//      Grid: (M, 1, 1), Local: (128, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void exl3_input_had128_silu_mul_actq_row(
+    global const ushort* restrict Gate_bf16,
+    global const ushort* restrict Up_bf16,
+    global const half*   restrict Suh,
+    global ushort*       restrict Scratch_f16,
+    global char*         restrict Out_i8,
+    global float*        restrict Sx,
+    global float*        restrict Xhat_sum,
+    const int M, const int K
+) {
+    local float slm_red[8];
+    const int m     = (int)get_group_id(0);
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    if (m >= M) return;
+    const int n_blk = K >> 7;
+
+    global const ushort* gp = Gate_bf16   + (long)m * K;
+    global const ushort* up = Up_bf16     + (long)m * K;
+    global ushort*       sp = Scratch_f16 + (long)m * K;
+    global char*         op = Out_i8      + (long)m * K;
+
+    float sg_max = 0.0f;
+    for (int blk = sg; blk < n_blk; blk += 8) {
+        const int k0 = blk * 128;
+        const ushort8 graw = intel_sub_group_block_read_us8(gp + k0);
+        const ushort8 uraw = intel_sub_group_block_read_us8(up + k0);
+        const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float gv = intel_convert_as_bfloat16_float(graw[j]);
+            const float uv = intel_convert_as_bfloat16_float(uraw[j]);
+            const float a  = (gv / (1.0f + native_exp(-gv))) * uv;
+            v[j] = a * (float)as_half(sraw[j]);
+        }
+        exl3_fwht128_sg16(v, lane);
+        ushort8 h_vec;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sg_max = fmax(sg_max, fabs(v[j]));
+            h_vec[j] = as_ushort((half)v[j]);
+        }
+        intel_sub_group_block_write_us8(sp + k0, h_vec);
+    }
+    sg_max = sub_group_reduce_max(sg_max);
+    if (lane == 0) slm_red[sg] = sg_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float rmax = 0.0f;
+    #pragma unroll
+    for (int s_i = 0; s_i < 8; ++s_i) rmax = fmax(rmax, slm_red[s_i]);
+    const float scale = fmax(rmax / 127.0f, 1e-12f);
+    const float inv_s = (rmax > 1e-12f) ? (127.0f / rmax) : 0.0f;
+
+    int sg_qsum = 0;
+    for (int blk = sg; blk < n_blk; blk += 8) {
+        const int k0 = blk * 128;
+        const ushort8 h_vec = intel_sub_group_block_read_us8(sp + k0);
+        uchar8 q_vec;
+        int gsum = 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int q = clamp((int)rint((float)as_half(h_vec[j]) * inv_s), -127, 127);
+            q_vec[j] = (uchar)(char)q;
+            gsum += q;
+        }
+        intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
+        sg_qsum += sub_group_reduce_add(gsum);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0) slm_red[sg] = (float)sg_qsum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int s_i = 0; s_i < 8; ++s_i) tot += slm_red[s_i];
+        Sx[m] = scale;
+        Xhat_sum[m] = scale * tot;
     }
 }
 
@@ -610,6 +817,124 @@ kernel void exl3_moe_input_had128_gu_bf16(
     }
     intel_sub_group_block_write_us8((global ushort*)(Out_g_f16 + (long)pos * K + k0), og);
     intel_sub_group_block_write_us8((global ushort*)(Out_u_f16 + (long)pos * K + k0), ou);
+}
+
+// 1.3e Routed MoE input rotation over an expert slab (one slot holds all parts of one expert, as in the DeepSeek-V4.1
+//      VRAM expert pool). Pair pos reads X_bf16 row Rows[pos] (pos when Rows == 0) and the suh of projection z at
+//      Slab + PairSlot[pos] * slot_bytes + suh_off_z. Same arithmetic as 1.1 (bit-exact, tests/test_dsv41_grouped_moe_gpu.cpp).
+//      Grid: (K / 128, P, n_proj <= 2), Local: (16, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void exl3_moe_input_had128_slab_bf16(
+    global const ushort* restrict X_bf16,
+    global const int*    restrict Rows,
+    global const int*    restrict PairSlot,
+    global const uchar*  restrict Slab,
+    global half*                  Out0_f16,
+    global half*                  Out1_f16,
+    const ulong slot_bytes, const ulong suh_off0, const ulong suh_off1,
+    const int P, const int K
+) {
+    const int blk  = (int)get_group_id(0);
+    const int pos  = (int)get_group_id(1);
+    const int proj = (int)get_group_id(2);
+    const int lane = (int)get_sub_group_local_id();
+    if (pos >= P) return;
+    const int k0  = blk * 128;
+    const int row = (Rows != 0) ? Rows[pos] : pos;
+    global const half* Suh = (global const half*)(Slab + (ulong)PairSlot[pos] * slot_bytes + ((proj != 0) ? suh_off1 : suh_off0));
+    global half* Out_f16 = (proj != 0) ? Out1_f16 : Out0_f16;
+
+    const ushort8 xraw = intel_sub_group_block_read_us8(X_bf16 + (long)row * K + k0);
+    const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+    }
+    exl3_fwht128_sg16(v, lane);
+    ushort8 out_h;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) out_h[j] = as_ushort((half)v[j]);
+    intel_sub_group_block_write_us8((global ushort*)(Out_f16 + (long)pos * K + k0), out_h);
+}
+
+// 1.3f Routed MoE input rotation + per-128-group INT8 quantization over an expert slab: the arithmetic of 1.2 for pair
+//      pos, which reads X_bf16 row Rows[pos] (pos when Rows == 0) and the suh of projection z at
+//      Slab + PairSlot[pos] * slot_bytes + suh_off_z. Out_z [P, K] (char), Sx_z [K/128, P], Xhat_z [P]
+//      (bit-exact against 1.2, tests/test_dsv41_grouped_prefill_moe_gpu.cpp).
+//      Grid: (P, n_proj <= 2, 1), Local: (128, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void exl3_moe_input_had128_actq_slab_g128(
+    global const ushort* restrict X_bf16,
+    global const int*    restrict Rows,
+    global const int*    restrict PairSlot,
+    global const uchar*  restrict Slab,
+    global char*                  Out0_i8,
+    global float*                 Sx0,
+    global float*                 Xhat0,
+    global char*                  Out1_i8,
+    global float*                 Sx1,
+    global float*                 Xhat1,
+    const ulong slot_bytes, const ulong suh_off0, const ulong suh_off1,
+    const int P, const int K
+) {
+    local float slm_sum[8];
+    const int m     = (int)get_group_id(0);
+    const int proj  = (int)get_group_id(1);
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    if (m >= P) return;
+    const int n_blk = K >> 7;
+    const int row   = (Rows != 0) ? Rows[m] : m;
+    global const half* Suh = (global const half*)(Slab + (ulong)PairSlot[m] * slot_bytes + ((proj != 0) ? suh_off1 : suh_off0));
+    global float* Sx       = (proj != 0) ? Sx1 : Sx0;
+    global float* Xhat_sum = (proj != 0) ? Xhat1 : Xhat0;
+
+    global const ushort* xp = X_bf16 + (long)row * K;
+    global char*         op = ((proj != 0) ? Out1_i8 : Out0_i8) + (long)m * K;
+    float sg_xhat_sum = 0.0f;
+
+    for (int blk = sg; blk < n_blk; blk += 8) {
+        const int k0 = blk * 128;
+        const ushort8 xraw = intel_sub_group_block_read_us8(xp + k0);
+        const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+        }
+        exl3_fwht128_sg16(v, lane);
+
+        float gmax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) gmax = fmax(gmax, fabs(v[j]));
+        gmax = sub_group_reduce_max(gmax);
+        const float scale = fmax(gmax / 127.0f, 1e-12f);
+        const float inv_s = (gmax > 1e-12f) ? (127.0f / gmax) : 0.0f;
+
+        int gsum = 0;
+        uchar8 q_vec;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int q = clamp((int)rint(v[j] * inv_s), -127, 127);
+            q_vec[j] = (uchar)(char)q;
+            gsum += q;
+        }
+        intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
+        gsum = sub_group_reduce_add(gsum);
+        if (lane == 0) {
+            Sx[(long)blk * P + m] = scale;
+            sg_xhat_sum += scale * (float)gsum;
+        }
+    }
+    if (lane == 0) slm_sum[sg] = sg_xhat_sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) tot += slm_sum[s];
+        Xhat_sum[m] = tot;
+    }
 }
 
 inline float exl3_fwht16_fast(float x, const uint m1, const uint m2, const uint m4, const uint m8) {
@@ -1175,12 +1500,14 @@ kernel void exl3_moe_input_had128_actq_g128(
         const float inv_s = (gmax > 1e-12f) ? (127.0f / gmax) : 0.0f;
 
         int gsum = 0;
+        uchar8 q_vec;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int q = clamp((int)rint(v[j] * inv_s), -127, 127);
-            op[k0 + j * 16 + lane] = (char)q;
+            q_vec[j] = (uchar)(char)q;
             gsum += q;
         }
+        intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
         gsum = sub_group_reduce_add(gsum);
         if (lane == 0) {
             Sx[(long)blk * P + pos] = scale;
@@ -1300,12 +1627,14 @@ kernel void exl3_moe_silu_mul_had128_actq_g128(
         const float inv_s = (gmax > 1e-12f) ? (127.0f / gmax) : 0.0f;
 
         int gsum = 0;
+        uchar8 q_vec;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int q = clamp((int)rint(v[j] * inv_s), -127, 127);
-            op[k0 + j * 16 + lane] = (char)q;
+            q_vec[j] = (uchar)(char)q;
             gsum += q;
         }
+        intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
         gsum = sub_group_reduce_add(gsum);
         if (lane == 0) {
             Sx[(long)blk * P + pos] = scale;
@@ -1448,6 +1777,42 @@ kernel void exl3_moe_weighted_reduce(
 // Per-Bitrate 128-K Block Unpack + Step Macros (Shared by Dense, lm_head, MoE Decode!)
 //   STEP_PAIR(P_IDX, B0_T, B1_T) runs on each of the 4 pairs P_IDX in 0..3 inside blk.
 // =========================================================================
+
+// --- b3 (rows_per_blk = 6, 1 load of 6 rows -> 2 halves x 3 rows) ---
+#define EXL3_BLK_STEP_b3(W_PTR, TOT_R, BLK, TILE_FN, STEP_PAIR) { \
+    const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+        (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 6)); \
+    const uint _wa[6] = {_w.s0, _w.s1, _w.s2, _w.s3, _w.s4, _w.s5}; \
+    _Pragma("unroll") \
+    for (int _hi = 0; _hi < 2; ++_hi) { \
+        const uint _r0 = _wa[_hi * 3 + 0], _r1 = _wa[_hi * 3 + 1], _r2 = _wa[_hi * 3 + 2]; \
+        const uint _r0x = sub_group_shuffle_xor(_r0, 8); \
+        const uint _r1x = sub_group_shuffle_xor(_r1, 8); \
+        const uint _r2x = sub_group_shuffle_xor(_r2, 8); \
+        { \
+            const uint _s0 = exl3_sel_lo(_r0, _r0x, ch); \
+            const uint _s1 = exl3_sel_hi(_r0, _r0x, ch); \
+            const uint _s2 = exl3_sel_lo(_r1, _r1x, ch); \
+            uint _v0, _v1, _v2, _v3; \
+            exl3_b3_build_v4_from_w2(_s0, _s1, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 13u, 12u, 10u); \
+            exl3_b3_build_v4_from_w2((_s1 << 16) | (_s2 >> 16), _s2 << 16, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 13u, 12u, 10u); \
+            STEP_PAIR(_hi * 2 + 0, _b0, _b1); \
+        } \
+        { \
+            const uint _s3 = exl3_sel_hi(_r1, _r1x, ch); \
+            const uint _s4 = exl3_sel_lo(_r2, _r2x, ch); \
+            const uint _s5 = exl3_sel_hi(_r2, _r2x, ch); \
+            uint _v0, _v1, _v2, _v3; \
+            exl3_b3_build_v4_from_w2(_s3, _s4, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 13u, 12u, 10u); \
+            exl3_b3_build_v4_from_w2((_s4 << 16) | (_s5 >> 16), _s5 << 16, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 13u, 12u, 10u); \
+            STEP_PAIR(_hi * 2 + 1, _b0, _b1); \
+        } \
+    } \
+}
 
 // --- b4 (rows_per_blk = 8) ---
 #define EXL3_BLK_STEP_b4(W_PTR, TOT_R, BLK, TILE_FN, STEP_PAIR) { \
@@ -1665,16 +2030,9 @@ kernel void exl3_moe_weighted_reduce(
     } \
 }
 
-// --- Dense & lm_head Decode Kernel Generator (Grid: (ceil(N/128), 1, 1), Local: (512, 1, 1)) ---
-#define EXL3_DEFINE_DENSE_DEC(KNAME, ROWS_PER_BLK, BLK_MACRO, TILE_FN, OUT_T, STORE_FN) \
-__attribute__((intel_reqd_sub_group_size(16))) \
-kernel void KNAME( \
-    global const half* restrict A_f16, \
-    global const uint* restrict W_pack, \
-    global const half* restrict Svh, \
-    global OUT_T*      restrict Out, \
-    const int M, const int N, const int K, const int apply_out_h128 \
-) { \
+// --- Dense & lm_head decode body: needs A_f16, W_pack, Svh, Out, M, N, K, apply_out_h128 in scope. Shared by the dense
+//     kernels and the slab-addressed grouped MoE kernels, so a grouped expert row is the dense kernel's row bit for bit.
+#define EXL3_DENSE_DEC_BODY(ROWS_PER_BLK, BLK_MACRO, TILE_FN, STORE_FN) \
     local float slm_part[4][8][8][16]; \
     const int wg_n0 = (int)get_group_id(0) * 128; \
     const int sg    = (int)get_sub_group_id(); \
@@ -1727,7 +2085,47 @@ kernel void KNAME( \
     if (M > 8) { \
         barrier(CLK_LOCAL_MEM_FENCE); \
         EXL3_DEC_EPI_SLICE_TYPED(acc1, asum1, 8, M - 8, Out, Svh, STORE_FN); \
-    } \
+    }
+
+// --- Dense & lm_head Decode Kernel Generator (Grid: (ceil(N/128), 1, 1), Local: (512, 1, 1)) ---
+#define EXL3_DEFINE_DENSE_DEC(KNAME, ROWS_PER_BLK, BLK_MACRO, TILE_FN, OUT_T, STORE_FN) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void KNAME( \
+    global const half* restrict A_f16, \
+    global const uint* restrict W_pack, \
+    global const half* restrict Svh, \
+    global OUT_T*      restrict Out, \
+    const int M, const int N, const int K, const int apply_out_h128 \
+) { \
+    EXL3_DENSE_DEC_BODY(ROWS_PER_BLK, BLK_MACRO, TILE_FN, STORE_FN) \
+}
+
+// --- Grouped routed-MoE decode over an expert slab (one slot holds all parts of one expert, as in the DeepSeek-V4.1
+//     VRAM expert pool). Grid: (ceil(N/128), n_groups, n_proj <= 2), Local: (512, 1, 1).
+//     Group u = (slot Grp[3u], first row Grp[3u+1], rows Grp[3u+2] in 1..16): rows are contiguous in A_z / Out_z,
+//     weights of projection z sit at Slab + slot * slot_bytes + {w,svh}_off_z. Runs EXL3_DENSE_DEC_BODY unchanged.
+#define EXL3_DEFINE_MOE_DEC_SLAB(KNAME, ROWS_PER_BLK, BLK_MACRO, TILE_FN) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void KNAME( \
+    global const half*  A0_f16, \
+    global const half*  A1_f16, \
+    global const uchar* restrict Slab, \
+    global const int*   restrict Grp, \
+    global ushort*      Out0, \
+    global ushort*      Out1, \
+    const ulong slot_bytes, const ulong w_off0, const ulong svh_off0, const ulong w_off1, const ulong svh_off1, \
+    const int N, const int K, const int apply_out_h128 \
+) { \
+    const int _u    = (int)get_group_id(1); \
+    const int _proj = (int)get_group_id(2); \
+    const int _row0 = Grp[3 * _u + 1]; \
+    const int M     = Grp[3 * _u + 2]; \
+    global const uchar* _slot = Slab + (ulong)Grp[3 * _u] * slot_bytes; \
+    global const half* restrict A_f16  = ((_proj != 0) ? A1_f16 : A0_f16) + (long)_row0 * K; \
+    global const uint* restrict W_pack = (global const uint*)(_slot + ((_proj != 0) ? w_off1 : w_off0)); \
+    global const half* restrict Svh    = (global const half*)(_slot + ((_proj != 0) ? svh_off1 : svh_off0)); \
+    global ushort*     restrict Out    = ((_proj != 0) ? Out1 : Out0) + (long)_row0 * N; \
+    EXL3_DENSE_DEC_BODY(ROWS_PER_BLK, BLK_MACRO, TILE_FN, EXL3_DEC_STORE_BF16) \
 }
 
 #define EXL3_DEC_M1_STEP(P_IDX, B0_T, B1_T) \
@@ -1735,7 +2133,8 @@ kernel void KNAME( \
 #define EXL3_DEC_MB_STEP(P_IDX, B0_T, B1_T) \
     EXL3_DEC_MB_PAIR(blk * 128 + (P_IDX) * 32, (B0_T), (B1_T))
 
-// 9 Dense Decode Kernels (b4..b16, BF16 output)
+// 10 Dense Decode Kernels (b3..b16, BF16 output)
+EXL3_DEFINE_DENSE_DEC(exl3_mul1_dense_dec_b3,   6, EXL3_BLK_STEP_b3,  exl3_tile_f16_raw_from_v4, ushort, EXL3_DEC_STORE_BF16)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_dense_dec_b4,   8, EXL3_BLK_STEP_b4,  exl3_tile_f16_raw_from_v4, ushort, EXL3_DEC_STORE_BF16)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_dense_dec_b5,  10, EXL3_BLK_STEP_b5,  exl3_tile_f16_raw_from_v4, ushort, EXL3_DEC_STORE_BF16)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_dense_dec_b6,  12, EXL3_BLK_STEP_b6,  exl3_tile_f16_raw_from_v4, ushort, EXL3_DEC_STORE_BF16)
@@ -1746,11 +2145,236 @@ EXL3_DEFINE_DENSE_DEC(exl3_mul1_dense_dec_b12, 24, EXL3_BLK_STEP_b12, exl3_b12_t
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_dense_dec_b14, 28, EXL3_BLK_STEP_b14, exl3_b14_tile_f16_raw,     ushort, EXL3_DEC_STORE_BF16)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_dense_dec_b16, 32, EXL3_BLK_STEP_b16, exl3_b16_tile_f16_raw,     ushort, EXL3_DEC_STORE_BF16)
 
+// --- Split-K Dense Decode Kernels (Grid: (ceil(N/128), SK, 1), Local: (512, 1, 1)) ---
+// Saturates 20..32 Xe-cores on narrow-N projections (N=512..2304) while staying strictly M-invariant across M=1..16.
+// Pass 1 applies local FWHT16 (when apply_out_h128 != 0) and writes FP32 partials [SK, M, N]; Pass 2 sums SK partials
+// in deterministic 0..SK-1 order, finishes H8 + Svh, and stores BF16.
+#define EXL3_DEC_SK_EPI_M1(ACC_SCALAR, ASUM_SCALAR, PART_PTR) { \
+    const float __dot_w = fma((ACC_SCALAR), EXL3_C_MUL1_F32, (ASUM_SCALAR) * EXL3_D_MUL1_F32); \
+    const float __val   = (apply_out_h128 != 0) ? exl3_fwht16_lane(__dot_w, lane) : __dot_w; \
+    slm_part[ks][0][n_sg][lane] = __val; \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    if (ks == 0 && col < N) { \
+        const float __sum = (slm_part[0][0][n_sg][lane] + slm_part[1][0][n_sg][lane]) + \
+                            (slm_part[2][0][n_sg][lane] + slm_part[3][0][n_sg][lane]); \
+        (PART_PTR)[(long)sk_id * (long)M * N + col] = __sum; \
+    } \
+}
+
+#define EXL3_DEC_SK_EPI_SLICE(ACC_VEC, ASUM_VEC, ROW_BASE, N_ROWS_SLICE, PART_PTR) { \
+    for (int __r = 0; __r < (N_ROWS_SLICE); ++__r) { \
+        const float __dot_w = fma((ACC_VEC)[__r], EXL3_C_MUL1_F32, (ASUM_VEC)[__r] * EXL3_D_MUL1_F32); \
+        const float __val   = (apply_out_h128 != 0) ? exl3_fwht16_lane(__dot_w, lane) : __dot_w; \
+        slm_part[ks][__r][n_sg][lane] = __val; \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    if (col < N) { \
+        for (int __r = ks; __r < (N_ROWS_SLICE); __r += 4) { \
+            const float __sum = (slm_part[0][__r][n_sg][lane] + slm_part[1][__r][n_sg][lane]) + \
+                                (slm_part[2][__r][n_sg][lane] + slm_part[3][__r][n_sg][lane]); \
+            (PART_PTR)[((long)sk_id * M + ((ROW_BASE) + __r)) * N + col] = __sum; \
+        } \
+    } \
+}
+
+#define EXL3_DENSE_DEC_SK_BODY(ROWS_PER_BLK, BLK_MACRO, TILE_FN, EPI_M1, WG_N0) \
+    local float slm_part[4][8][8][16]; \
+    const int wg_n0   = (WG_N0); \
+    const int sk_id   = (int)get_group_id(1); \
+    const int sk_num  = (int)get_num_groups(1); \
+    const int sg      = (int)get_sub_group_id(); \
+    const int lane    = (int)get_sub_group_local_id(); \
+    const int ks      = sg >> 3; \
+    const int n_sg    = sg & 7; \
+    const int n0      = wg_n0 + n_sg * 16; \
+    const int col     = n0 + lane; \
+    const int ch      = lane >> 3; \
+    const int n_blk   = K >> 7; \
+    const int total_rows = n_blk * (ROWS_PER_BLK); \
+    const int ks_glob = sk_id * 4 + ks; \
+    const int sk_step = sk_num * 4; \
+    if (ks_glob < n_blk) { \
+        intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_pack, N * 4, total_rows, N * 4, (int2)(n0, ks_glob * (ROWS_PER_BLK))); \
+    } \
+    if (M == 1) { \
+        float acc = 0.0f, asum = 0.0f; \
+        __attribute__((opencl_unroll_hint(1))) \
+        for (int blk = ks_glob; blk < n_blk; blk += sk_step) { \
+            if (blk + sk_step < n_blk) { \
+                intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_pack, N * 4, total_rows, N * 4, (int2)(n0, (blk + sk_step) * (ROWS_PER_BLK))); \
+            } \
+            const ushort8 xraw = intel_sub_group_block_read_us8((global const ushort*)(A_f16 + blk * 128)); \
+            asum += (float)as_half(xraw.s0) + (float)as_half(xraw.s1); \
+            asum += (float)as_half(xraw.s2) + (float)as_half(xraw.s3); \
+            asum += (float)as_half(xraw.s4) + (float)as_half(xraw.s5); \
+            asum += (float)as_half(xraw.s6) + (float)as_half(xraw.s7); \
+            BLK_MACRO(W_pack, total_rows, blk, TILE_FN, EXL3_DEC_M1_STEP); \
+        } \
+        asum = sub_group_reduce_add(asum); \
+        EPI_M1(acc, asum, Part); \
+        return; \
+    } \
+    float8 acc0 = (float8)(0.0f), asum0 = (float8)(0.0f); \
+    float8 acc1 = (float8)(0.0f), asum1 = (float8)(0.0f); \
+    __attribute__((opencl_unroll_hint(1))) \
+    for (int blk = ks_glob; blk < n_blk; blk += sk_step) { \
+        if (blk + sk_step < n_blk) { \
+            intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_pack, N * 4, total_rows, N * 4, (int2)(n0, (blk + sk_step) * (ROWS_PER_BLK))); \
+        } \
+        BLK_MACRO(W_pack, total_rows, blk, TILE_FN, EXL3_DEC_MB_STEP); \
+    } \
+    _Pragma("unroll") \
+    for (int __r = 0; __r < 8; ++__r) asum0[__r] = sub_group_reduce_add(asum0[__r]); \
+    if (M > 8) { \
+        _Pragma("unroll") \
+        for (int __r = 0; __r < 8; ++__r) asum1[__r] = sub_group_reduce_add(asum1[__r]); \
+    } \
+    const int n0_rows = min(M, 8); \
+    EXL3_DEC_SK_EPI_SLICE(acc0, asum0, 0, n0_rows, Part); \
+    if (M > 8) { \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        EXL3_DEC_SK_EPI_SLICE(acc1, asum1, 8, M - 8, Part); \
+    }
+
+#define EXL3_DEFINE_DENSE_DEC_SK(KNAME, ROWS_PER_BLK, BLK_MACRO, TILE_FN) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void KNAME( \
+    global const half* restrict A_f16, \
+    global const uint* restrict W_pack, \
+    global float*      restrict Part, \
+    const int M, const int N, const int K, const int apply_out_h128 \
+) { \
+    EXL3_DENSE_DEC_SK_BODY(ROWS_PER_BLK, BLK_MACRO, TILE_FN, EXL3_DEC_SK_EPI_M1, (int)get_group_id(0) * 128) \
+}
+
+EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b3,   6, EXL3_BLK_STEP_b3,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b4,   8, EXL3_BLK_STEP_b4,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b5,  10, EXL3_BLK_STEP_b5,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b6,  12, EXL3_BLK_STEP_b6,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b7,  14, EXL3_BLK_STEP_b7,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b8,  16, EXL3_BLK_STEP_b8,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b10, 20, EXL3_BLK_STEP_b10, exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b12, 24, EXL3_BLK_STEP_b12, exl3_b12_tile_f16_raw)
+EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b14, 28, EXL3_BLK_STEP_b14, exl3_b14_tile_f16_raw)
+EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b16, 32, EXL3_BLK_STEP_b16, exl3_b16_tile_f16_raw)
+
+// Pass 2: deterministic Split-K reduction + H8 + Svh -> BF16 or FP32 (Grid: (ceil(N/128), M, 1), Local: (128, 1, 1))
+#define EXL3_SK_REDUCE_BODY(STORE_FN) \
+    local float slm_r[8][16]; \
+    const int wg_n0 = (int)get_group_id(0) * 128; \
+    const int m     = (int)get_group_id(1); \
+    const int n_sg  = (int)get_sub_group_id(); \
+    const int lane  = (int)get_sub_group_local_id(); \
+    const int col   = wg_n0 + n_sg * 16 + lane; \
+    float acc = 0.0f; \
+    if (col < N) { \
+        const long row_off = (long)m * N + col; \
+        const long sk_stride = (long)M * N; \
+        for (int s = 0; s < SK; ++s) acc += Part[(long)s * sk_stride + row_off]; \
+    } \
+    slm_r[n_sg][lane] = acc; \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    if (col < N) { \
+        float res; \
+        if (apply_out_h128 != 0) { \
+            res = exl3_h8_row(slm_r[0][lane], slm_r[1][lane], slm_r[2][lane], slm_r[3][lane], \
+                              slm_r[4][lane], slm_r[5][lane], slm_r[6][lane], slm_r[7][lane], n_sg); \
+        } else { \
+            res = acc; \
+        } \
+        STORE_FN(Out + (long)m * N, col, res * (float)Svh[col]); \
+    }
+
+#define EXL3_DEFINE_DENSE_DEC_SK_REDUCE(KNAME, OUT_T, STORE_FN) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void KNAME( \
+    global const float* restrict Part, \
+    global const half*  restrict Svh, \
+    global OUT_T*       restrict Out, \
+    const int M, const int N, const int SK, const int apply_out_h128 \
+) { \
+    EXL3_SK_REDUCE_BODY(STORE_FN) \
+}
+
+#ifdef EXL3_DECODE128_ONLY
+// Each z plane owns one independent projection. Never share the rotated input:
+// the two Suh vectors can differ even when both projections read the same X.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void exl3_pair_rot(global const ushort* X, global const half* Suh0, global const half* Suh1,
+                          global half* A, int K) {
+    const int z = (int)get_group_id(2);
+    const int k = (int)get_group_id(0) * 128;
+    const ushort8 x = intel_sub_group_block_read_us8(X + k);
+    const ushort8 s = intel_sub_group_block_read_us8((global const ushort*)((z ? Suh1 : Suh0) + k));
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = intel_convert_as_bfloat16_float(x[j]) * (float)as_half(s[j]);
+    exl3_fwht128_sg16(v, (int)get_sub_group_local_id());
+    ushort8 h;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) h[j] = as_ushort((half)v[j]);
+    intel_sub_group_block_write_us8((global ushort*)(A + z * K + k), h);
+}
+
+// Flatten the two grids: wide parts need neither padding WGs nor a reduce launch.
+#define EXL3_PAIR_EPI_M1(ACC, ASUM, PART) { \
+    if (sk_num == 1) { \
+        EXL3_DEC_EPI_M1_TYPED(ACC, ASUM, Out, Svh, EXL3_DEC_STORE_BF16); \
+    } else { \
+        EXL3_DEC_SK_EPI_M1(ACC, ASUM, PART); \
+    } \
+}
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void exl3_pair_dec_b10(global const half* A_f16, global const uint* W0, global const uint* W1,
+                            global float* Part, global const half* Svh0, global const half* Svh1,
+                            global ushort* Out, int N0, int N1, int K) {
+    const int M = 1, apply_out_h128 = 1;
+    const int tile = (int)get_group_id(0) * 128;
+    const int second = tile >= N0;
+    const int N = second ? N1 : N0;
+    global const uint* W_pack = second ? W1 : W0;
+    global const half* Svh = second ? Svh1 : Svh0;
+    if (second) {
+        A_f16 += K;
+        if (get_num_groups(1) != 1) Part += N0 * get_num_groups(1);
+        Out += N0;
+    }
+    EXL3_DENSE_DEC_SK_BODY(20, EXL3_BLK_STEP_b10, exl3_tile_f16_raw_from_v4, EXL3_PAIR_EPI_M1, second ? tile - N0 : tile)
+}
+#undef EXL3_PAIR_EPI_M1
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void exl3_pair_reduce(global const float* Part, global const half* Svh0, global const half* Svh1,
+                            global ushort* Out, int N, int SK) {
+    const int M = 1, apply_out_h128 = 1;
+    global const half* Svh = get_group_id(2) ? Svh1 : Svh0;
+    Part += get_group_id(2) * N * SK;
+    Out += get_group_id(2) * N;
+    EXL3_SK_REDUCE_BODY(EXL3_DEC_STORE_BF16)
+}
+#endif
+EXL3_DEFINE_DENSE_DEC_SK_REDUCE(exl3_mul1_dense_dec_sk_reduce_bf16, ushort, EXL3_DEC_STORE_BF16)
+// FP32 out (the lm_head kernels' output type): DeepSeek-V4.1 compressor wkv / wgate.
+EXL3_DEFINE_DENSE_DEC_SK_REDUCE(exl3_mul1_dense_dec_sk_reduce_f32, float, EXL3_DEC_STORE_F32)
+#undef EXL3_SK_REDUCE_BODY
+
 // 4 lm_head FP32 Logits Decode Kernels (b8, b10, b12, b16 -> FP32 output)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_lmhead_dec_b8,  16, EXL3_BLK_STEP_b8,  exl3_tile_f16_raw_from_v4, float, EXL3_DEC_STORE_F32)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_lmhead_dec_b10, 20, EXL3_BLK_STEP_b10, exl3_tile_f16_raw_from_v4, float, EXL3_DEC_STORE_F32)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_lmhead_dec_b12, 24, EXL3_BLK_STEP_b12, exl3_b12_tile_f16_raw,     float, EXL3_DEC_STORE_F32)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_lmhead_dec_b16, 32, EXL3_BLK_STEP_b16, exl3_b16_tile_f16_raw,     float, EXL3_DEC_STORE_F32)
+
+// 10 slab-addressed grouped routed-MoE Decode Kernels (b3..b16, BF16 output, 1..16 rows per expert + dual projection)
+EXL3_DEFINE_MOE_DEC_SLAB(exl3_mul1_moe_dec_slab_b3,   6, EXL3_BLK_STEP_b3,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_MOE_DEC_SLAB(exl3_mul1_moe_dec_slab_b4,   8, EXL3_BLK_STEP_b4,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_MOE_DEC_SLAB(exl3_mul1_moe_dec_slab_b5,  10, EXL3_BLK_STEP_b5,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_MOE_DEC_SLAB(exl3_mul1_moe_dec_slab_b6,  12, EXL3_BLK_STEP_b6,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_MOE_DEC_SLAB(exl3_mul1_moe_dec_slab_b7,  14, EXL3_BLK_STEP_b7,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_MOE_DEC_SLAB(exl3_mul1_moe_dec_slab_b8,  16, EXL3_BLK_STEP_b8,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_MOE_DEC_SLAB(exl3_mul1_moe_dec_slab_b10, 20, EXL3_BLK_STEP_b10, exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_MOE_DEC_SLAB(exl3_mul1_moe_dec_slab_b12, 24, EXL3_BLK_STEP_b12, exl3_b12_tile_f16_raw)
+EXL3_DEFINE_MOE_DEC_SLAB(exl3_mul1_moe_dec_slab_b14, 28, EXL3_BLK_STEP_b14, exl3_b14_tile_f16_raw)
+EXL3_DEFINE_MOE_DEC_SLAB(exl3_mul1_moe_dec_slab_b16, 32, EXL3_BLK_STEP_b16, exl3_b16_tile_f16_raw)
 
 // --- Routed MoE Decode Kernel Generator ---
 // Grid: (ceil(N/128), gy, num_groups), Local: (512, 1, 1)
@@ -1846,7 +2470,7 @@ kernel void KNAME( \
     const int top_k, const int gs, const int is_m16, const int apply_out_h128 \
 ) { \
     local float slm_part[4][8][8][16]; \
-    local int   slm_pairs[16]; \
+    local int   slm_pairs[32]; \
     const int wg_n0 = (int)get_group_id(0) * 128; \
     const int is_up = (int)get_group_id(1); \
     const int u     = (int)get_group_id(2); \
@@ -1880,26 +2504,42 @@ kernel void KNAME( \
         const uint mask    = (uint)Grp[gs + u]; \
         const uint slot_lo = (uint)Grp[2 * gs + u]; \
         const uint slot_hi = (is_m16 != 0) ? (uint)Grp[3 * gs + u] : 0u; \
+        const uint slot_2  = (is_m16 >= 2) ? (uint)Grp[4 * gs + u] : 0u; \
+        const uint slot_3  = (is_m16 >= 2) ? (uint)Grp[5 * gs + u] : 0u; \
         n_tok = popcount(mask); \
         if (n_tok <= 0) return; \
         if (n_tok == 1) { \
             const int t = ctz(mask); \
-            const uint sl = (t < 8) ? ((slot_lo >> (4 * t)) & 0xFu) : ((slot_hi >> (4 * (t - 8))) & 0xFu); \
+            const uint sl = (t < 16) \
+                ? ((t < 8) ? ((slot_lo >> (4 * t)) & 0xFu) : ((slot_hi >> (4 * (t - 8))) & 0xFu)) \
+                : ((t < 24) ? ((slot_2 >> (4 * (t - 16))) & 0xFu) : ((slot_3 >> (4 * (t - 24))) & 0xFu)); \
             p0 = t * top_k + (int)sl; \
         } else { \
-            if (sg == 0 && lane == 0) { \
+            if (sg == 0 && is_m16 < 2) { \
+                /* Compact active tokens in ascending order, one lane per token. */ \
+                const uint bit = 1u << lane; \
+                const int rank = popcount(mask & (bit - 1u)); \
+                const uint slots = lane < 8 ? slot_lo : slot_hi; \
+                const int pv = lane * top_k + (int)((slots >> (4 * (lane & 7))) & 15u); \
+                const int first = sub_group_broadcast(pv, ctz(mask)); \
+                if (mask & bit) slm_pairs[rank] = pv; \
+                if (lane >= n_tok) slm_pairs[lane] = first; \
+            } else if (sg == 0 && lane == 0) { \
                 uint mb = mask; \
                 int idx = 0; \
                 int first_p = 0; \
-                while (mb != 0u && idx < 16) { \
+                while (mb != 0u && idx < 32) { \
                     const int t = ctz(mb); \
                     mb &= mb - 1u; \
-                    const uint sl = (t < 8) ? ((slot_lo >> (4 * t)) & 0xFu) : ((slot_hi >> (4 * (t - 8))) & 0xFu); \
+                    const uint sl = (t < 16) \
+                        ? ((t < 8) ? ((slot_lo >> (4 * t)) & 0xFu) : ((slot_hi >> (4 * (t - 8))) & 0xFu)) \
+                        : ((t < 24) ? ((slot_2 >> (4 * (t - 16))) & 0xFu) : ((slot_3 >> (4 * (t - 24))) & 0xFu)); \
                     const int pv = t * top_k + (int)sl; \
                     if (idx == 0) first_p = pv; \
                     slm_pairs[idx++] = pv; \
                 } \
-                for (; idx < 16; ++idx) slm_pairs[idx] = first_p; \
+                const int pad_lim = (idx + 7) & ~7; \
+                for (; idx < pad_lim && idx < 32; ++idx) slm_pairs[idx] = first_p; \
             } \
             barrier(CLK_LOCAL_MEM_FENCE); \
         } \
@@ -2028,7 +2668,9 @@ EXL3_DEFINE_MOE_DEC(exl3_mul1_moe_dec_b12, 24, EXL3_BLK_STEP_b12, exl3_b12_tile_
 #undef EXL3_MOE_GRP_STEP
 #undef EXL3_MOE_GRP4_STEP
 #undef EXL3_MOE_GRP2_STEP
+#undef EXL3_DEFINE_MOE_DEC_SLAB
 #undef EXL3_DEFINE_DENSE_DEC
+#undef EXL3_DENSE_DEC_BODY
 #undef EXL3_DEC_M1_STEP
 #undef EXL3_DEC_MB_STEP
 #undef EXL3_DEC_M1_PAIR
@@ -2465,6 +3107,82 @@ EXL3_DEFINE_MOE_PRE_I8(exl3_mul1_moe_pre_i8_b7,  14, EXL3_I8_BLK_b7)
 EXL3_DEFINE_MOE_PRE_I8(exl3_mul1_moe_pre_i8_b8,  16, EXL3_I8_BLK_b8)
 EXL3_DEFINE_MOE_PRE_I8(exl3_mul1_moe_pre_i8_b10, 20, EXL3_I8_BLK_b10)
 
+// --- Grouped routed-MoE Zero-Bias INT8 prefill over an expert slab (one slot holds all parts of one expert, as in the
+//     DeepSeek-V4.1 VRAM expert pool). Grid: (ceil(N/128), n_tiles, n_proj <= 2), Local: (128, 1, 1).
+//     Tile u = (slot Tiles[3u], first row Tiles[3u+1], rows Tiles[3u+2] in 1..128) of A_z [P, K] (INT8, Sx_z [K/128, P],
+//     Xhat_z [P] from exl3_moe_input_had128_actq_slab_g128); projection z's weights and svh sit at
+//     Slab + slot * slot_bytes + {w,svh}_off_z; rows are written to the same rows of Out_z [P, N]. Every row gets the
+//     arithmetic of exl3_mul1_dense_pre_i8_b* (same block loop and epilogue macros, rows are independent).
+#define EXL3_DEFINE_MOE_PRE_I8_SLAB(KNAME, ROWS_PER_BLK, I8_BLK_MACRO) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void KNAME( \
+    global const char*  A0_i8, \
+    global const float* Sx0, \
+    global const float* Xhat0, \
+    global const char*  A1_i8, \
+    global const float* Sx1, \
+    global const float* Xhat1, \
+    global const uchar* restrict Slab, \
+    global const int*   restrict Tiles, \
+    global ushort*      Out0, \
+    global ushort*      Out1, \
+    const ulong slot_bytes, const ulong w_off0, const ulong svh_off0, const ulong w_off1, const ulong svh_off1, \
+    const int P, const int N, const int K, const int apply_out_h128 \
+) { \
+    local float slm_epi[32][8][16]; \
+    const int tile  = (int)get_group_id(1); \
+    const int proj  = (int)get_group_id(2); \
+    const int wg_n0 = (int)get_group_id(0) * 128; \
+    const int n_sg  = (int)get_sub_group_id(); \
+    const int lane  = (int)get_sub_group_local_id(); \
+    const int n0    = wg_n0 + n_sg * 16; \
+    const int col   = n0 + lane; \
+    const int ch    = lane >> 3; \
+    const int start = Tiles[3 * tile + 1]; \
+    const int len   = Tiles[3 * tile + 2]; \
+    if (len <= 0) return; \
+    global const uchar* _slot = Slab + (ulong)Tiles[3 * tile] * slot_bytes; \
+    global const char*  restrict A_i8     = (proj != 0) ? A1_i8 : A0_i8; \
+    global const float* restrict Sx       = (proj != 0) ? Sx1 : Sx0; \
+    global const float* restrict Xhat_sum = (proj != 0) ? Xhat1 : Xhat0; \
+    global const uint*  restrict W_e      = (global const uint*)(_slot + ((proj != 0) ? w_off1 : w_off0)); \
+    global const half*  restrict Svh_e    = (global const half*)(_slot + ((proj != 0) ? svh_off1 : svh_off0)); \
+    global ushort*      restrict Out      = (proj != 0) ? Out1 : Out0; \
+    global const int* Perm = 0; \
+    const int n_blk      = K >> 7; \
+    const int total_rows = n_blk * (ROWS_PER_BLK); \
+    float8 c0_a = (float8)(0.0f), c1_a = (float8)(0.0f), c2_a = (float8)(0.0f), c3_a = (float8)(0.0f); \
+    float8 c4_a = (float8)(0.0f), c5_a = (float8)(0.0f), c6_a = (float8)(0.0f), c7_a = (float8)(0.0f); \
+    float8 c8_a = (float8)(0.0f), c9_a = (float8)(0.0f), c10_a = (float8)(0.0f), c11_a = (float8)(0.0f); \
+    float8 c12_a = (float8)(0.0f), c13_a = (float8)(0.0f), c14_a = (float8)(0.0f), c15_a = (float8)(0.0f); \
+    __attribute__((opencl_unroll_hint(1))) \
+    for (int blk = 0; blk < n_blk; ++blk) { \
+        if (blk + 1 < n_blk) { \
+            intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_e, N * 4, total_rows, N * 4, (int2)(n0, (blk + 1) * (ROWS_PER_BLK))); \
+            if (n_sg < 4 && n_sg * 32 < len) { \
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, P, K, (int2)((blk + 1) * 64,      start + n_sg * 32)); \
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, P, K, (int2)((blk + 1) * 64 + 32, start + n_sg * 32)); \
+            } \
+        } \
+        global const float* Sx_blk = Sx + (long)blk * P; \
+        I8_BLK_MACRO(W_e, total_rows, A_i8, P, start, len); \
+    } \
+    const float sv = (col < N) ? (float)Svh_e[col] : 0.0f; \
+    EXL3_PRE_I8_G128_STORE32(c0_a,  c1_a,  c2_a,  c3_a,   0, start, len, P, EXL3_PRE_STORE8_MOE); \
+    EXL3_PRE_I8_G128_STORE32(c4_a,  c5_a,  c6_a,  c7_a,  32, start, len, P, EXL3_PRE_STORE8_MOE); \
+    EXL3_PRE_I8_G128_STORE32(c8_a,  c9_a,  c10_a, c11_a, 64, start, len, P, EXL3_PRE_STORE8_MOE); \
+    EXL3_PRE_I8_G128_STORE32(c12_a, c13_a, c14_a, c15_a, 96, start, len, P, EXL3_PRE_STORE8_MOE); \
+}
+
+// 6 slab-grouped MoE Zero-Bias INT8 Prefill Kernels (b4, b5, b6, b7, b8, b10)
+EXL3_DEFINE_MOE_PRE_I8_SLAB(exl3_mul1_moe_pre_i8_slab_b4,   8, EXL3_I8_BLK_b4)
+EXL3_DEFINE_MOE_PRE_I8_SLAB(exl3_mul1_moe_pre_i8_slab_b5,  10, EXL3_I8_BLK_b5)
+EXL3_DEFINE_MOE_PRE_I8_SLAB(exl3_mul1_moe_pre_i8_slab_b6,  12, EXL3_I8_BLK_b6)
+EXL3_DEFINE_MOE_PRE_I8_SLAB(exl3_mul1_moe_pre_i8_slab_b7,  14, EXL3_I8_BLK_b7)
+EXL3_DEFINE_MOE_PRE_I8_SLAB(exl3_mul1_moe_pre_i8_slab_b8,  16, EXL3_I8_BLK_b8)
+EXL3_DEFINE_MOE_PRE_I8_SLAB(exl3_mul1_moe_pre_i8_slab_b10, 20, EXL3_I8_BLK_b10)
+
+#undef EXL3_DEFINE_MOE_PRE_I8_SLAB
 #undef EXL3_DEFINE_MOE_PRE_I8
 #undef EXL3_DEFINE_DENSE_PRE_I8
 #undef EXL3_I8_BLK_b4
@@ -2557,6 +3275,7 @@ kernel void KNAME( \
 }
 
 // 9 Dense Exact FP16 Prefill Kernels (b4..b16)
+EXL3_DEFINE_DENSE_PRE_F16(exl3_mul1_dense_pre_f16_b3,   6, EXL3_BLK_STEP_b3,  exl3_tile_f16_exact_from_v4)
 EXL3_DEFINE_DENSE_PRE_F16(exl3_mul1_dense_pre_f16_b4,   8, EXL3_BLK_STEP_b4,  exl3_tile_f16_exact_from_v4)
 EXL3_DEFINE_DENSE_PRE_F16(exl3_mul1_dense_pre_f16_b5,  10, EXL3_BLK_STEP_b5,  exl3_tile_f16_exact_from_v4)
 EXL3_DEFINE_DENSE_PRE_F16(exl3_mul1_dense_pre_f16_b6,  12, EXL3_BLK_STEP_b6,  exl3_tile_f16_exact_from_v4)

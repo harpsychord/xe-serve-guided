@@ -35,7 +35,7 @@ int main() {
     cfg.model_id = "stub";
     cfg.model_family = "qwen4";
     cfg.default_thinking = false;
-    assert(cfg.sse_keep_alive_interval == 30s);
+    assert(cfg.sse_keep_alive_interval == 15s);
     cfg.sse_keep_alive_interval = 45ms;
     std::atomic<int> calls{0};
     std::atomic<bool> pause{false};

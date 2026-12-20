@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace xe2 {
+
+// Breakpoints inside a prompt (strictly between cached_prefix and prompt_len) where a single-slot
+// lineage prefix cache should capture lightweight host checkpoints.
+//
+// Why these three positions matter for real agentic / multi-turn workloads:
+//   1. `system_prefix_tokens`: shared system prompt + tool schema boundary across separate sessions.
+//   2. `prompt_len - 1` when `prompt.back() == think_open_id`: many coding agents strip `<think>...</think>`
+//      from prior assistant turns before sending Turn N+1, so Turn N+1 diverges right BEFORE `<think>`.
+//      Snapping at `prompt_len - 1` turns a 0% miss into a 99.99% hit (~35x faster TTFT).
+//   3. `prompt_len`: prompt-end fallback when no pre-think split applies (e.g. --no-think or plain chat).
+struct LineageBreakpoints {
+    int system_pos = 0;    // 0 = disabled
+    int pre_think_pos = 0; // 0 = disabled (otherwise prompt_len - 1)
+    int history_think_pos = 0; // 0 = disabled (otherwise the last reasoning block inside the prompt, see below)
+    bool capture_prompt_end = false;
+};
+
+inline LineageBreakpoints plan_lineage_breakpoints(const std::vector<int>& prompt,
+                                                   int matched_len,
+                                                   int system_prefix_tokens,
+                                                   int think_open_id,
+                                                   bool allow_checkpoints) {
+    LineageBreakpoints bp;
+    if (!allow_checkpoints) return bp;
+    const int n = (int)prompt.size();
+    if (n < 2) return bp;
+
+    // System+tools boundary: only split if large enough to be worth a segment boundary.
+    if (system_prefix_tokens > matched_len &&
+        system_prefix_tokens >= 1024 &&
+        n - system_prefix_tokens >= 256) {
+        bp.system_pos = system_prefix_tokens;
+    }
+
+    // Reasoning of the latest assistant turn: clients often send it once and drop it on the next call, so that call
+    // shares the prompt only up to this block. Without a checkpoint here it would fall back to the system boundary.
+    if (think_open_id >= 0) {
+        for (int i = n - 2; i > std::max(matched_len, bp.system_pos); --i) {
+            if (prompt[(size_t)i] != think_open_id) continue;
+            bp.history_think_pos = i;
+            break;
+        }
+    }
+
+    // Pre-think boundary: right before a trailing `<think>` open token on multi-token prompts.
+    if (n >= 16 && think_open_id >= 0 && prompt.back() == think_open_id && matched_len < n - 1) {
+        bp.pre_think_pos = n - 1;
+    } else if (matched_len < n) {
+        bp.capture_prompt_end = true;
+    }
+    return bp;
+}
+
+// Single-slot lineage prefix cache for engines whose large KV caches (DeepSeek-V4.1 compressed KV +
+// indexer keys, GLM-5.3 sparse MLA KV + indexer keys) remain resident in VRAM indexed by position
+// 0..pos-1 while only compact recurrent/ring state (5–85 MiB) is snapshotted in host RAM.
+//
+// Invariant:
+//   - Every stored checkpoint `c` has `c.tokens` as a strict prefix of `live_tokens_`
+//     (and strictly ascending lengths `ckpt[0].len < ckpt[1].len < ... <= live_tokens_.size()`).
+//   - Therefore VRAM KV rows `0 .. c.tokens.size()-1` are guaranteed untouched as long as we have
+//     only appended tokens >= `c.tokens.size()`.
+//   - When restoring checkpoint `c`, all deeper checkpoints (`len > c.tokens.size()`) are dropped
+//     before suffix prefill overwrites VRAM rows `>= c.tokens.size()`.
+//   - On any aborted/failed forward, call `invalidate_live()` (fail-closed) so corrupted GPU state
+//     is never reused.
+template <typename SnapshotT>
+class LineagePrefixCache {
+public:
+    enum class MatchKind { Miss, Live, Snapshot };
+
+    struct Match {
+        MatchKind kind = MatchKind::Miss;
+        int matched_len = 0;
+        const SnapshotT* snapshot = nullptr;
+        int miss_pos = -1;
+        std::string miss_reason;
+    };
+
+    explicit LineagePrefixCache(bool enabled = true, uint64_t max_bytes = 512ULL << 20, size_t max_checkpoints = 4)
+        : enabled_(enabled), max_bytes_(max_bytes), max_checkpoints_(max_checkpoints) {}
+
+    bool enabled() const { return enabled_; }
+    uint64_t max_bytes() const { return max_bytes_; }
+    uint64_t cur_bytes() const { return cur_bytes_; }
+    size_t num_checkpoints() const { return checkpoints_.size(); }
+    bool live_valid() const { return live_valid_; }
+    int live_len() const { return (int)live_tokens_.size(); }
+
+    // Counters for observability / telemetry.
+    uint64_t hits_live = 0;
+    uint64_t hits_snap = 0;
+    uint64_t misses = 0;
+    uint64_t saved_tokens = 0;
+
+    static int lcp_len(const std::vector<int>& a, const std::vector<int>& b, int limit) {
+        const int lim = std::min({(int)a.size(), (int)b.size(), limit});
+        int i = 0;
+        while (i < lim && a[(size_t)i] == b[(size_t)i]) ++i;
+        return i;
+    }
+
+    // Tokens match_and_prepare() could reuse, without changing anything.
+    int reusable_len(const std::vector<int>& prompt) const {
+        if (!enabled_) return 0;
+        const int n = (int)prompt.size();
+        const int live = (int)live_tokens_.size();
+        if (live_valid_ && live > 0 && live < n && lcp_len(live_tokens_, prompt, live) == live) return live;
+        for (size_t i = checkpoints_.size(); i-- > 0;) {
+            const int len = (int)checkpoints_[i].tokens.size();
+            if (len < n && lcp_len(checkpoints_[i].tokens, prompt, len) == len) return len;
+        }
+        return 0;
+    }
+
+    // Longest sequence held here: what a prompt that does not continue it would push out.
+    int held_tokens() const {
+        size_t n = live_valid_ ? live_tokens_.size() : 0;
+        for (const auto& c : checkpoints_) n = std::max(n, c.tokens.size());
+        return (int)n;
+    }
+
+    // Find the longest reusable strict prefix (< prompt.size()) of `prompt`.
+    // Must leave at least 1 token to evaluate so the engine produces logits for the first output token.
+    // On a Snapshot hit, returns a pointer into an internal stable copy (copied out by caller before
+    // any subsequent mutation) and truncates deeper lineage checkpoints that will be overwritten.
+    Match match_and_prepare(const std::vector<int>& prompt, bool need_spec, SnapshotT* out_snap) {
+        Match m;
+        if (!enabled_) {
+            clear();
+            m.miss_pos = -1;
+            return m;
+        }
+        const int n_prompt = (int)prompt.size();
+        if (n_prompt <= 1) {
+            clear();
+            m.miss_pos = 0;
+            m.miss_reason = "empty";
+            ++misses;
+            return m;
+        }
+
+        // 1. Live VRAM extension (zero H2D restore!).
+        if (live_valid_ && (!need_spec || live_has_spec_) &&
+            !live_tokens_.empty() && (int)live_tokens_.size() < n_prompt) {
+            const int n_live = (int)live_tokens_.size();
+            if (lcp_len(live_tokens_, prompt, n_live) == n_live) {
+                m.kind = MatchKind::Live;
+                m.matched_len = n_live;
+                ++hits_live;
+                saved_tokens += (uint64_t)n_live;
+                return m;
+            }
+        }
+
+        // 2. Deepest matching host-RAM lineage checkpoint.
+        bool saw_mode_mismatch = false;
+        int best_lcp = 0;
+        if (live_valid_ && !live_tokens_.empty()) {
+            best_lcp = std::max(best_lcp, lcp_len(live_tokens_, prompt, n_prompt - 1));
+            if (need_spec && !live_has_spec_ && best_lcp == (int)live_tokens_.size()) saw_mode_mismatch = true;
+        }
+        for (int i = (int)checkpoints_.size() - 1; i >= 0; --i) {
+            const auto& c = checkpoints_[(size_t)i];
+            const int clen = (int)c.tokens.size();
+            if (clen <= 0) continue;
+            const int common = lcp_len(c.tokens, prompt, std::min(clen, n_prompt - 1));
+            best_lcp = std::max(best_lcp, common);
+            if (clen < n_prompt && common == clen) {
+                if (need_spec && !c.has_spec) {
+                    saw_mode_mismatch = true;
+                    continue;
+                }
+                if (out_snap) *out_snap = c.snap;
+                // Truncate lineage after `clen` because upcoming suffix prefill overwrites VRAM >= clen.
+                truncate_after(clen);
+                live_tokens_ = c.tokens;
+                live_has_spec_ = c.has_spec;
+                live_valid_ = true;
+                m.kind = MatchKind::Snapshot;
+                m.matched_len = clen;
+                m.snapshot = out_snap;
+                ++hits_snap;
+                saved_tokens += (uint64_t)clen;
+                return m;
+            }
+        }
+
+        // 3. Miss: upcoming fresh prefill from 0 overwrites VRAM from position 0.
+        const bool was_empty = !live_valid_ && checkpoints_.empty();
+        m.miss_pos = was_empty ? 0 : best_lcp;
+        m.miss_reason = was_empty ? "empty" : (saw_mode_mismatch ? "mode_mismatch_spec" : "token_mismatch");
+        clear();
+        ++misses;
+        return m;
+    }
+
+    // Record a lightweight boundary checkpoint along the active lineage.
+    // Preserves strict ascending length order and enforces `max_bytes_` and `max_checkpoints_`.
+    bool record_checkpoint(const std::vector<int>& tokens_prefix, bool has_spec, uint64_t bytes, SnapshotT snap) {
+        if (!enabled_ || max_bytes_ == 0 || max_checkpoints_ == 0) return false;
+        if (tokens_prefix.empty() || bytes > max_bytes_) return false;
+        const int len = (int)tokens_prefix.size();
+
+        // Remove any existing checkpoint at >= len so strict ascending lineage invariant holds.
+        truncate_after(len - 1);
+
+        // Enforce checkpoint count & byte budget; prefer keeping the earliest (system) checkpoint when evicting.
+        while (!checkpoints_.empty() &&
+               (checkpoints_.size() >= max_checkpoints_ || cur_bytes_ + bytes > max_bytes_)) {
+            const size_t victim = (checkpoints_.size() >= 2) ? 1 : 0;
+            cur_bytes_ -= checkpoints_[victim].bytes;
+            checkpoints_.erase(checkpoints_.begin() + (ptrdiff_t)victim);
+        }
+        if (cur_bytes_ + bytes > max_bytes_) return false;
+
+        checkpoints_.push_back(Entry{tokens_prefix, has_spec, bytes, std::move(snap)});
+        cur_bytes_ += bytes;
+        return true;
+    }
+
+    // Commit live VRAM state at the end of a completed turn.
+    void set_live(std::vector<int> tokens, bool has_spec) {
+        if (!enabled_) return;
+        // Drop any checkpoint that is no longer a prefix of `tokens`.
+        const int n = (int)tokens.size();
+        size_t keep = 0;
+        while (keep < checkpoints_.size()) {
+            const int clen = (int)checkpoints_[keep].tokens.size();
+            if (clen > n || lcp_len(checkpoints_[keep].tokens, tokens, clen) != clen) break;
+            ++keep;
+        }
+        while (checkpoints_.size() > keep) {
+            cur_bytes_ -= checkpoints_.back().bytes;
+            checkpoints_.pop_back();
+        }
+        live_tokens_ = std::move(tokens);
+        live_has_spec_ = has_spec;
+        live_valid_ = true;
+    }
+
+    // Fail-closed invalidation on mid-prefill abort or error (GPU KV may be partially written).
+    void invalidate_all() { clear(); }
+
+    void clear() {
+        checkpoints_.clear();
+        cur_bytes_ = 0;
+        live_tokens_.clear();
+        live_has_spec_ = false;
+        live_valid_ = false;
+    }
+
+private:
+    struct Entry {
+        std::vector<int> tokens;
+        bool has_spec = false;
+        uint64_t bytes = 0;
+        SnapshotT snap;
+    };
+
+    void truncate_after(int max_len) {
+        while (!checkpoints_.empty() && (int)checkpoints_.back().tokens.size() > max_len) {
+            cur_bytes_ -= checkpoints_.back().bytes;
+            checkpoints_.pop_back();
+        }
+    }
+
+    bool enabled_ = true;
+    uint64_t max_bytes_ = 512ULL << 20;
+    size_t max_checkpoints_ = 4;
+    uint64_t cur_bytes_ = 0;
+    std::vector<Entry> checkpoints_;
+    std::vector<int> live_tokens_;
+    bool live_has_spec_ = false;
+    bool live_valid_ = false;
+};
+
+} // namespace xe2

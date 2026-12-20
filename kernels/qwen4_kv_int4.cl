@@ -19,9 +19,7 @@ inline float bf16_to_f32(ushort b) {
     return as_float(((uint)b) << 16);
 }
 inline ushort f32_to_bf16(float f) {
-    uint u = as_uint(f);
-    uint lsb = (u >> 16) & 1u;
-    return (ushort)((u + 0x7FFFu + lsb) >> 16);
+    return intel_convert_bfloat16_as_ushort(f);
 }
 
 // 8 consecutive dims of a packed row (one dword) as unscaled values.
@@ -557,6 +555,7 @@ inline uint qsa3_tile_mask(const int J, const int tl, const int is_sparse, const
     return am;
 }
 
+#ifndef QWEN4_KV_INT4_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_qsa_xmx_prefill_v2_i4(
     global const ushort* restrict q_in,       // [M, Hq, 256]
@@ -817,3 +816,4 @@ kernel void qwen4_qsa_xmx_prefill_v2_i4(
 #undef QSA3_XT
 #undef QSA3_VT
 #undef QSA3_KT
+#endif // QWEN4_KV_INT4_DECODE128_ONLY

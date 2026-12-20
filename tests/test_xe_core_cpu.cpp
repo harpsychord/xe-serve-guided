@@ -277,6 +277,19 @@ void test_vmem_pool() {
     check(b.prepare_write(pool2, 1, cp) == XeCowStatus::Exclusive && copies == 1, "vmem: exclusive write copies nothing");
     check(b.prepare_write(pool2, 9, cp) == XeCowStatus::BadIndex, "vmem: out-of-range index refused");
     check(pool2.page(b.at(1)).owner == XePageOwner::Kv, "vmem: COW copy keeps the owner class");
+    {
+        // Regression: throwing copy callback must release the freshly acquired page (zero leak).
+        const size_t free_before = pool2.free_count();
+        const XePageId old0 = b.at(0);
+        bool caught = false;
+        try {
+            (void)b.prepare_write(pool2, 0, [](XePageId, XePageId) { throw std::runtime_error("copy boom"); });
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        check(caught && pool2.free_count() == free_before && b.at(0) == old0 && pool2.page(old0).refcount == 2,
+              "vmem: throwing copy callback releases fresh page and preserves old mapping");
+    }
     b.release_all(pool2);
     b.release_all(pool2);
     check(pool2.free_count() == 5, "vmem: release_all idempotent, shared pages survive in parent");

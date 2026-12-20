@@ -11,6 +11,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace xe2 {
@@ -23,15 +24,33 @@ struct SamplingParams {
     float min_p = 0.0f;
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;
+    int penalty_last_n = 64; // default 64 (matches llama.cpp; 0 uses entire generated response for presence/frequency penalties)
     float repetition_penalty = 1.0f;
     int logprob_top = -1; // negative disables reporting, including for greedy decoding
     // Server-internal hard veto (not a client sampling knob): currently the reasoning close token
     // after a prompt that already closed reasoning. CPU selection must treat it as -inf.
     int suppressed_token_id = -1;
+    // Engine-side loop guards (RFC #167): abort degenerate n-gram cycles with finish_reason
+    // "repetition", and cap the wall-clock budget from admission to the last token with
+    // finish_reason "timeout" (0 = unlimited). Both limits are opt-in.
+    bool repetition_guard = false;
+    int repetition_guard_window = 64; // tokens remembered for the repetition guard (>= 16)
+    float max_generation_seconds = 0.0f;
+    static constexpr size_t kMaxLogitBias = 1024;
+    std::vector<std::pair<int32_t, float>> logit_bias; // sorted, unique token IDs
 
     bool reports_logprobs() const { return logprob_top >= 0; }
-    bool has_penalties() const {
+    bool has_history_penalties() const {
         return presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f;
+    }
+    bool has_penalties() const {
+        return has_history_penalties() || !logit_bias.empty();
+    }
+    bool vetoes(int id) const {
+        if (id == suppressed_token_id) return true;
+        const auto it = std::lower_bound(logit_bias.begin(), logit_bias.end(), id,
+            [](const auto& entry, int token) { return entry.first < token; });
+        return it != logit_bias.end() && it->first == id && it->second <= -100.0f;
     }
     bool needs_cpu_selection() const { return temperature > 0.0f || has_penalties() || reports_logprobs(); }
     bool uses_gpu_topk() const {
@@ -41,17 +60,32 @@ struct SamplingParams {
 
 class TokenPenaltyState {
     std::unordered_map<int, int> gen_counts_;
-    std::unordered_set<int> prompt_seen_;
+    std::unordered_set<int> repetition_seen_; // prompt plus generated tokens evicted from recent_
+    std::vector<int> recent_; // ring allocated only for windowed presence/frequency penalties
+    size_t oldest_recent_ = 0;
 
 public:
     void seed_prompt(const std::vector<int>& prompt) {
-        prompt_seen_.clear();
-        prompt_seen_.insert(prompt.begin(), prompt.end());
+        repetition_seen_.clear();
+        repetition_seen_.insert(prompt.begin(), prompt.end());
     }
     void push_generated(int token) { ++gen_counts_[token]; }
     void pop_generated(int token) {
         auto it = gen_counts_.find(token);
         if (it != gen_counts_.end() && --it->second == 0) gen_counts_.erase(it);
+    }
+    void push_generated(int token, const SamplingParams& p) {
+        push_generated(token);
+        if (p.penalty_last_n <= 0 || (p.frequency_penalty == 0.0f && p.presence_penalty == 0.0f)) return;
+        if (recent_.size() < static_cast<size_t>(p.penalty_last_n)) {
+            recent_.push_back(token);
+            return;
+        }
+        const int evicted = recent_[oldest_recent_];
+        if (p.repetition_penalty != 1.0f) repetition_seen_.insert(evicted);
+        pop_generated(evicted);
+        recent_[oldest_recent_] = token;
+        if (++oldest_recent_ == recent_.size()) oldest_recent_ = 0;
     }
     void apply_to_logits(float* logits, int vocab, const SamplingParams& p) const {
         const auto adjust = [&](int token, int count) {
@@ -64,9 +98,14 @@ public:
         };
         for (const auto& [token, count] : gen_counts_) adjust(token, count);
         if (p.repetition_penalty != 1.0f) {
-            for (int token : prompt_seen_) {
+            for (int token : repetition_seen_) {
                 if (!gen_counts_.contains(token)) adjust(token, 0);
             }
+        }
+        for (auto [id, bias] : p.logit_bias) {
+            if (id < 0 || id >= vocab) continue;
+            if (bias <= -100.0f) logits[id] = -std::numeric_limits<float>::infinity();
+            else if (std::isfinite(logits[id])) logits[id] += bias;
         }
     }
 };
@@ -100,6 +139,11 @@ inline const SamplingFilterOption* sampling_filter_for_flag(std::string_view fla
 
 inline void copy_sampling_filters(const SamplingParams& from, SamplingParams& to) {
     for (const auto& option : sampling_filter_options) to.*option.field = from.*option.field;
+    to.penalty_last_n = from.penalty_last_n;
+    to.repetition_guard = from.repetition_guard;
+    to.repetition_guard_window = from.repetition_guard_window;
+    to.max_generation_seconds = from.max_generation_seconds;
+    to.logit_bias = from.logit_bias;
 }
 
 } // namespace xe2

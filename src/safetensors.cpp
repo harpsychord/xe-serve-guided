@@ -26,7 +26,7 @@ namespace {
 size_t dtype_itemsize(const std::string& dt) {
     if (dt == "F32" || dt == "I32" || dt == "U32") return 4;
     if (dt == "BF16" || dt == "F16" || dt == "I16" || dt == "U16") return 2;
-    if (dt == "I8" || dt == "U8" || dt == "F8_E4M3" || dt == "F8_E5M2" || dt == "BOOL") return 1;
+    if (dt == "I8" || dt == "U8" || dt == "F8_E4M3" || dt == "F8_E5M2" || dt == "F8_E8M0" || dt == "BOOL") return 1;
     if (dt == "F64" || dt == "I64" || dt == "U64") return 8;
     throw std::runtime_error("Unsupported safetensors dtype: " + dt);
 }
@@ -197,6 +197,13 @@ SafetensorsStore::H2DStream::fds_for(const SafetensorsStore& st, uint32_t file_i
 void SafetensorsStore::H2DStream::upload(const SafetensorsStore& st, const TensorView& tv, void* dst_dev) {
     if (tv.nbytes == 0) return;
     if (dst_dev == nullptr) throw std::invalid_argument("H2DStream::upload: null destination");
+    if (is_virtual(tv)) {
+        std::vector<uint8_t> host(tv.nbytes);
+        st.virtual_fill(tv)(host.data());
+        l0_.h2d(dst_dev, host.data(), tv.nbytes);
+        l0_.sync();
+        return;
+    }
     if (tv.file_idx >= st.num_files()) {
         throw std::runtime_error("H2DStream::upload: tensor file index out of range");
     }
@@ -227,6 +234,37 @@ void SafetensorsStore::H2DStream::upload(const SafetensorsStore& st, const Tenso
     l0_.sync();
 }
 
+void SafetensorsStore::H2DStream::read_host(const SafetensorsStore& st, const TensorView& tv, void* dst_host) {
+    if (tv.nbytes == 0) return;
+    if (dst_host == nullptr) throw std::invalid_argument("H2DStream::read_host: null destination");
+    if (is_virtual(tv)) {
+        st.virtual_fill(tv)(dst_host);
+        return;
+    }
+    if (tv.file_idx >= st.num_files()) throw std::runtime_error("H2DStream::read_host: tensor file index out of range");
+    const auto& mf = st.files_.at(tv.file_idx);
+    if (tv.file_off > mf.size || tv.nbytes > mf.size - tv.file_off) {
+        throw std::runtime_error("H2DStream::read_host: tensor byte range exceeds its shard");
+    }
+    if (tv.nbytes < kMinStreamBytes) {
+        st.read_tensor(tv, dst_host);
+        return;
+    }
+    ensure_stage();
+    const Fds& f = fds_for(st, tv.file_idx);
+    size_t done = 0;
+    int bank = 0;
+    while (done < tv.nbytes) {
+        const size_t len = std::min(kChunkBytes, tv.nbytes - done);
+        size_t skew = 0;
+        stream_pread_range_exact(f.dir, f.buf, tv.file_off + done, len,
+                                 stage_[bank], kStageCap, skew, direct_ok_);
+        std::memcpy(static_cast<uint8_t*>(dst_host) + done, stage_[bank] + skew, len);
+        done += len;
+        bank ^= 1;
+    }
+}
+
 void SafetensorsStore::h2d_from_tensor(L0Runtime& l0, const TensorView& tv, void* dst_dev) const {
     H2DStream stream(l0);
     stream.upload(*this, tv, dst_dev);
@@ -237,6 +275,10 @@ void SafetensorsStore::h2d_from_tensor(L0Runtime& l0, const TensorView& tv, void
 void SafetensorsStore::read_tensor(const TensorView& tv, void* dst_host) const {
     if (tv.nbytes == 0) return;
     if (dst_host == nullptr) throw std::invalid_argument("read_tensor: null destination");
+    if (is_virtual(tv)) {
+        virtual_fill(tv)(dst_host);
+        return;
+    }
     if (tv.file_idx >= files_.size()) throw std::runtime_error("read_tensor: tensor file index out of range");
     const auto& mf = files_.at(tv.file_idx);
     if (tv.file_off > mf.size || tv.nbytes > mf.size - tv.file_off) {
@@ -289,6 +331,25 @@ void SafetensorsStore::close_all() {
     }
     files_.clear();
     tensors_.clear();
+    virtuals_.clear();
+}
+
+const std::function<void(void*)>& SafetensorsStore::virtual_fill(const TensorView& tv) const {
+    if (!is_virtual(tv) || tv.file_off >= virtuals_.size()) throw std::runtime_error("SafetensorsStore: not a virtual tensor");
+    return virtuals_[(size_t)tv.file_off];
+}
+
+void SafetensorsStore::add_virtual(const std::string& name, const std::string& dtype, const std::vector<int64_t>& shape,
+                                   size_t nbytes, std::function<void(void*)> fill) {
+    if (!fill) throw std::invalid_argument("add_virtual: empty fill function for " + name);
+    TensorView tv;
+    tv.nbytes = nbytes;
+    tv.dtype = dtype;
+    tv.shape = shape;
+    tv.file_idx = kVirtualFile;
+    tv.file_off = virtuals_.size();
+    if (!tensors_.emplace(name, tv).second) throw std::runtime_error("add_virtual: tensor already exists: " + name);
+    virtuals_.push_back(std::move(fill));
 }
 
 void SafetensorsStore::open_dir(const std::string& model_dir) {
@@ -296,6 +357,10 @@ void SafetensorsStore::open_dir(const std::string& model_dir) {
     std::vector<std::string> shards;
     std::string index_path = model_dir + "/model.safetensors.index.json";
     std::ifstream idx_in(index_path);
+    if (!idx_in) {
+        index_path = model_dir + "/consolidated.safetensors.index.json";
+        idx_in.open(index_path);
+    }
     if (idx_in) {
         std::string txt((std::istreambuf_iterator<char>(idx_in)), std::istreambuf_iterator<char>());
         JsonVal j = JsonParser::parse(txt);
@@ -303,8 +368,11 @@ void SafetensorsStore::open_dir(const std::string& model_dir) {
         std::map<std::string, size_t> shard_counts;
         auto is_optional_tensor = [](const std::string& name) {
             return name.rfind("mtp.", 0) == 0 ||
+                   name.rfind("mtp_", 0) == 0 ||
                    name.rfind("model.visual.", 0) == 0 ||
                    name.rfind("visual.", 0) == 0 ||
+                   name.rfind("vision_encoder.", 0) == 0 ||
+                   name.rfind("vision_language_adapter.", 0) == 0 ||
                    name.rfind("model.language_model.ngram_", 0) == 0 ||
                    name.rfind("ngram_", 0) == 0;
         };
@@ -325,6 +393,10 @@ void SafetensorsStore::open_dir(const std::string& model_dir) {
             }
             shards.push_back(full);
         }
+    } else if (::access((model_dir + "/model.safetensors").c_str(), R_OK) == 0) {
+        shards.push_back(model_dir + "/model.safetensors");
+    } else if (::access((model_dir + "/consolidated.safetensors").c_str(), R_OK) == 0) {
+        shards.push_back(model_dir + "/consolidated.safetensors");
     } else {
         shards.push_back(model_dir + "/model.safetensors");
     }

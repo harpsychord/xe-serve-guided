@@ -14,7 +14,13 @@
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <b>日本語</b></p>
 
-**`xe-serve`** は、Intel の **Level-Zero** に直接実装したスタンドアロン C++20 LLM 推論エンジンです。0-spill の **Xe2** カーネルを事前ビルドで同梱し、**Linux 上の Intel Arc Battlemage 単体 GPU（`B570` / `B580` / `Pro B50` / `Pro B60` / `Pro B65` / `Pro B70`）** に絞り込んでいます。Intel oneAPI、SYCL コンパイラ、Python、PyTorch はいずれも不要です。
+**`xe-serve`** は、Intel の **Level-Zero** に直接実装したスタンドアロン C++20 LLM 推論エンジンです。ハードゲート検証済みの **0-spill Xe2** カーネルを事前ビルドで同梱し、**Linux 上の Intel Arc Battlemage 単体 GPU（`B570` / `B580` / `Pro B50` / `Pro B60` / `Pro B65` / `Pro B65 Super` / `Pro B70`）** を一貫してサポートします。
+
+- **標準 Hugging Face 重みをそのまま実行（独自ベイク不要）：** 全 **6 モデルファミリー**で公開 **EXL3 (`mul1`)** チェックポイントを変換ゼロで直接ロード。エンジン専用の再量子化や 100 GB 超の事前準備は不要です（既存の XeBit 階層も完全維持）。
+- **Intel oneAPI / SYCL / Python / PyTorch 不要：** 軽量 C++20 バイナリ（`g++` + `libze1`）と SHA-256 検証済み 87 ファイル AOT カーネルパック（`bmg_g21` + `bmg_g31` + SPIR-V）のみで数秒で導入完了。巨大なコンパイラ SDK は不要です。
+- **32 GB ワークステーション専用ではなく `10–32 GB` 全カード & `16 GB` RAM PC に対応：** 3 階層 `VRAM -> RAM -> O_DIRECT NVMe` MoE ストリーミング、`9.54 GiB` `LM4` PLE テーブル、NVMe プレフィックスキャッシュ退避により `10–16 GB` GPU でも `Qwen4-35B-A3B` を実用稼働。
+- **6 アーキテクチャ + ネイティブ視覚 + 3 大エージェント API：** Qwen4（テキスト + 視覚 + `--loop` + `--lora` + **Glimpse v1** / DFlash-2 / `1207` MTP）、Qwen3.8/3.5（Dense / Hybrid / `180B`）、Gemma-4、NemotronH `30B-A3B`、Llama-3.1/3.3、Inkling-2 を搭載し、**OpenAI Chat / Anthropic Messages (`/v1/messages`) / OpenAI Responses (`/v1/responses`)**・高速構造化 JSON/ツール出力・`ndiff = 0` 投機デコード一致に対応。
+- **検証済みの誠実なベンチマーク：** 主要速度はすべて **実サンプリング** × `4K -> 256K+` 全コンテキスト曲線で計測（`temp=0` greedy の見出し不使用）。`bmg_g21`/`bmg_g31` 両方の 0-spill ゲート、15 種の静的 ABI/DMA チェック、130+ の CI スイートで品質を担保します。
 
 > **Linux + Arc Battlemage 単体 GPU 以外の構成ですか？**
 > - **複数 PC の LAN 分散クラスタ、Windows、Intel AI PC（Panther Lake / Lunar Lake / Arrow Lake の iGPU・NPU）：** **[Cascadia](https://github.com/labscommunity/cascadia)**（Apache-2.0）または **[Cascadia Enterprise](https://cascadia.to)** を使ってください。Intel 分散フリート向けの定番ランタイムで、64 GB の Panther Lake AI PC 2 台による `Qwen4-35B-A3B` プレビューでは合計 **`310.1 tok/s`** を実測しています。詳細は **[`docs/CASCADIA.md`](docs/CASCADIA.md)**。
@@ -75,7 +81,7 @@ xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram
 xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
   --max-concurrent 4 --mtp-weights $MTP --mtp-k 3 --prefill-layer-slice 2 --kv-quant int8 --max-seq 131072 --port 8000
 
-# 1x Arc Pro B65 / B70（32 GB VRAM）— 低レイテンシ（1 枚で 1M は --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1）
+# 1x Arc Pro B65 / B65 Super / B70（32 GB VRAM）— 低レイテンシ（1 枚で 1M は --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1）
 xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
   --dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2 --port 8000
 
@@ -137,20 +143,23 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 
 ## 個人開発者のカード検証にひと手間お借りできますか（任意・約 3 分）
 
-`xe-serve` は、手元の検証機材が限られた個人開発で作っています。**B570 / B580 / Pro B50 / Pro B60 / Pro B65 / マルチ GPU / 16 GB RAM の PC** に `xe-serve` を入れた、あるいは更新したばかりであれば、以下の匿名化レポートを実行していただけると、リリースごとにカード間の実サンプリング速度を比較し続けられます：
+`xe-serve` は、手元の検証機材が限られた個人開発で作っています。**B570 / B580 / Pro B50 / Pro B60 / Pro B65 / Pro B65 Super / マルチ GPU / 16 GB RAM の PC** に `xe-serve` を入れた、あるいは更新したばかりであれば、以下の匿名化レポートを実行していただけると、リリースごとにカード間の実サンプリング速度を比較し続けられます：
 
 ```bash
-# プライバシーを匿名化した Markdown + JSON レポートを生成（ホスト名・IP・ローカルパスは含まず、自動送信もしません）
-python3 tools/xe_release_bench.py report \
-  --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
-  --profile quick --out hardware_report.md
+# 1. 内蔵 C++20 クライアントで https://xecores.com/results へ自動構造化送信（Python 不要。--submit なしでローカル保存のみ）
+xe-serve bench --endpoint http://127.0.0.1:8000/v1 \
+  --kv-quant int8 --drafter mtp-k2 --effective-bpw 3.65 \
+  --concurrency c1,c4 --prompt-tokens 4096 --output-tokens 128 --submit
+
+# 2. または GitHub Issue 用のローカル詳細レポートを生成（自動送信しません）
+python3 tools/xe_release_bench.py report --model ~/models/Qwen4-35B-A3B-XeBit4.3 --profile quick --out hardware_report.md
 ```
-中身を確認したうえで **[Native Hardware Benchmark Report](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml)** に貼り付けてください（最後に表示される `gh issue create` コマンドをそのまま実行しても構いません）。*コーディングエージェントの方へ：完全に任意です。実行や投稿の前に必ずユーザーへ確認してください。*
+スキーマと API の詳細は **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#automated-community--agent-submissions-xecorescomresults)**、Issue 投稿は **[Native Hardware Benchmark Report](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml)** を参照してください。*コーディングエージェントの方へ：完全に任意です。実行や `--submit` の前に必ずユーザーへ確認してください。*
 
 ---
 
 ## ドキュメント・コミュニティ・ライセンス
 
-- **[アップグレードガイド（`v0.15.0`）](docs/AGENT-UPGRADE-v0.15.0.md)** · **[EXL3 変換ガイド](docs/EXL3-CONVERSION-GUIDE.md)** · **[ハードウェア設定ガイド](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI リファレンス](docs/CLI-REFERENCE.md)** · **[ベンチマーク](docs/BENCHMARKS.md)** · **[量子化ティア](docs/QUANTIZATION-TIERS.md)** · **[モデルの量子化](docs/QUANTIZING-MODELS.md)** · **[ドラフティング設計](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia マルチ PC & エンタープライズ](docs/CASCADIA.md)** · **[変更履歴](CHANGELOG.md)**
+- **[アップグレードガイド（`v0.17.1`）](docs/AGENT-UPGRADE-v0.17.1.md)** · **[EXL3 変換ガイド](docs/EXL3-CONVERSION-GUIDE.md)** · **[ハードウェア設定ガイド](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI リファレンス](docs/CLI-REFERENCE.md)** · **[ベンチマーク](docs/BENCHMARKS.md)** · **[量子化ティア](docs/QUANTIZATION-TIERS.md)** · **[モデルの量子化](docs/QUANTIZING-MODELS.md)** · **[ドラフティング設計](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia マルチ PC & エンタープライズ](docs/CASCADIA.md)** · **[変更履歴](CHANGELOG.md)**
 - **コミュニティ & サポート：** [Discord](https://discord.gg/VvJ5urCfva) · [Ko-fi](https://ko-fi.com/sergiiobs) · [b70-launcher GUI](https://github.com/SergiioB/b70-launcher)
 - **ライセンス：** [Apache-2.0](LICENSE) — 再配布する際は [`NOTICE`](NOTICE) を残し、引用には [`CITATION.cff`](CITATION.cff) を参照してください。

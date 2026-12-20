@@ -2,12 +2,15 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "exl3_dense_dec_sk.hpp"
 #include "exl3_dense_prefill.hpp"
 #include "gemma4_config.hpp"
 #include "gemma4_exl3.hpp"
 #include "gemma4_prefix_cache.hpp"
 #include "l0_runtime.hpp"
 #include "safetensors.hpp"
+#include "sampler.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <memory>
@@ -15,6 +18,64 @@
 #include <vector>
 
 namespace xe2 {
+
+// ---- Gemma-4 routed-expert cache policy (pure host index helpers, no device calls) ----
+//
+// The routed experts are mirrored in pinned host RAM once at load; VRAM holds K slots per layer. Every load is a
+// host -> device copy from that mirror, and an eviction only drops a slot mapping: the host copy is authoritative,
+// so no D2H overwrite is ever issued (and none may be added).
+//
+// Victim selection is LFU with periodic decay (ties by oldest stamp), not plain LRU: decoded tokens keep reusing a
+// hot expert every step, and plain LRU wipes that set on the first prefill wave. Frequencies are counts of routed
+// uses (decode steps and prefill chunks); every kGemma4MoeLfuDecayOps uses every entry is halved so a once-hot
+// expert eventually fades and cannot pin a slot forever.
+inline constexpr uint32_t kGemma4MoeLfuCap = 65000u;
+inline constexpr uint32_t kGemma4MoeLfuDecayOps = 2048u;
+
+inline void gemma4_moe_lfu_add(std::vector<uint16_t>& freq, uint32_t& ops, int expert, uint32_t weight = 1u,
+                               uint32_t decay_ops = kGemma4MoeLfuDecayOps) {
+    if (expert < 0 || expert >= (int)freq.size()) return;
+    uint16_t& f = freq[(size_t)expert];
+    const uint64_t sum = (uint64_t)f + weight;
+    f = (uint16_t)std::min<uint64_t>(sum, kGemma4MoeLfuCap);
+    ops += weight;
+    if (decay_ops != 0 && ops >= decay_ops) {
+        for (uint16_t& x : freq) x >>= 1;
+        ops = 0;
+    }
+}
+
+// Colder slot: lower expert frequency first, then older stamp, then lower slot index (deterministic).
+inline bool gemma4_moe_lfu_colder(int slot_a, int slot_b, const std::vector<uint64_t>& stamp,
+                                  const std::vector<int32_t>& expert_of, const std::vector<uint16_t>& freq) {
+    const auto f = [&](int s) -> uint16_t {
+        const int e = expert_of[(size_t)s];
+        return (e >= 0 && e < (int)freq.size()) ? freq[(size_t)e] : (uint16_t)0;
+    };
+    const uint16_t fa = f(slot_a), fb = f(slot_b);
+    if (fa != fb) return fa < fb;
+    if (stamp[(size_t)slot_a] != stamp[(size_t)slot_b]) return stamp[(size_t)slot_a] < stamp[(size_t)slot_b];
+    return slot_a < slot_b;
+}
+
+// Victim slot for a load: slots touched at/after protect_tick belong to the current step and are never evicted.
+// Returns -1 when every slot is protected (the caller fails closed).
+inline int gemma4_moe_lfu_victim(const std::vector<uint64_t>& stamp, const std::vector<int32_t>& expert_of,
+                                 const std::vector<uint16_t>& freq, int slots, uint64_t protect_tick) {
+    int best = -1;
+    for (int s = 0; s < slots; ++s) {
+        if (stamp[(size_t)s] >= protect_tick) continue;
+        if (best < 0 || gemma4_moe_lfu_colder(s, best, stamp, expert_of, freq)) best = s;
+    }
+    return best;
+}
+
+// Split-K partial scratch only needs the split count of the deepest bucket reachable up to max_seq (sliding layers
+// never exceed 16 splits); allocating 128 for a 32K context wastes ~25 MiB on 12-16 GB cards.
+inline int gemma4_decode_alloc_splits(int max_seq) {
+    if (max_seq <= 0) return 16;
+    return std::max(16, gemma4_decode_split_shape(max_seq - 1).ns_full);
+}
 
 enum class KvDtype { BF16 = 0, BF16_SHARED = 1, INT8_SHARED = 2 };
 
@@ -105,6 +166,7 @@ public:
     // Loaded zebin modules & cached kernels
     std::string kernel_dir_;
     ze_module_handle_t mod_ops_ = nullptr;
+    ze_module_handle_t mod_ops_128_ = nullptr;
     ze_module_handle_t mod_dec_ = nullptr;
     ze_module_handle_t mod_dpas_ = nullptr;
     ze_module_handle_t mod_exl3_ = nullptr;
@@ -127,6 +189,7 @@ public:
     ze_kernel_handle_t k_exl3_moe_in_gu_f16_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_i8_ = nullptr;
     ze_kernel_handle_t k_exl3_dense_dec_[kExl3NumAllBitrates] = {};
+    Exl3DecSk exl3_sk_;   // Split-K dense decode for narrow-N projections (src/exl3_dense_dec_sk.hpp)
     ze_kernel_handle_t k_exl3_lmhead_dec_[kExl3NumAllBitrates] = {};
     ze_kernel_handle_t k_exl3_dense_pre_i8_[kExl3NumI8Bitrates] = {};
     ze_kernel_handle_t k_exl3_dense_pre_f16_[kExl3NumAllBitrates] = {};
@@ -150,9 +213,15 @@ public:
     ze_kernel_handle_t k_attn_su_int8_ = nullptr;
     ze_kernel_handle_t k_attn_pre_su_bf16_ = nullptr;
     ze_kernel_handle_t k_attn_pre_su_int8_ = nullptr;
+    ze_kernel_handle_t k_attn_pre_xmx_su_bf16_ = nullptr;
+    ze_kernel_handle_t k_attn_pre_xmx_su_int8_ = nullptr;
     ze_kernel_handle_t k_gelu_mul_ = nullptr;
     ze_kernel_handle_t k_pre_ffn_triple_ = nullptr;
     ze_kernel_handle_t k_router_gemv_ = nullptr;
+    // 26B-A4B prefill (M > max_decode_batch_): 8-row router and table RoPE, bit-identical to the M = 1 kernels.
+    ze_kernel_handle_t k_router_rows8_ = nullptr;
+    ze_kernel_handle_t k_qkv_rope_tab_ = nullptr;
+    void* d_rope_tab_[2] = {};   // (cos, sin) [max_seq, rope_angles] for sliding [0] and full [1] layers
     ze_kernel_handle_t k_router_topk_ = nullptr;
     ze_kernel_handle_t k_moe_reduce_ = nullptr;
     ze_kernel_handle_t k_post_ffn_ = nullptr;
@@ -182,6 +251,8 @@ public:
     ze_kernel_handle_t k_argmax_s2_ = nullptr;
     ze_kernel_handle_t k_topk_s1_ = nullptr;
     ze_kernel_handle_t k_topk_s2_ = nullptr;
+    ze_kernel_handle_t k_mass_s1_ = nullptr;
+    ze_kernel_handle_t k_mass_s2_ = nullptr;
     ze_kernel_handle_t k_dpas_m8_sk4_128_ = nullptr;
     ze_kernel_handle_t k_dpas_m8_sk8_128_ = nullptr;
     ze_kernel_handle_t k_dpas_m16_sk4_128_ = nullptr;
@@ -256,6 +327,8 @@ public:
     void* d_topk_part_idx_ = nullptr;
     void* d_topk_val_ = nullptr;
     void* d_topk_idx_ = nullptr;
+    void* d_mass_part_ = nullptr;
+    void* d_mass_ = nullptr;
 
     // Pre-allocated XMX prefill & bucketed-MoE scratch (zero per-chunk allocs!)
     void* d_xi8_ = nullptr;          // int8[max_batch, 8192]
@@ -298,11 +371,23 @@ public:
     // bucket 2: 2048..8191 (16/16); bucket 3: 8192..32767 (16/32);
     // bucket 4: 32768..65535 (16/64); bucket 5: >= 65536 (16/128).
     ze_command_list_handle_t graph_m1_[6] = {};
+    ze_command_list_handle_t graph_m1_topk_[6] = {};
+    ze_command_list_handle_t graph_m1_mass_[6] = {};
+    float graph_m1_mass_temp_ = 0.0f;
+    int   m1_sample_hint_ = 0;       // 0 = argmax, 1 = topk64, 2 = topk64+mass
+    float m1_mass_hint_temp_ = 0.0f;
+    bool  m1_topk_ready_ = false;
+    bool  m1_mass_ready_ = false;
+    float m1_mass_ready_temp_ = 0.0f;
+    bool  m1_topk_consumed_ = false;
     ze_command_list_handle_t graph_verify_[9][6] = {};
     ze_command_list_handle_t graph_verify_inv_[9][6] = {}; // m_invariant verify graphs
     int* h_graph_tok_ = nullptr;
     int* h_graph_pos_ = nullptr;
     int* h_graph_out_ = nullptr;
+    float* h_topk_val_ = nullptr;
+    int*   h_topk_idx_ = nullptr;
+    float* h_mass_ = nullptr;
     bool use_graph_replay_ = true;
     bool imm_dirty_ = true;
 
@@ -318,6 +403,8 @@ public:
         std::vector<int32_t> expert_of;      // [K] -> expert, -1 = empty
         std::vector<uint64_t> stamp;         // [K] tick of last use
         std::vector<uint64_t> mark;          // [num_experts] tick that last counted this expert in a step
+        std::vector<uint16_t> freq;          // [num_experts] decayed LFU routed-use frequency
+        uint32_t freq_ops = 0;               // routed uses since the last frequency halving
     };
     struct MoeWave { int rows0 = 0, rows1 = 0, tiles0 = 0, tiles1 = 0; std::vector<std::pair<int,int>> loads; };
     struct MoeCacheStats {
@@ -344,6 +431,10 @@ public:
     int* h_moe_tiles_ = nullptr;   // pinned [max_tiles * 3] prefill (slot, start, len)
     int* h_moe_nt_ = nullptr;      // pinned [64] tiles per wave
     std::vector<MoeWave> moe_waves_;
+    // Reused host staging for moe_cache_route_range (no per-layer heap allocations in decode).
+    std::vector<uint8_t> moe_route_seen_;
+    std::vector<int> moe_route_uniq_;
+    std::vector<std::pair<int,int>> moe_route_loads_;
     MoeCacheStats moe_stats_;
 
     // DFlash target taps (enable_dflash_taps): every forward copies the hidden state AFTER target layer L
@@ -381,7 +472,7 @@ public:
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool force_prefill_w4a8 = false,
-                       bool m_invariant = false);
+                       bool m_invariant = false, bool compute_topk = false);
     // Split-KV bucket of a decode step whose last row sits at position p (graph_m1_ / graph_verify_ index).
     static int decode_bucket(int p) { return gemma4_decode_bucket(p); }
     // Full-attention decode / verify (M <= 8) of one layer into `out`: the split-K XMX kernel for E4B
@@ -392,6 +483,7 @@ public:
     void launch_dpas_preq(const PackedLinear& lin, void* out, int M);
     void launch_full_attn_decode(const Gemma4LayerWeights& lw, void* q, void* positions, void* out, int M, int Hq, int ns_full);
     void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
+    void read_top64_and_mass(float temperature, GpuTop64Mass& out);
     void read_all_logits(float* dst, int rows) {
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();
@@ -401,6 +493,9 @@ public:
     }
     // Scores rows [row0, row0 + rows) of the latest non-verify prefill forward.
     void read_prefill_logits_rows(int row0, int rows, float* dst);
+    bool exl3_deferred_softcap() const noexcept {
+        return lm_head_exl3_.is_exl3 && cfg_.final_logit_softcapping > 0.0f;
+    }
 
 private:
     int eval_prefill_rows_ = 0; // rows in d_hidden_ from the latest successful non-verify forward
@@ -424,9 +519,17 @@ private:
     void moe_cache_prefill(const Gemma4LayerWeights& lw, int M);
     int moe_cache_victim(MoeLayerCache& lc) const;
     void record_m1_graphs();
+    ze_command_list_handle_t get_or_record_m1_topk_graph(int bucket);
+    ze_command_list_handle_t get_or_record_m1_mass_graph(int bucket, float temperature);
     ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket, bool m_inv);
     void enqueue_step_body(int M, int ns_sliding, int ns_full, bool compute_lm_head, void* logits_ptr, bool force_w4a8 = false,
-                           bool m_inv = false);
+                           bool m_inv = false, int out_mode = 0, float mass_temp = 0.0f);
+    void invalidate_m1_sample_cache() noexcept {
+        if (m1_topk_ready_ && !m1_topk_consumed_) m1_sample_hint_ = 0;
+        m1_topk_ready_ = false;
+        m1_mass_ready_ = false;
+        m1_topk_consumed_ = false;
+    }
 };
 
 } // namespace xe2

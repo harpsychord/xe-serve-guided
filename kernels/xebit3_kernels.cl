@@ -559,6 +559,7 @@ kernel void NAME(                                                               
 
 DEFINE_XEBIT3_DPAS_TALL(xebit3_dpas_m64_n16_wg16,  64, 16)
 
+#ifndef XEBIT3_DECODE128_ONLY
 // M=65..128 per tile, 256-GRF only: the same integer DPAS and epilogue expression as above with the memory pattern of
 // the INT4 prefill kernel: 32-row activation reads, one 128-K block of W and A prefetched ahead, 2D block writes, and
 // tiles ordered in panels of PANEL_N columns so neighbouring threads share activation rows.
@@ -660,12 +661,12 @@ kernel void NAME(                                                               
         _Pragma("unroll") for (int r = 0; r < 8; r++)                                            \
             sx_v[r] = (m0 + 8 * i + r < M) ? Sx[m0 + 8 * i + r] : 0.0f;                          \
         const float8 fv = convert_float8(acc[i]) * (sx_v * dc) + bc;                             \
-        ushort8 out_bf;                                                                          \
+        ushort out_bf[8];                                                                        \
         _Pragma("unroll") for (int r = 0; r < 8; r++)                                            \
             out_bf[r] = intel_convert_bfloat16_as_ushort(fv[r]);                                 \
         if (n0 + 16 <= N && m0 + 8 * i + 8 <= M) {                                               \
             intel_sub_group_2d_block_write_16b_8r16x1c(                                          \
-                (global void*)C_bf16, N * 2, M, N * 2, (int2)(n0, m0 + 8 * i), (private ushort*)&out_bf); \
+                (global void*)C_bf16, N * 2, M, N * 2, (int2)(n0, m0 + 8 * i), out_bf);          \
         } else if (col < N) {                                                                    \
             _Pragma("unroll") for (int r = 0; r < 8; r++) {                                      \
                 const int row = m0 + 8 * i + r;                                                  \
@@ -859,3 +860,4 @@ kernel void xebit3_dpas_m256_n256(
     X3_256_ST2(c4, d4, 32); X3_256_ST2(c5, d5, 40); X3_256_ST2(c6, d6, 48); X3_256_ST2(c7, d7, 56);
     #undef X3_256_ST2
 }
+#endif // XEBIT3_DECODE128_ONLY

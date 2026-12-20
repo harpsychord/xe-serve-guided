@@ -15,12 +15,29 @@
 
 #include "json_mini.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace xe2 {
+
+// Default wrap-up cue injected right before the closing reasoning tag when a positive thinking budget is hit.
+// Pass --thinking-budget-message "" (or "none") / JSON "thinking_budget_message": "" to force-close immediately.
+inline constexpr const char* kDefaultThinkingBudgetMessage =
+    "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
+
+inline std::string normalize_thinking_budget_message(const std::string& raw) {
+    std::string lower;
+    lower.reserve(raw.size());
+    for (unsigned char c : raw) lower.push_back(static_cast<char>(std::tolower(c)));
+    if (lower == "none" || lower == "off") return "";
+    if (lower == "default") return kDefaultThinkingBudgetMessage;
+    return raw;
+}
 
 // The control tokens that delimit one model family's reasoning block (Tokenizer::reasoning_block).
 struct ReasoningBlock {
@@ -38,10 +55,14 @@ public:
 
     // tool_call_id (optional, tool requests): a tool-call start token inside the block ends it too, so
     // the budget never forces close_id_ into the middle of a tool call.
-    ThinkingBudget(int budget_tokens, bool starts_in_thinking, int open_id, int close_id, int tool_call_id = -1)
-        : ThinkingBudget(budget_tokens, starts_in_thinking, ReasoningBlock{open_id, 0, close_id, false}, tool_call_id) {}
+    // close_prefix_tokens (optional): tokenized wrap-up message emitted before close_id_ when budget_ > 0 is hit.
+    ThinkingBudget(int budget_tokens, bool starts_in_thinking, int open_id, int close_id, int tool_call_id = -1,
+                   std::vector<int> close_prefix_tokens = {})
+        : ThinkingBudget(budget_tokens, starts_in_thinking, ReasoningBlock{open_id, 0, close_id, false}, tool_call_id,
+                         std::move(close_prefix_tokens)) {}
 
-    ThinkingBudget(int budget_tokens, bool starts_in_thinking, const ReasoningBlock& block, int tool_call_id = -1)
+    ThinkingBudget(int budget_tokens, bool starts_in_thinking, const ReasoningBlock& block, int tool_call_id = -1,
+                   std::vector<int> close_prefix_tokens = {})
         : budget_(budget_tokens), open_id_(block.open_id), close_id_(block.close_id), tool_call_id_(tool_call_id),
           open_tail_(block.open_tail), reopens_(block.reopens) {
         if (budget_ < 0 || close_id_ < 0) {
@@ -53,6 +74,18 @@ public:
         } else {
             phase_ = Phase::Disabled;
         }
+        if (phase_ != Phase::Disabled) {
+            if (budget_ > 0) {
+                force_seq_.reserve(close_prefix_tokens.size() + 1);
+                for (int tid : close_prefix_tokens) {
+                    if (tid >= 0 && tid != close_id_ && tid != open_id_ &&
+                        (tool_call_id_ < 0 || tid != tool_call_id_)) {
+                        force_seq_.push_back(tid);
+                    }
+                }
+            }
+            force_seq_.push_back(close_id_);
+        }
     }
 
     bool enabled() const { return phase_ != Phase::Disabled; }
@@ -60,15 +93,23 @@ public:
     int budget() const { return budget_; }
     int thinking_tokens() const { return thinking_tokens_; }
     bool forced() const { return forced_; }
+    bool has_close_prefix() const { return force_seq_.size() > 1; }
+    size_t force_seq_len() const { return force_seq_.size(); }
 
     // No later token can change what the budget does, so drafted tokens may pass without it.
     bool settled() const { return phase_ == Phase::Disabled || (phase_ == Phase::Closed && !reopens_); }
 
     bool must_force_close() const {
-        return phase_ == Phase::InThink && tail_left_ == 0 && thinking_tokens_ >= budget_;
+        return phase_ == Phase::InThink && tail_left_ == 0 && (thinking_tokens_ >= budget_ || force_idx_ > 0);
     }
 
     int forced_close_token() const { return close_id_; }
+
+    int next_forced_token() const {
+        if (force_seq_.empty()) return close_id_;
+        if (injected_once_ && force_idx_ == 0) return close_id_;
+        return force_idx_ < force_seq_.size() ? force_seq_[force_idx_] : close_id_;
+    }
 
     void on_token(int tok) {
         if (phase_ == Phase::Disabled) return;
@@ -79,6 +120,7 @@ public:
                 if (phase_ == Phase::BeforeThink) thinking_tokens_ = 0;
                 phase_ = Phase::InThink;
                 tail_left_ = open_tail_;
+                force_idx_ = 0;
             }
             return;
         }
@@ -86,6 +128,7 @@ public:
         if (tok == close_id_ || (tool_call_id_ >= 0 && tok == tool_call_id_)) {
             phase_ = Phase::Closed;
             tail_left_ = 0;
+            force_idx_ = 0;
         } else if (tail_left_ > 0) {
             --tail_left_;
         } else {
@@ -93,51 +136,77 @@ public:
         }
     }
 
-    // One serial decode step: once the budget is spent the close token replaces the step's token and pick() is not
-    // called (forced = true); otherwise pick() selects the token and the budget counts it.
+    // How many verify rows in [0 .. k] may be sampled from target logits before a forced token occupies a row.
+    // Probing does not mutate state, so callers can stop sampling before forced rows and keep penalty/RNG history exact.
+    int sampleable_rows(const int* draft_toks, int k) const {
+        if (phase_ == Phase::Disabled) return k + 1;
+        ThinkingBudget probe = *this;
+        for (int d = 0; d < k; ++d) {
+            if (probe.must_force_close()) return d;
+            probe.on_token(draft_toks[d]);
+        }
+        return probe.must_force_close() ? k : (k + 1);
+    }
+
+    // One serial decode step: once the budget is spent, emits the next forced token (wrap-up message then close_id_)
+    // without calling pick() (forced = true); otherwise pick() selects the token and the budget counts it.
     template <class PickFn>
     int step(PickFn&& pick, bool& forced) {
         forced = must_force_close();
-        if (forced) return apply_step(-1);
+        if (forced) return consume_forced();
         const int tok = pick();
         on_token(tok);
         return tok;
     }
 
-    // Serial / prefill first-token step: forces close_id_ if the budget is already reached.
+    // Serial / prefill first-token step: forces next wrap-up/close token if the budget is already reached.
     int apply_step(int tok) {
         if (phase_ == Phase::Disabled) return tok;
-        if (must_force_close()) {
-            tok = close_id_;
-            forced_ = true;
-        }
+        if (must_force_close()) return consume_forced();
         on_token(tok);
         return tok;
     }
 
     // Speculative verify step (MTP & DFlash-2): call BEFORE commit_verify(v_toks, pos, 1 + n_acc).
-    // Truncates n_acc at the exact draft index where the budget fires and replaces bonus with close_id_,
+    // Truncates n_acc at the exact draft index where the budget fires and replaces bonus with the next forced token,
     // matching serial decode token-for-token and KV-for-KV.
     void apply_verify(const int* draft_toks, int& n_acc, int& bonus) {
         if (phase_ == Phase::Disabled) return;
         for (int d = 0; d < n_acc; ++d) {
             if (must_force_close()) {
                 n_acc = d;
-                bonus = close_id_;
-                forced_ = true;
-                on_token(bonus);
+                bonus = consume_forced();
                 return;
             }
             on_token(draft_toks[d]);
         }
         if (must_force_close()) {
-            bonus = close_id_;
-            forced_ = true;
+            bonus = consume_forced();
+            return;
         }
         on_token(bonus);
     }
 
 private:
+    int consume_forced() {
+        forced_ = true;
+        // Reopened blocks after the wrap-up message already fired close immediately with close_id_.
+        if (force_seq_.empty() || (injected_once_ && force_idx_ == 0)) {
+            phase_ = Phase::Closed;
+            tail_left_ = 0;
+            force_idx_ = 0;
+            return close_id_;
+        }
+        const int tok = force_seq_[force_idx_++];
+        if (force_idx_ >= force_seq_.size()) {
+            phase_ = Phase::Closed;
+            tail_left_ = 0;
+            force_idx_ = 0;
+            injected_once_ = true;
+        }
+        return tok;
+    }
+
     Phase phase_ = Phase::Disabled;
     int budget_ = -1;
     int open_id_ = -1;
@@ -148,6 +217,9 @@ private:
     int tail_left_ = 0;
     int thinking_tokens_ = 0;
     bool forced_ = false;
+    std::vector<int> force_seq_;
+    size_t force_idx_ = 0;
+    bool injected_once_ = false;
 };
 
 // The serve-path half of the rule for whether a request's budget can be honoured (request_thinking_budget in
@@ -204,6 +276,35 @@ inline bool parse_thinking_token_budget(const JsonVal& body, int default_budget,
         return false;
     }
     out_budget = static_cast<int>(iv);
+    return true;
+}
+
+// Parses optional thinking_budget_message (or reasoning.budget_message / chat_template_kwargs.thinking_budget_message).
+// Empty string, "none", or "off" disables message injection (raw single-token force close); null inherits default_msg.
+inline bool parse_thinking_budget_message(const JsonVal& body, const std::string& default_msg,
+                                          std::string& out_msg, std::string& err) {
+    out_msg = normalize_thinking_budget_message(default_msg);
+    const JsonVal* ctk = (body.has("chat_template_kwargs") && body.at("chat_template_kwargs").type == JsonVal::Object)
+                             ? &body.at("chat_template_kwargs") : nullptr;
+    const JsonVal* r = (body.has("reasoning") && body.at("reasoning").type == JsonVal::Object)
+                           ? &body.at("reasoning") : nullptr;
+
+    const JsonVal* val = nullptr;
+    const char* field = nullptr;
+    if (body.has("thinking_budget_message") && body.at("thinking_budget_message").type != JsonVal::Null) {
+        val = &body.at("thinking_budget_message"); field = "thinking_budget_message";
+    } else if (r && r->has("budget_message") && r->at("budget_message").type != JsonVal::Null) {
+        val = &r->at("budget_message"); field = "reasoning.budget_message";
+    } else if (ctk && ctk->has("thinking_budget_message") && ctk->at("thinking_budget_message").type != JsonVal::Null) {
+        val = &ctk->at("thinking_budget_message"); field = "chat_template_kwargs.thinking_budget_message";
+    }
+
+    if (!val) return true;
+    if (val->type != JsonVal::String) {
+        err = std::string(field) + " must be a string";
+        return false;
+    }
+    out_msg = normalize_thinking_budget_message(val->str);
     return true;
 }
 

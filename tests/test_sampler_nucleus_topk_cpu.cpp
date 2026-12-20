@@ -306,7 +306,10 @@ int main() {
     SamplingParams q; q.temperature = 1.0f; q.top_p = 0.95f;
     q.top_k = 20; check(!Sampler::nucleus_from_topk_ok(q), "top_k > 0 is not this path", 20);
     q.top_k = 0; q.top_p = 1.0f; check(!Sampler::nucleus_from_topk_ok(q), "top_p = 1 keeps the whole tail", 1);
-    q.top_p = 0.95f; q.min_p = 0.05f; check(!Sampler::nucleus_from_topk_ok(q), "min_p changes the kept set", 5);
+    q.top_p = 0.95f; q.min_p = 0.05f; check(Sampler::nucleus_from_topk_ok(q), "min_p in [0,1] is supported on the certified top-k path", 5);
+    q.min_p = 1.0f; check(Sampler::nucleus_from_topk_ok(q), "min_p == 1 is supported on the certified top-k path", 10);
+    q.min_p = 1.1f; check(!Sampler::nucleus_from_topk_ok(q), "min_p > 1 is not this path", 11);
+    q.min_p = -0.1f; check(!Sampler::nucleus_from_topk_ok(q), "negative min_p is not this path", -1);
     q.min_p = 0.0f; q.temperature = 0.0f; check(!Sampler::nucleus_from_topk_ok(q), "greedy is not sampling", 0);
     q.temperature = 1.0f; q.top_p = 0.0f; check(!Sampler::nucleus_from_topk_ok(q), "top_p = 0 keeps nothing", 0);
     q.top_p = -0.5f; check(!Sampler::nucleus_from_topk_ok(q), "negative top_p keeps nothing", 0);

@@ -406,11 +406,13 @@ void Gemma4DFlashDrafter::alloc_scratch() {
     const size_t H = cfg_.hidden_size, I = cfg_.intermediate_size;
     const size_t Hq = cfg_.num_heads, Hkv = cfg_.num_kv_heads, D = cfg_.head_dim, V = cfg_.vocab_size;
     const size_t R = kMaxBlock;
+    const size_t ING = kDraftSliceRows; // context ingest always runs in 8-row slices
+    const size_t DRAFT = (size_t)max_draft(); // propose rows 1..K, K <= 7
     num_lm_wg_ = (int)((V + 1023) / 1024);
-    d_ctx_in_   = l0_.alloc_device(R * n_taps_ * H * 2, 64);
-    d_fc_out_   = l0_.alloc_device(R * H * 2, 64);
-    d_ctx_norm_ = l0_.alloc_device(R * H * 2, 64);
-    d_ctx_kv_   = l0_.alloc_device(R * 2 * Hkv * D * 2, 64);
+    d_ctx_in_   = l0_.alloc_device(ING * n_taps_ * H * 2, 64);
+    d_fc_out_   = l0_.alloc_device(ING * H * 2, 64);
+    d_ctx_norm_ = l0_.alloc_device(ING * H * 2, 64);
+    d_ctx_kv_   = l0_.alloc_device(ING * 2 * Hkv * D * 2, 64);
     d_h_        = l0_.alloc_device(R * H * 2, 64);
     if (!cfg_.dspine_gate_tensor.empty()) d_h_alt_ = l0_.alloc_device(R * H * 2, 64);
     {
@@ -435,20 +437,21 @@ void Gemma4DFlashDrafter::alloc_scratch() {
     d_xsx_      = l0_.alloc_device(R * sizeof(float), 64);
     d_anchor_   = l0_.alloc_device(64, 64);
     d_blk_toks_ = l0_.alloc_device(R * sizeof(int), 64);
-    d_logits_   = l0_.alloc_device(8 * V * sizeof(float), 64);
-    d_wg_val_   = l0_.alloc_device(R * num_lm_wg_ * sizeof(float), 64);
-    d_wg_idx_   = l0_.alloc_device(R * num_lm_wg_ * sizeof(int), 64);
-    d_out_tok_  = l0_.alloc_device(R * sizeof(int), 64);
-    d_tk_part_val_ = l0_.alloc_device(R * 128 * 64 * sizeof(float), 64);
-    d_tk_part_idx_ = l0_.alloc_device(R * 128 * 64 * sizeof(int), 64);
-    d_tk_val_   = l0_.alloc_device(R * 64 * sizeof(float), 64);
-    d_tk_idx_   = l0_.alloc_device(R * 64 * sizeof(int), 64);
+    // The full-vocab BF16 draft head buffer is unused with the compact INT8 head: skip its 8 * V * 4 B.
+    if (compact_v_ == 0) d_logits_ = l0_.alloc_device((size_t)kDraftSliceRows * V * sizeof(float), 64);
+    d_wg_val_   = l0_.alloc_device(DRAFT * num_lm_wg_ * sizeof(float), 64);
+    d_wg_idx_   = l0_.alloc_device(DRAFT * num_lm_wg_ * sizeof(int), 64);
+    d_out_tok_  = l0_.alloc_device(kDraftSliceRows * sizeof(int), 64);
+    d_tk_part_val_ = l0_.alloc_device(kDraftSliceRows * 128 * 64 * sizeof(float), 64);
+    d_tk_part_idx_ = l0_.alloc_device(kDraftSliceRows * 128 * 64 * sizeof(int), 64);
+    d_tk_val_   = l0_.alloc_device(kDraftSliceRows * 64 * sizeof(float), 64);
+    d_tk_idx_   = l0_.alloc_device(kDraftSliceRows * 64 * sizeof(int), 64);
     h_anchor_   = static_cast<int*>(l0_.alloc_host(64, 64));
     h_blk_toks_ = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
     for (size_t i = 0; i < R; ++i) h_blk_toks_[i] = cfg_.mask_token_id;
-    h_out_tok_  = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
-    h_tk_val_   = static_cast<float*>(l0_.alloc_host(R * 64 * sizeof(float), 64));
-    h_tk_idx_   = static_cast<int*>(l0_.alloc_host(R * 64 * sizeof(int), 64));
+    h_out_tok_  = static_cast<int*>(l0_.alloc_host(kDraftSliceRows * sizeof(int), 64));
+    h_tk_val_   = static_cast<float*>(l0_.alloc_host(kDraftSliceRows * 64 * sizeof(float), 64));
+    h_tk_idx_   = static_cast<int*>(l0_.alloc_host(kDraftSliceRows * 64 * sizeof(int), 64));
 }
 
 // XE_G4DF_COMPACT_V: row-wise INT8 VNNI of the first compact_v_ rows of the tied embedding head (same rounding as

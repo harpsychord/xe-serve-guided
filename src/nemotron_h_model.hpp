@@ -119,12 +119,16 @@ public:
     void read_verify_logits(int row, float* dst);
     void read_verify_topk(int row, int K, float* out_val, int* out_idx);
     void read_verify_top64_and_mass(int row, float temperature, GpuTop64Mass& out);
+    // Batched variants: enqueue all n_rows in-order and pay one l0_.sync() instead of n_rows sequential syncs.
+    void read_verify_topk_batch(int n_rows, int K, float* out_val, int* out_idx);
+    void read_verify_top64_and_mass_batch(int n_rows, float temperature, GpuTop64Mass* out);
     // Debug / tests: every Mamba conv state then every SSM state, layer order (bytes as on the device).
     std::vector<uint8_t> read_recurrent_state();
     int next_pos() const { return next_pos_; }
 
 private:
     friend class NemotronHDFlashDrafter;
+    friend struct NemotronHPrefixAccess;
     ze_module_handle_t mod_xe2_ = nullptr, mod_moe_ = nullptr, mod_moe_pre_ = nullptr, mod_i8_ = nullptr, mod_i8_pre_ = nullptr;
     ze_kernel_handle_t k_embed_ = nullptr, k_rmsnorm_ = nullptr, k_add_rmsnorm_ = nullptr, k_fwht_ = nullptr,
                        k_i8_ = nullptr, k_conv_ = nullptr, k_ssm_ = nullptr, k_gnorm_ = nullptr, k_relu2_ = nullptr,
@@ -207,8 +211,12 @@ private:
     int* h_graph_pos_ = nullptr;
     int* h_graph_out_ = nullptr;
     int* h_out_ = nullptr;
-    int* h_chunk_tok_ = nullptr;  // pinned [kMaxChunk] staging for a batched pass
+    // Pinned ring for prompt-chunk token/position staging: lets up to kChunkStaging chunks run back-to-back on the
+    // in-order list without a host sync between them (a sync is only needed when a ring slot is reused).
+    static constexpr int kChunkStaging = 4;
+    int* h_chunk_tok_ = nullptr;  // pinned [kChunkStaging * kMaxChunk]
     int* h_chunk_pos_ = nullptr;
+    int chunk_stage_ = 0;
     ze_command_list_handle_t graphs_[6][2]{};  // [attention split bucket][with lm_head]
 
     // speculative verify state
@@ -227,6 +235,8 @@ private:
     int* h_vtok_ = nullptr;         // pinned [kMaxVerifyRows]
     int* h_vpos_ = nullptr;
     int* h_vout_ = nullptr;
+    float* h_vmass_ = nullptr;      // pinned [kMaxVerifyRows * 2]: verify nucleus mass + NaN flag staging
+    size_t verify_vmid_bytes_ = 0;  // bytes of d_vmid_o_, idle after verify_body: reused for batched top-k partials
     int verify_m_ = 0;              // rows of the pending verify (0: none)
     int verify_pos_ = 0;
 
@@ -258,5 +268,31 @@ private:
     void mamba_conv_state_rows(const Layer& L, void* xbc, int M);            // shift M rows into L.conv_state
     void mamba_ssm_rows(const Layer& L, void* conv, void* dt, void* ssm_state, int M);  // scan; updates ssm_state
 };
+
+// Layout of one batched top-k pass over n_rows verify logits rows (topk_f32_stage1/2 already carry an M dimension).
+// The partial buffers reuse the verify attention scratch (d_vmid_o_), which is idle once verify_body has returned;
+// throws fail-closed when the scratch is too small or the row/K count is outside the verify contract.
+struct NhTopkBatchLayout {
+    int num_wg = 128;
+    int n_cand = 0;
+    size_t part_val_off = 0;
+    size_t part_idx_off = 0;
+    size_t part_bytes = 0;
+};
+inline NhTopkBatchLayout nh_topk_batch_layout(int n_rows, int K, int num_wg, size_t scratch_bytes) {
+    if (n_rows < 1 || n_rows > NemotronHEngine::kMaxVerifyRows || K < 1 || K > 64 || num_wg < 1) {
+        throw std::runtime_error("NemotronH verify: batched top-k rows/K/num_wg out of range (fail-closed)");
+    }
+    NhTopkBatchLayout lay;
+    lay.num_wg = num_wg;
+    lay.n_cand = num_wg * K;
+    lay.part_bytes = (size_t)n_rows * (size_t)lay.n_cand * sizeof(float);
+    lay.part_val_off = 0;
+    lay.part_idx_off = lay.part_bytes;
+    if (lay.part_bytes * 2u > scratch_bytes) {
+        throw std::runtime_error("NemotronH verify: batched top-k scratch exceeds the verify attention scratch (fail-closed)");
+    }
+    return lay;
+}
 
 } // namespace xe2

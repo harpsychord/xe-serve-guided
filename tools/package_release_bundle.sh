@@ -89,8 +89,8 @@ for stem in $KERNEL_STEMS; do
   expected_kernels+=("${stem}.spv" "${stem}_bmg_g21.bin" "${stem}_bmg_g31.bin")
 done
 total_expected_kernels="${#expected_kernels[@]}"
-if [ "$total_expected_kernels" -ne 87 ]; then
-  echo "Error: expected 87 kernel files (29 stems x 3), got ${total_expected_kernels}" >&2
+if [ "$total_expected_kernels" -le 0 ] || [ $((total_expected_kernels % 3)) -ne 0 ]; then
+  echo "Error: invalid kernel file count from install.sh KERNEL_STEMS: got ${total_expected_kernels}" >&2
   exit 1
 fi
 

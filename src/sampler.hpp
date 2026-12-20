@@ -14,6 +14,9 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace xe2 {
 
@@ -50,30 +53,42 @@ class Sampler {
     std::mt19937_64 rng_;
     std::vector<std::pair<int, float>> active_;
     std::vector<uint32_t> keys_, keys_tmp_;  // keep_nucleus scratch
+    std::vector<float> q_dense_;             // O(1) draft-prob lookup scratch for reject_sample_active
 
     TokenPenaltyState penalties_;
     std::vector<float> adjusted_logits_;
     TokenLogprobInfo report_;
 
-    const float* adjusted(const float* logits, int vocab, const SamplingParams& p) {
+    const float* adjusted(const float* logits, int vocab, const SamplingParams& p, int* out_suppress_id = nullptr) {
+        if (out_suppress_id) *out_suppress_id = -1;
         const bool suppress = p.suppressed_token_id >= 0 && p.suppressed_token_id < vocab;
-        if (!p.has_penalties() && !suppress) return logits;
+        if (!p.has_penalties()) {
+            if (suppress && out_suppress_id && !p.reports_logprobs()) {
+                // Avoid copying the entire 248K-float logit row just to mask one suppressed token.
+                *out_suppress_id = p.suppressed_token_id;
+                return logits;
+            }
+            if (!suppress) return logits;
+        }
         adjusted_logits_.assign(logits, logits + vocab);
-        penalties_.apply_to_logits(adjusted_logits_.data(), vocab, p);
-        if (suppress) adjusted_logits_[(size_t)p.suppressed_token_id] = -std::numeric_limits<float>::infinity();
+        filter_logits_in_place(adjusted_logits_.data(), vocab, p);
+        if (!p.logit_bias.empty() && std::none_of(adjusted_logits_.begin(), adjusted_logits_.end(),
+                                                  [](float v) { return std::isfinite(v); }))
+            throw std::runtime_error("no finite token remains after logit_bias");
         return adjusted_logits_.data();
     }
 
     int record(int token, const SamplingParams& p) {
-        if (p.has_penalties()) penalties_.push_generated(token);
+        if (p.has_history_penalties()) penalties_.push_generated(token, p);
         return token;
     }
 
     // Exact argmax matching GPU kernels (strictly finite preference, tie-break lowest index).
-    static int argmax_finite(const float* logits, int V) {
+    static int argmax_finite(const float* logits, int V, int suppress_id = -1) {
         int best = 0;
         float best_v = -std::numeric_limits<float>::infinity();
         for (int i = 0; i < V; ++i) {
+            if (i == suppress_id) continue;
             float v = logits[i];
             if (std::isfinite(v) && v > best_v) {
                 best_v = v;
@@ -83,16 +98,38 @@ class Sampler {
         return best;
     }
 
+    static float finite_max(const float* logits, int V, int suppress_id) {
+        float mx = -std::numeric_limits<float>::infinity();
+        int i = 0;
+#if defined(__SSE2__)
+        const __m128 inf = _mm_set1_ps(std::numeric_limits<float>::infinity());
+        __m128 best = _mm_set1_ps(mx);
+        for (; i <= V - 4; i += 4) {
+            if (suppress_id >= i && suppress_id < i + 4) {
+                for (int j = i; j < i + 4; ++j)
+                    if (j != suppress_id && std::isfinite(logits[j])) mx = std::max(mx, logits[j]);
+                continue;
+            }
+            const __m128 v = _mm_loadu_ps(logits + i);
+            // MAXPS returns its second operand on NaN. Map +inf to -inf before reducing.
+            const __m128 sign = _mm_and_ps(_mm_cmpeq_ps(v, inf), _mm_set1_ps(-0.0f));
+            best = _mm_max_ps(_mm_or_ps(v, sign), best);
+        }
+        float lanes[4];
+        _mm_storeu_ps(lanes, best);
+        for (float v : lanes) mx = std::max(mx, v);
+#endif
+        for (; i < V; ++i)
+            if (i != suppress_id && std::isfinite(logits[i])) mx = std::max(mx, logits[i]);
+        return mx;
+    }
+
     // Build normalized target distribution over finite logits > max - 30*T
     // (exp(-30) ~= 9.36e-14, well below FP32 mantissa precision).
     // Applies optional top_k and top_p filtering identically to HuggingFace/vLLM.
-    void build_dist(const float* logits, int V, const SamplingParams& p) {
+    void build_dist(const float* logits, int V, const SamplingParams& p, int suppress_id = -1) {
         active_.clear();
-        float mx = -std::numeric_limits<float>::infinity();
-        for (int i = 0; i < V; ++i) {
-            float v = logits[i];
-            if (std::isfinite(v) && v > mx) mx = v;
-        }
+        const float mx = finite_max(logits, V, suppress_id);
         if (!std::isfinite(mx)) {
             active_.emplace_back(0, 1.0f);
             return;
@@ -105,34 +142,87 @@ class Sampler {
         // A denormal temperature overflows 1/T to inf and (v - mx) * inf is NaN at v == mx, which would
         // poison every weight: that is greedy in practice, so sample greedily.
         if (!std::isfinite(inv_t)) {
-            active_.emplace_back(argmax_finite(logits, V), 1.0f);
+            active_.emplace_back(argmax_finite(logits, V, suppress_id), 1.0f);
             return;
         }
-        for (int i = 0; i < V; ++i) {
-            float v = logits[i];
-            if (std::isfinite(v) && (min_p_enabled ? v >= threshold : v > threshold)) {
-                active_.emplace_back(i, std::exp((v - mx) * inv_t));
-            }
-        }
-        if (active_.empty()) {
-            active_.emplace_back(argmax_finite(logits, V), 1.0f);
-            return;
-        }
-        // Weight descending, then token id ascending: a strict total order (ids are unique), so a partial sort
-        // keeps exactly the elements, in exactly the order, that a full sort would put first.
         const auto by_weight = [](const auto& a, const auto& b) {
             return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
         };
-        if (p.top_k > 0 && p.top_k < (int)active_.size()) {
-            // At T = 1 most of the vocabulary lies within 30 logits of the maximum: sorting all of it cost
-            // ~16 ms per row on a 248K vocabulary, sorting only the top_k survivors costs well under 1 ms.
-            std::partial_sort(active_.begin(), active_.begin() + p.top_k, active_.end(), by_weight);
-            active_.resize((size_t)p.top_k);
-        } else if (p.top_p < 1.0f) {
-            const double kept = keep_nucleus(p.top_p);
-            const float inv_kept = (kept > 0.0) ? (float)(1.0 / kept) : 1.0f;
-            for (auto& kv : active_) kv.second *= inv_kept;
-            return;
+        if (p.top_k > 0 && p.top_k <= 256) {
+            // Exact monotonicity fast path: since i visits 0..V-1 in ascending order (new i > any existing id),
+            // a candidate can displace the K-th worst (w_id, w_ew) iff its FP32 exp weight is strictly greater
+            // (ew > w_ew), which requires v > w_logit. That skips ~99.9% of std::exp() calls while staying
+            // 100% bit-identical to computing exp() on all V logits and sorting by (ew desc, id asc).
+            const size_t K = (size_t)p.top_k;
+            struct HeapElem { int id; float ew; float logit; };
+            std::vector<HeapElem> heap;
+            heap.reserve(K);
+            bool heapified = false;
+            const auto worse = [](const HeapElem& a, const HeapElem& b) {
+                return (a.ew != b.ew) ? (a.ew > b.ew) : (a.id < b.id);
+            };
+            for (int i = 0; i < V; ++i) {
+#if defined(__SSE2__)
+                // Only skip after truncation is certain: exactly K survivors must retain ID order.
+                if (heapified) {
+                    const __m128 floor = _mm_set1_ps(heap.front().logit);
+                    while (i <= V - 4 && !_mm_movemask_ps(_mm_cmpgt_ps(_mm_loadu_ps(logits + i), floor)))
+                        i += 4;
+                    if (i == V) break;
+                }
+#endif
+                if (i == suppress_id) continue;
+                const float v = logits[i];
+                if (!std::isfinite(v) || !(min_p_enabled ? v >= threshold : v > threshold)) continue;
+                if (heap.size() < K) {
+                    heap.push_back({i, std::exp((v - mx) * inv_t), v});
+                } else {
+                    if (!heapified) {
+                        std::make_heap(heap.begin(), heap.end(), worse);
+                        heapified = true;
+                    }
+                    if (v > heap.front().logit) {
+                        const float ew = std::exp((v - mx) * inv_t);
+                        if (ew > heap.front().ew) {
+                            std::pop_heap(heap.begin(), heap.end(), worse);
+                            heap.back() = {i, ew, v};
+                            std::push_heap(heap.begin(), heap.end(), worse);
+                        }
+                    }
+                }
+            }
+            if (heap.empty()) {
+                active_.emplace_back(argmax_finite(logits, V, suppress_id), 1.0f);
+                return;
+            }
+            for (const auto& e : heap) active_.emplace_back(e.id, e.ew);
+            // Match exact reference order: only sort when top_k actually truncated (>K survivors) or top_p < 1.
+            if (heapified || p.top_p < 1.0f) {
+                std::sort(active_.begin(), active_.end(), by_weight);
+            }
+        } else {
+            for (int i = 0; i < V; ++i) {
+                if (i == suppress_id) continue;
+                float v = logits[i];
+                if (std::isfinite(v) && (min_p_enabled ? v >= threshold : v > threshold)) {
+                    active_.emplace_back(i, std::exp((v - mx) * inv_t));
+                }
+            }
+            if (active_.empty()) {
+                active_.emplace_back(argmax_finite(logits, V, suppress_id), 1.0f);
+                return;
+            }
+            // Weight descending, then token id ascending: a strict total order (ids are unique), so a partial sort
+            // keeps exactly the elements, in exactly the order, that a full sort would put first.
+            if (p.top_k > 0 && p.top_k < (int)active_.size()) {
+                std::partial_sort(active_.begin(), active_.begin() + p.top_k, active_.end(), by_weight);
+                active_.resize((size_t)p.top_k);
+            } else if (p.top_p < 1.0f) {
+                const double kept = keep_nucleus(p.top_p);
+                const float inv_kept = (kept > 0.0) ? (float)(1.0 / kept) : 1.0f;
+                for (auto& kv : active_) kv.second *= inv_kept;
+                return;
+            }
         }
         double sum = 0.0;
         for (const auto& kv : active_) sum += kv.second;
@@ -283,15 +373,35 @@ class Sampler {
             return true;
         }
         // Residual distribution: r(t) = max(0, p(t) - q(t))
+        // When n_q > 16, scatter q_probs into reusable q_dense_ for O(N + n_q) instead of O(N * n_q).
         double r_tot = 0.0;
-        for (auto& kv : active_) {
-            double qv = 0.0;
+        if (n_q > 16) {
+            int max_id = 0;
+            for (int j = 0; j < n_q; ++j) if (q_ids[j] > max_id) max_id = q_ids[j];
+            for (const auto& kv : active_) if (kv.first > max_id) max_id = kv.first;
+            if ((int)q_dense_.size() <= max_id) q_dense_.assign((size_t)max_id + 1u, 0.0f);
             for (int j = 0; j < n_q; ++j) {
-                if (q_ids[j] == kv.first) { qv = q_probs[j]; break; }
+                if (q_ids[j] >= 0) q_dense_[(size_t)q_ids[j]] = q_probs[j];
             }
-            double rv = (double)kv.second - qv;
-            kv.second = (rv > 0.0) ? (float)rv : 0.0f;
-            r_tot += kv.second;
+            for (auto& kv : active_) {
+                const double qv = (kv.first >= 0) ? (double)q_dense_[(size_t)kv.first] : 0.0;
+                const double rv = (double)kv.second - qv;
+                kv.second = (rv > 0.0) ? (float)rv : 0.0f;
+                r_tot += kv.second;
+            }
+            for (int j = 0; j < n_q; ++j) {
+                if (q_ids[j] >= 0) q_dense_[(size_t)q_ids[j]] = 0.0f;
+            }
+        } else {
+            for (auto& kv : active_) {
+                double qv = 0.0;
+                for (int j = 0; j < n_q; ++j) {
+                    if (q_ids[j] == kv.first) { qv = q_probs[j]; break; }
+                }
+                double rv = (double)kv.second - qv;
+                kv.second = (rv > 0.0) ? (float)rv : 0.0f;
+                r_tot += kv.second;
+            }
         }
         if (r_tot <= 1e-12) {
             // Degenerate FP rounding boundary (p == q): accept/emit draft_tok
@@ -322,14 +432,26 @@ public:
         return p.reports_logprobs() ? &report_ : nullptr;
     }
 
+    void filter_logits_in_place(float* logits, int vocab, const SamplingParams& p) const {
+        penalties_.apply_to_logits(logits, vocab, p);
+        if (p.suppressed_token_id >= 0 && p.suppressed_token_id < vocab)
+            logits[p.suppressed_token_id] = -std::numeric_limits<float>::infinity();
+    }
+
+    // Updates penalty history when logits were already filtered in place on GPU (same effect as sample_one's tail).
+    void record_penalties(int choice, const SamplingParams& p) {
+        (void)record(choice, p);
+    }
+
     int sample_one(const float* logits, int V, const SamplingParams& p) {
-        logits = adjusted(logits, V, p);
+        int suppress_id = -1;
+        logits = adjusted(logits, V, p, &suppress_id);
         const bool greedy = p.temperature <= 0.0f;
         int choice;
         if (greedy) {
-            choice = argmax_finite(logits, V);
+            choice = argmax_finite(logits, V, suppress_id);
         } else {
-            build_dist(logits, V, p);
+            build_dist(logits, V, p, suppress_id);
             choice = draw_from_active();
         }
         if (p.reports_logprobs()) set_token_logprobs(report_, choice, p.logprob_top, logits, V);
@@ -342,6 +464,8 @@ public:
     // and the penalty count of each token. Logprob reports need the row's logits, so they throw.
     void advance_forced_draws(std::span<const int> forced, const SamplingParams& p) {
         if (p.reports_logprobs()) throw std::logic_error("jump-forward cannot report logprobs for forced rows");
+        for (int token : forced) if (p.vetoes(token))
+            throw std::runtime_error("forced token is vetoed by the sampler");
         for (const int token : forced) {
             if (!(p.temperature <= 0.0f)) {
                 std::uniform_real_distribution<double> uni(0.0, 1.0);
@@ -352,7 +476,7 @@ public:
     }
 
     // Top-p sampling from the GPU top-64 instead of the whole vocabulary. Valid only for the settings below: there
-    // sample_one keeps every finite logit v > max - 30 T, sorts them by (weight exp((v - max) / T) desc, id asc),
+    // without min_p, sample_one keeps every finite logit v > max - 30 T, sorts by (weight exp((v - max) / T) desc, id asc),
     // cuts at the first prefix whose double sum reaches top_p x (the double sum of all kept weights) and draws once.
     // This builds the same weights for the 64 listed logits in the same order and draws only when both facts below
     // are proven; otherwise it draws nothing and returns false, and the caller runs sample_one on the full row.
@@ -364,19 +488,37 @@ public:
     //     64th weight: none of them, and no weight tie with a lower token id, can enter that prefix. This holds
     //     whatever order the top-k kernel gives equal logits.
     static bool nucleus_from_topk_ok(const SamplingParams& p) {
-        return p.temperature > 0.0f && p.top_k == 0 && p.top_p > 0.0f && p.top_p < 1.0f && p.min_p <= 0.0f && !p.has_penalties() &&
+        return p.temperature > 0.0f && p.top_k == 0 && p.top_p > 0.0f && p.top_p < 1.0f && p.min_p >= 0.0f && p.min_p <= 1.0f && !p.has_penalties() &&
                !p.reports_logprobs() && p.suppressed_token_id < 0;
     }
     bool sample_nucleus_from_topk(const GpuTop64Mass& g, int V, const SamplingParams& p, int& out_token) {
         if (!nucleus_from_topk_ok(p)) throw std::logic_error("sample_nucleus_from_topk: unsupported sampling settings");
         const float inv_t = 1.0f / p.temperature;
         if (!std::isfinite(inv_t) || g.row_has_nan || !(g.mass > 0.0f) || !std::isfinite(g.mass)) return false;
-        for (int i = 0; i < GpuTop64Mass::K; ++i) {
-            if (!std::isfinite(g.val[i])) return false;  // fewer than 64 finite logits (the top-k kernels drop non-finite ones): full row
-        }
+        if (!std::isfinite(g.val[0])) return false;
+        // Because !row_has_nan && isfinite(mass), non-finite entries in sorted top-64 can only be -inf,
+        // meaning fewer than 64 finite logits exist in the entire vocabulary and g.val holds all of them.
+        const bool complete_support = !std::isfinite(g.val[GpuTop64Mass::K - 1]);
         const float mx = g.val[0];
         const float cutoff = mx - 30.0f * p.temperature;
         active_.clear();
+        if (complete_support || p.min_p > 0.0f) {
+            const bool min_p_on = p.min_p > 0.0f;
+            const float threshold = min_p_on ? std::max(cutoff, mx + p.temperature * std::log(p.min_p)) : cutoff;
+            if (!complete_support && V > GpuTop64Mass::K && g.val[GpuTop64Mass::K - 1] >= threshold) return false;
+            for (int i = 0; i < GpuTop64Mass::K; ++i) {
+                const float v = g.val[i];
+                if (!std::isfinite(v)) break;
+                if (min_p_on ? (v >= threshold) : (v > threshold))
+                    active_.emplace_back(g.idx[i], std::exp((v - mx) * inv_t));
+            }
+            if (active_.empty()) return false;
+            const double kept = keep_nucleus(p.top_p);
+            const float inv_sum = (kept > 0.0) ? static_cast<float>(1.0 / kept) : 1.0f;
+            for (auto& kv : active_) kv.second *= inv_sum;
+            out_token = record(draw_from_active(), p);
+            return true;
+        }
         for (int i = 0; i < GpuTop64Mass::K; ++i) {
             if (g.val[i] > cutoff) active_.emplace_back(g.idx[i], std::exp((g.val[i] - mx) * inv_t));
         }
@@ -457,6 +599,34 @@ public:
         return draw_from_active();
     }
 
+    // Build filtered (temp/top_k/top_p) distribution over full logits [V], export sparse active
+    // distribution (out_ids, out_probs) summing to 1.0, and draw one token without recording it
+    // (draft tokens are committed only if accepted during verify_draft_token_dist).
+    int sample_with_probs(const float* logits, int V, const SamplingParams& p,
+                          std::vector<int>& out_ids, std::vector<float>& out_probs) {
+        out_ids.clear();
+        out_probs.clear();
+        const float* filtered = V > 0 ? adjusted(logits, V, p) : logits;
+        if (p.temperature <= 0.0f || V <= 0) {
+            int tok = 0;
+            float bv = -std::numeric_limits<float>::infinity();
+            for (int i = 0; i < V; ++i) {
+                if (std::isfinite(filtered[i]) && filtered[i] > bv) { bv = filtered[i]; tok = i; }
+            }
+            out_ids.push_back(tok);
+            out_probs.push_back(1.0f);
+            return tok;
+        }
+        build_dist(filtered, V, p);
+        out_ids.reserve(active_.size());
+        out_probs.reserve(active_.size());
+        for (const auto& kv : active_) {
+            out_ids.push_back(kv.first);
+            out_probs.push_back(kv.second);
+        }
+        return draw_from_active();
+    }
+
     // Standard Leviathan/Chen (2023) lossless speculative rejection sampling against a sparse
     // realized draft distribution q = {(q_ids[j], q_probs[j]), j=0..n_q-1}.
     // Guarantees exact marginal output distribution == p_target (zero bias).
@@ -516,6 +686,67 @@ public:
         // float rounding left r above the summed mass: take the argmax, which always has q > 0 (the last
         // candidate may have q = 0, and a draft with q = 0 is never accepted).
         return best;
+    }
+
+    // Same as sample_small_logits, but also applies sp.top_k and sp.top_p truncation so the draft proposal
+    // support matches the target's nucleus/top-k support (100% distribution-exact under Leviathan rejection).
+    int sample_small_logits_filtered(const float* scores, int n, const SamplingParams& sp, float* out_probs) {
+        if (sp.temperature <= 0.0f || n <= 1) return sample_small_logits(scores, n, sp.temperature, out_probs);
+        float mx = -std::numeric_limits<float>::infinity();
+        int best = 0;
+        for (int i = 0; i < n; ++i) {
+            if (std::isfinite(scores[i]) && scores[i] > mx) { mx = scores[i]; best = i; }
+        }
+        const float inv_t = 1.0f / sp.temperature;
+        if (!std::isfinite(mx) || !std::isfinite(inv_t) || inv_t > 1e6f) {
+            for (int i = 0; i < n; ++i) out_probs[i] = (i == best) ? 1.0f : 0.0f;
+            return best;
+        }
+        int order[64];
+        const int lim = std::min(n, 64);
+        for (int i = 0; i < lim; ++i) order[i] = i;
+        std::sort(order, order + lim, [&](int a, int b) {
+            const float va = std::isfinite(scores[a]) ? scores[a] : -std::numeric_limits<float>::infinity();
+            const float vb = std::isfinite(scores[b]) ? scores[b] : -std::numeric_limits<float>::infinity();
+            return va > vb;
+        });
+        int keep_n = lim;
+        if (sp.top_k > 0 && sp.top_k < keep_n) keep_n = sp.top_k;
+        double sum = 0.0;
+        double w[64];
+        for (int j = 0; j < keep_n; ++j) {
+            const int idx = order[j];
+            w[j] = std::isfinite(scores[idx]) ? std::exp((double)(scores[idx] - mx) * (double)inv_t) : 0.0;
+            sum += w[j];
+        }
+        if (sum <= 0.0) {
+            for (int i = 0; i < n; ++i) out_probs[i] = (i == best) ? 1.0f : 0.0f;
+            return best;
+        }
+        if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+            double cum = 0.0;
+            double kept_sum = 0.0;
+            int cut = keep_n;
+            for (int j = 0; j < keep_n; ++j) {
+                const double p = w[j] / sum;
+                if (j > 0 && cum >= (double)sp.top_p) { cut = j; break; }
+                cum += p;
+                kept_sum += w[j];
+            }
+            keep_n = std::max(1, cut);
+            sum = kept_sum;
+        }
+        for (int i = 0; i < n; ++i) out_probs[i] = 0.0f;
+        const double inv_s = 1.0 / sum;
+        for (int j = 0; j < keep_n; ++j) out_probs[order[j]] = (float)(w[j] * inv_s);
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        const double r = uni(rng_);
+        double acc = 0.0;
+        for (int j = 0; j < keep_n; ++j) {
+            acc += out_probs[order[j]];
+            if (r < acc) return order[j];
+        }
+        return order[0];
     }
 };
 

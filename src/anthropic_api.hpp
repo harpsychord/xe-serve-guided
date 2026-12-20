@@ -78,6 +78,7 @@ inline const char* effort_for_budget(int64_t budget_tokens) {
 
 // stop_reason for the final message.
 inline std::string stop_reason_for(const std::string& finish_reason, bool has_tool_calls, bool stop_sequence_hit) {
+    if (finish_reason == "tool_loop") return "tool_loop";
     if (has_tool_calls) return "tool_use";
     if (finish_reason == "length") return "max_tokens";
     if (stop_sequence_hit) return "stop_sequence";
@@ -229,6 +230,10 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
     out = jv_obj();
 
     // Sampling and limits.
+    if (const JsonVal* v = jget(in, "penalty_last_n"); v && v->type != JsonVal::Null) {
+        err = "penalty_last_n is only supported on OpenAI-compatible endpoints";
+        return false;
+    }
     if (const JsonVal* mt = jget(in, "max_tokens"); mt && mt->type != JsonVal::Null) {
         if (mt->type != JsonVal::Number) { err = "max_tokens: must be an integer"; return false; }
         out.obj["max_tokens"] = *mt;
@@ -237,7 +242,8 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         return false;
     }
     // Copied whatever their type: prepare_openai_request refuses a wrong type instead of defaulting it.
-    for (const char* k : {"temperature", "top_p", "top_k"}) {
+    for (const char* k : {"temperature", "top_p", "top_k", "repetition_guard",
+                          "repetition_guard_window", "max_generation_seconds"}) {
         if (const JsonVal* v = jget(in, k); v && v->type != JsonVal::Null) out.obj[k] = *v;
     }
     // The Messages API accepts temperature 0..1 (the shared validator allows OpenAI's 0..2).

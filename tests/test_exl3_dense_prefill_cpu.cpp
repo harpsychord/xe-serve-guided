@@ -6,6 +6,7 @@
 #include "../src/exl3_dense_prefill_plan.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -133,22 +134,32 @@ void test_strip_plan_geometry() {
     // Qwen3.8-27B projections plus awkward widths.
     const Shape shapes[] = {{17408, 5120}, {5120, 17408}, {5120, 5120}, {2304, 5120}, {4608, 5120}, {1536, 17408},
                             {5120, 6144},  {128, 5120},   {256, 128},   {640, 17408}, {248320, 5120}};
-    const int cores_list[] = {16, 20, 32};
+    constexpr size_t MiB = 1u << 20;
+    struct Device { int cores; size_t l2, budget; };
+    const Device devices[] = {{16, 4, 2}, {20, 18, 9}, {32, 24, 12}};
+    check(exl3_dp_default_max_strip_bytes(0xE212, 0) == 2 * MiB, "B50 fallback");
+    for (auto id : {0xE20B, 0xE20C, 0xE211})
+        check(exl3_dp_default_max_strip_bytes(id, 0) == 9 * MiB, "18 MiB fallback");
+    for (auto id : {0, 0xE220, 0xE221, 0xE222, 0xE223})
+        check(exl3_dp_default_max_strip_bytes(id, 0) == kExl3DpStripBytes, "default fallback");
+    check(exl3_dp_default_max_strip_bytes(0, 64 * MiB) == kExl3DpStripBytes, "scratch ceiling");
     const int rows_list[]  = {256, 512, 1024, 1536, 2048};
     for (Exl3DpPath path : {Exl3DpPath::StripInt8, Exl3DpPath::StripFp16}) {
         for (const Shape& s : shapes) {
-            for (int cores : cores_list) {
+            for (auto [cores, l2, budget] : devices) {
+                const size_t bytes = exl3_dp_default_max_strip_bytes(0, l2 * MiB);
+                check(bytes == budget * MiB, "half of reported L2");
                 for (int M : rows_list) {
-                    const Exl3DpStripPlan p = exl3_dp_plan_strips(s.N, s.K, path, M, cores);
+                    const Exl3DpStripPlan p = exl3_dp_plan_strips(s.N, s.K, path, M, cores, bytes);
                     check(p.strip_cols > 0 && p.strip_cols % kExl3DpStripAlign == 0, "strip width is a whole number of H128 groups");
                     check(p.strip_cols <= s.N, "strip width never exceeds N");
                     check(p.num_strips >= 1 && static_cast<long long>(p.num_strips) * p.strip_cols >= s.N, "strips cover N");
                     check(static_cast<long long>(p.num_strips - 1) * p.strip_cols < s.N, "no empty trailing strip");
                     const size_t per_col = static_cast<size_t>(s.K) * exl3_dp_bytes_per_weight(path);
                     check(p.strip_bytes == static_cast<size_t>(p.strip_cols) * per_col, "strip_bytes matches the width");
-                    check(p.strip_bytes <= kExl3DpStripBytes || p.strip_cols == kExl3DpStripAlign, "strip fits the L2 budget");
+                    check(p.strip_bytes <= bytes || p.strip_cols == kExl3DpStripAlign, "strip fits the L2 budget");
                     check(p.strip_bytes <= exl3_dp_scratch_bytes(), "strip fits the scratch");
-                    const int cap = std::max<int>(1, static_cast<int>(kExl3DpStripBytes / per_col / kExl3DpStripAlign));
+                    const int cap = std::max<int>(1, static_cast<int>(bytes / per_col / kExl3DpStripAlign));
                     check(p.waves == brute_min_waves(s.N, cap, M, cores), "planner reaches the minimum wave count");
                     // Lower bound: total work-groups / cores.
                     const long long wgs = static_cast<long long>(s.N / 128) * ((M + kExl3DpWgTileM - 1) / kExl3DpWgTileM);
@@ -201,6 +212,43 @@ void test_planner_beats_balanced() {
     check(exl3_dp_plan_strips(5120, 17408, Exl3DpPath::StripInt8, 2048, 32).waves < 16, "wave planner beats balanced on down");
 }
 
+// U8 fits the deferred affine decode; S8 instead preserves the mean of the half-rounded LUT.
+void test_mul1_bridges() {
+    constexpr int count = 65536;
+    double x = 0, y = 0, xx = 0, xy = 0, rounded = 0;
+    for (uint32_t s = 0; s < count; ++s) {
+        const uint32_t h = s * kExl3Mul1Const;
+        const unsigned b = (h & 255) + ((h >> 8) & 255) + ((h >> 16) & 255) + (h >> 24);
+        check(exl3_f16_to_f32(uint16_t(0x6400 + b)) == 1024 + b, "exact DP4A-to-half bridge");
+        const double u = b >> 2;
+        const double w = (1024.0 + b) * kExl3CMul1F32 + kExl3DMul1F32;
+        x += u;
+        y += w;
+        xx += u * u;
+        xy += u * w;
+        rounded += exl3_mul1_lut()[s];
+    }
+    const double a = (count * xy - x * y) / (count * xx - x * x);
+    const double bias = (y - a * x) / count;
+    const double offset = (rounded / kExl3CMul14xF32 - x) / count + 128;
+    const auto cl = slurp("kernels/qwen4_exl3.cl");
+    auto constant = [](const std::string& source, const char* key) {
+        std::smatch m;
+        const std::regex re(std::string("#define\\s+") + key + "\\s+\\(?([-0-9.]+)f");
+        check(std::regex_search(source, m, re), key);
+        return std::stof(m[1].str());
+    };
+    check(float(a) == constant(cl, "EXL3_A_U8_F32"), "U8 OLS slope");
+    check(float(bias) == constant(cl, "EXL3_B_U8_F32"), "U8 OLS intercept");
+    // The shipped literal has seven decimal places (one float ULP below direct binary rounding).
+    const float shipped = float(std::round(offset * 1e7) / 1e7);
+    check(std::abs((shipped - offset) * kExl3CMul14xF32) < 1e-9, "S8 mean error before FP32 FMA");
+    check(shipped == kExl3I8ZeroBiasCOff, "S8 host fixed-slope offset");
+    check(shipped == constant(cl, "EXL3_I8_ZERO_BIAS_F32"), "S8 per-tile offset");
+    check(shipped == constant(slurp("kernels/exl3_dense_prefill_l2.cl"), "EXL3_I8_ZERO_BIAS_F32"),
+          "S8 L2-strip offset");
+}
+
 // Host constants must match the kernel source that the GEMM geometry is launched against.
 void test_kernel_source_parity() {
     const std::string cl  = slurp("kernels/exl3_dense_prefill_l2.cl");
@@ -238,6 +286,7 @@ int main() {
     test_env_switch();
     test_strip_plan_geometry();
     test_planner_beats_balanced();
+    test_mul1_bridges();
     test_kernel_source_parity();
     std::printf("test_exl3_dense_prefill_cpu: %d checks passed\n", g_pass);
     return 0;

@@ -108,7 +108,22 @@ def build_mock(out_dir: Path) -> Path:
 def test_without_key(binary: Path):
     srv = MockServer(binary)
     try:
-        check("no key: GET /v1/models is open", request(srv.port, "GET", "/v1/models")[0] == 200)
+        st, _, text = request(srv.port, "GET", "/v1/models")
+        check("no key: GET /v1/models is open", st == 200)
+        st, _, detail = request(srv.port, "GET", "/v1/models/mock")
+        listing, model = json.loads(text), json.loads(detail)
+        check("model list and detail return the same metadata", st == 200 and listing == {
+            "object": "list", "data": [model], "has_more": False,
+        })
+        created = model.get("created")
+        check("text model reports runtime context and modalities", type(created) is int
+              and created > 0 and model == {
+                  "id": "mock", "object": "model", "created": created, "owned_by": "xe-serve",
+                  "type": "model", "display_name": "mock",
+                  "max_model_len": 4096,
+                  "meta": {"n_ctx": 4096},
+                  "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+              }, detail)
         st = request(srv.port, "GET", "/v1/models", {"Authorization": "Bearer anything"})[0]
         check("no key: an Authorization header is ignored", st == 200, f"status {st}")
     finally:
@@ -136,6 +151,9 @@ def test_with_key(binary: Path):
         check("401 body is an OpenAI-style error", err.get("type") == "authentication_error"
               and err.get("code") == "invalid_api_key", text[:200])
         check("401 body does not contain the key", KEY not in text)
+        check("model detail also requires the key", request(p, "GET", "/v1/models/mock")[0] == 401)
+        st, _, text = request(p, "GET", "/v1/models/mock", bearer)
+        check("valid key grants access to model detail", st == 200 and json.loads(text).get("id") == "mock", text)
 
         rejected = {
             "wrong key": f"Bearer {KEY[:-1]}x",

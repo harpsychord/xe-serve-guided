@@ -31,6 +31,18 @@ Peak GDDR6 bandwidth: **B70 / B65 `608 GB/s` · B60 / B580 `456` · B570 `380` �
 
 Larger rungs (`5.13`, `6.08`) have kernels but no `xe-serve` run yet. Quality on `1× B70` against BF16 logits: WikiText-2 KL `0.0599`, Code KL `0.1127` (prefill), `0.0584` / `0.0953` (sequential); convert new Qwen4 checkpoints with `4,096`-token calibration (guide rule 3).
 
+### Mia-AiLab EXL3 v3 all-in-one Qwen4 series (packaging option)
+
+These repos trade a larger download for convenience: bundled Vision + MTP + `9.84 GiB` `ngram_embedding.safetensors` (`exl3_ngram_trellis`). The GiB column is the decoder-weight fit target, not total repo disk size. Inspect first with `python3 tools/xe_check_hf_quant.py <repo> --vram-gb <N> --ram-gb <N>`.
+
+| Repo suffix | Decoder target | Intended card fit |
+|---|---:|---|
+| `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-12GB` | `10.15 GiB` | 100%-resident design point for B580 `12 GB` |
+| `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-16GB` | `12.03 GiB` | 100%-resident design point for Pro B50 `16 GB` |
+| `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.0bpw` | `13.90 GiB` | quality/size middle rung |
+| `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-3.5bpw` | `15.78 GiB` | higher-quality `16–24 GB` option |
+| `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB` | `17.65 GiB` | 100%-resident design point for Pro B60/B70-class `24–32 GB` |
+
 ## 3. PLE table ladder (3 tiers, `0` extra VRAM)
 
 | Table | Size | Needs | Use when |
@@ -67,7 +79,34 @@ On `27` Qwen4 checkpoints from 6 families (batch 1, token-by-token vs BF16, pros
 | Spine dither | Layer-0 GDN drift `+16%`, `-1.6 dB` | Closed |
 | `XE_MOE_CPU_COLD` for EXL3 | `96.6%` hit rate but `70.03–72.15` vs `86.31 tok/s` (`VRAM-cap sim on B70`) | Stays off; outside `ndiff = 0` |
 
-## 6. KV and state compression (`1× B70`)
+## 6. DeepSeek-V4.1-Flash EXL3 ladder (`1214`)
+
+All sizes below exclude the matching external FP8 Engram shards (`~189 GiB`) unless the row says "total disk". Never mix `1214` and `1017` Engram shards. Inspect before downloading: `python3 tools/xe_check_hf_quant.py <repo> --vram-gb 32 --gpus <N> --ram-gb <N>`.
+
+| Checkpoint | Model size / total disk | DSpark | Best hardware fit |
+|---|---:|---|---|
+| `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000` (`2.5 bpw`, `mul1`) | `171.4 GiB` / `~365 GiB` | **Included: `3 bpw` `mtp.*`** | **Best all-around sweet spot:** `1×/2×/4×` Pro B70-class `32 GB` cards + `64–128 GB` RAM + NVMe |
+| `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` | `199 GiB` / `~390 GiB` | Included | Maximum quality for `128 GB` RAM or `2×–4×` `32 GB` cards |
+| `joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw` | `150 GiB` / `~340 GiB` | **No `mtp.*`** | Smallest `1214`; launch without `--dspark` |
+
+Copy-paste sweet-spot download:
+
+```bash
+hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000 --local-dir ~/models/dsv41-1214-2.5
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --include "model-00047-of-00048.safetensors" "model-00048-of-00048.safetensors" "config.json" "inference/*" \
+  --local-dir ~/models/dsv41-1214-engram
+```
+
+Example `2× 32 GB` + `64 GB` RAM launch (use `--moe-host-gb 36` on a desktop or up to the formula `RAM - 24 GiB` headless):
+
+```bash
+xe-serve serve --model ~/models/dsv41-1214-2.5 --engram-dir ~/models/dsv41-1214-engram \
+  --pp auto --devices all --moe-host-gb 36 --max-seq 131072 --dspark 5 \
+  --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85
+```
+
+## 7. KV and state compression (`1× B70`)
 
 | Knob | Ratio | Notes |
 |---|---:|---|
@@ -77,7 +116,7 @@ On `27` Qwen4 checkpoints from 6 families (batch 1, token-by-token vs BF16, pros
 | `--kv-quant int4`, `manifold_2b..5b` | `~3.1×–7.5×` | Extreme compression |
 | `XE_GDN_SSTATE=bf16` | `2.0×` state | `60 → 30 MiB/slot`; `+5.1%` decode at `65K` |
 
-## 7. Add-ons
+## 8. Add-ons
 
 - **Vision:** `qwen4_vision.safetensors` (`851.8 MiB`) ships in every XeBit repo. `--vision` costs `+1.0 GiB`; `--vision-residency ram` keeps it in host RAM (`+72 ms/image`). Upstream EXL3 repos embed `F16` vision, which `xe-serve` auto-disables; pass a BF16 sidecar for images.
 - **DFlash-2:** `xe-serve addon install dflash` (Apache-2.0, not bundled), up to `--max-concurrent 16`.

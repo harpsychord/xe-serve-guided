@@ -93,7 +93,8 @@ void NemotronHEngine::alloc_verify() {
         v_conv_[(size_t)l] = dev(R * CD * 2);
     }
     d_ssm_tmp_ = dev((size_t)c.mamba_inner() * c.ssm_state_size * 4);
-    d_vmid_o_ = dev(R * c.num_heads * 128 * (size_t)c.head_dim * 4);
+    verify_vmid_bytes_ = R * (size_t)c.num_heads * 128 * (size_t)c.head_dim * 4;
+    d_vmid_o_ = dev(verify_vmid_bytes_);
     d_vmid_ml_ = dev(R * c.num_heads * 128 * 2 * 4);
     d_vlogits_ = dev(R * V * 4);
     d_vwg_val_ = dev(R * num_lm_wg_ * 4);
@@ -102,6 +103,7 @@ void NemotronHEngine::alloc_verify() {
     h_vtok_ = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
     h_vpos_ = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
     h_vout_ = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
+    h_vmass_ = static_cast<float*>(l0_.alloc_host(R * 2 * sizeof(float), 64));
     l0_.sync();
 }
 
@@ -268,6 +270,52 @@ void NemotronHEngine::read_verify_topk(int row, int K, float* out_val, int* out_
 void NemotronHEngine::read_verify_top64_and_mass(int row, float temperature, GpuTop64Mass& out) {
     if (verify_m_ == 0 || row < 0 || row >= verify_m_) nv_fail("read_verify_top64_and_mass row outside the pending verify");
     top64_and_mass_of_row(static_cast<float*>(d_vlogits_) + (size_t)row * cfg_.vocab_size, temperature, out);
+}
+
+void NemotronHEngine::read_verify_topk_batch(int n_rows, int K, float* out_val, int* out_idx) {
+    if (verify_m_ == 0 || n_rows < 1 || n_rows > verify_m_) nv_fail("read_verify_topk_batch n_rows outside the pending verify");
+    if (K < 1 || K > 64) nv_fail("read_verify_topk_batch needs K in [1, 64]");
+    // One batched stage1+stage2 pair over all rows (the partial scratch reuses the idle verify attention buffer),
+    // then one D2H per output array and one sync: no per-row kernel launch or host round-trip.
+    const NhTopkBatchLayout lay = nh_topk_batch_layout(n_rows, K, 128, verify_vmid_bytes_);
+    void* part_val = d_vmid_o_;
+    void* part_idx = static_cast<uint8_t*>(d_vmid_o_) + lay.part_idx_off;
+    l0_.launch(k_topk_s1_, (uint32_t)lay.num_wg, (uint32_t)n_rows, 1u, 256u, 1u, 1u, d_vlogits_, part_val, part_idx,
+               cfg_.vocab_size, K, lay.num_wg);
+    l0_.launch(k_topk_s2_, 1u, (uint32_t)n_rows, 1u, 256u, 1u, 1u, part_val, part_idx, d_topk_val_, d_topk_idx_,
+               lay.n_cand, K, cfg_.vocab_size);
+    l0_.d2h(out_val, d_topk_val_, (size_t)n_rows * (size_t)K * sizeof(float));
+    l0_.d2h(out_idx, d_topk_idx_, (size_t)n_rows * (size_t)K * sizeof(int));
+    l0_.sync();
+}
+
+void NemotronHEngine::read_verify_top64_and_mass_batch(int n_rows, float temperature, GpuTop64Mass* out) {
+    if (verify_m_ == 0 || n_rows < 1 || n_rows > verify_m_) nv_fail("read_verify_top64_and_mass_batch n_rows outside the pending verify");
+    constexpr int K = GpuTop64Mass::K, num_wg = GpuTop64Mass::kMassWorkGroups;
+    // Batched top-k over all rows (reusing the idle verify attention scratch), then per-row mass kernels into one
+    // shared partial buffer with in-order D2H into pinned host staging: one sync, no per-call heap allocation.
+    const NhTopkBatchLayout lay = nh_topk_batch_layout(n_rows, K, num_wg, verify_vmid_bytes_);
+    void* part_val = d_vmid_o_;
+    void* part_idx = static_cast<uint8_t*>(d_vmid_o_) + lay.part_idx_off;
+    l0_.launch(k_topk_s1_, (uint32_t)lay.num_wg, (uint32_t)n_rows, 1u, 256u, 1u, 1u, d_vlogits_, part_val, part_idx,
+               cfg_.vocab_size, K, lay.num_wg);
+    l0_.launch(k_topk_s2_, 1u, (uint32_t)n_rows, 1u, 256u, 1u, 1u, part_val, part_idx, d_topk_val_, d_topk_idx_,
+               lay.n_cand, K, cfg_.vocab_size);
+    for (int r = 0; r < n_rows; ++r) {
+        void* logits = static_cast<float*>(d_vlogits_) + (size_t)r * cfg_.vocab_size;
+        void* top_row = static_cast<float*>(d_topk_val_) + (size_t)r * K;
+        l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, logits, top_row, d_mass_part_, cfg_.vocab_size,
+                   temperature);
+        l0_.launch(k_mass_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_mass_part_, d_mass_, num_wg);
+        l0_.d2h(out[r].val, static_cast<float*>(d_topk_val_) + (size_t)r * K, (size_t)K * 4);
+        l0_.d2h(out[r].idx, static_cast<int*>(d_topk_idx_) + (size_t)r * K, (size_t)K * 4);
+        l0_.d2h(h_vmass_ + (size_t)r * 2u, d_mass_, 8);
+    }
+    l0_.sync();
+    for (int r = 0; r < n_rows; ++r) {
+        out[r].mass = h_vmass_[(size_t)r * 2u];
+        out[r].row_has_nan = h_vmass_[(size_t)r * 2u + 1u] != 0.0f;
+    }
 }
 
 std::vector<uint8_t> NemotronHEngine::read_recurrent_state() {
