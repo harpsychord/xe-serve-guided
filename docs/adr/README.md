@@ -12,3 +12,4 @@ All major architectural choices in `xe-serve` are documented here with hardware 
 | [ADR-006](ADR-006-qwen3-hybrid-gdn-dflash2.md) | Qwen3.5 / Qwen3.8 Hybrid GDN + Full-Attention Engine (`XeBit4`) | **Implemented (v0.1.0 / v0.2.0)** | **Signed off** |
 | [ADR-007](ADR-007-all-models-ceiling-dflash2-xebit3.md) | All-Models Ceiling Push: Target XMX Verify, Native `DFlash-2`, Native `XeBit3`/`XeBit3.6m`, and Lossless Leviathan/Chen `DSpark` | **Implemented (v0.2.0)** | **Signed off** |
 | [ADR-008](ADR-008-deprecate-strict-guidance.md) | Deprecate `--strict-guidance` (refuse/withhold mode); `--enforce-guidance` remains the supported behaviour | **Accepted** | Not reviewed (owner decision; no peer review yet) |
+| [ADR-009](ADR-009-header-constrained-decoding.md) | Reply-header enforcement via constrained decoding (header DFA over the existing `StructuredOutput` machinery) | **Accepted** | Not reviewed (owner decision; no peer review yet) |
