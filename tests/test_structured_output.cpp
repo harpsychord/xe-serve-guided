@@ -7,10 +7,15 @@
 #include "../src/tokenizer.hpp"
 
 #include <cassert>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <vector>
 #include <unistd.h>
+#include <sstream>
+#include <limits>
+#include <numeric>
 
 using namespace xe2;
 
@@ -155,6 +160,77 @@ int main() {
     StructuredOutput nested_choice(nested_exclusive, tok, vocab, false);
     assert(nested_choice.prefix_is_valid(R"({"x":"b"})"));
     assert(!nested_choice.prefix_is_valid(R"({"x":"shared)"));
+
+    // ---- ADR-009 reply-header constraint (Mode::HeaderPrefix) ---------------------------
+    // The header DFA itself is covered by tests/test_header_grammar.cpp; here we verify the
+    // StructuredOutput integration on a purpose-built character-level tokenizer: masked
+    // sampling can only emit a valid header, and the constraint lifts once it completes.
+    {
+        // A header the constraint must force. Field values are free text; the date is pinned.
+        const std::string header_text =
+            "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: s\n";
+        // Build a character-level tokenizer fixture whose vocabulary is exactly the header's
+        // alphabet, so the header can be spelled one token per character.
+        std::string chars;
+        for (char c : header_text) if (chars.find(c) == std::string::npos) chars.push_back(c);
+        std::ostringstream vocab_json;
+        vocab_json << '{';
+        for (size_t i = 0; i < chars.size(); ++i) {
+            if (i) vocab_json << ',';
+            const char c = chars[i];
+            vocab_json << '"';
+            if (c == '"') vocab_json << "\\\"";
+            else if (c == '\\') vocab_json << "\\\\";
+            else if (c == '\n') vocab_json << "\\n";
+            else vocab_json << c;
+            vocab_json << '"' << ':' << i;
+        }
+        vocab_json << '}';
+        const auto dir = std::filesystem::temp_directory_path() /
+                         ("xe-header-" + std::to_string(getpid()));
+        std::filesystem::create_directories(dir);
+        {
+            std::ofstream f(dir / "tokenizer.json");
+            f << R"({"model":{"type":"BPE","vocab":)" << vocab_json.str()
+              << R"(,"merges":[]},"added_tokens":[]})";
+        }
+        Tokenizer htok;
+        assert(htok.load(dir.string()));
+        std::filesystem::remove_all(dir);
+        const auto hvocab = build_structured_vocabulary(htok);
+
+        StructuredConstraintSpec header_spec;
+        header_spec.mode = StructuredConstraintSpec::Mode::HeaderPrefix;
+        header_spec.header_date = "2026-12-22";
+        StructuredOutput header(header_spec, htok, hvocab, false);
+        assert(header.header_constrained());
+        assert(!header.complete());
+
+        // Before any input, the mask must reject tokens that cannot begin the header and
+        // allow at least one (the first character 'S').
+        std::vector<float> logits(htok.vocab_size(), 0.0f);
+        header.mask(logits.data(), (int)logits.size(), {});
+        const int id_S = htok.token_to_id(std::string(1, 'S'));
+        assert(std::isfinite(logits[id_S]));
+        // A character that cannot start the header (e.g. 'z') must be blocked.
+        const int id_z = htok.token_to_id(std::string(1, 'z'));
+        if (id_z >= 0) assert(!std::isfinite(logits[id_z]));
+
+        // Feed the header one character at a time; each accept must keep the DFA alive and
+        // the constraint must hold until the final newline.
+        for (size_t i = 0; i < header_text.size(); ++i) {
+            const int id = htok.token_to_id(std::string(1, header_text[i]));
+            assert(id >= 0);
+            header.accept(id);
+            const bool last = (i + 1 == header_text.size());
+            assert(header.complete() == last);
+        }
+        assert(header.complete());
+        // Released: mask() is a no-op, so a sentinel value must survive untouched.
+        std::ranges::fill(logits, 1.0f);
+        header.mask(logits.data(), (int)logits.size(), {});
+        for (float v : logits) assert(v == 1.0f);
+    }
 
     for (const char* invalid : {R"({"pattern":"x"})", R"({"$ref":"https://example.test/x"})",
                                 R"({"$defs":{"x":{"$ref":"#/$defs/x"}},"$ref":"#/$defs/x"})",

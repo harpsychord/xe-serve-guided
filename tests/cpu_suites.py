@@ -32,7 +32,7 @@ GC = ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
 PTHREAD = ["-lpthread"]
 CPU_ONLY = ["-DXE_SAFETENSORS_CPU_ONLY"]
 TOK = ["src/tokenizer.cpp"]
-STRUCT = ["src/structured_output.cpp"]
+STRUCT = ["src/structured_output.cpp", "src/header_grammar.cpp"]
 VIS = ["src/qwen4_vision.cpp"]
 # src/guidance.cpp is part of what tests that include src/http_server.cpp must link: http_server.cpp
 # calls GuidanceState::validate/strict_/enforce_ and GuidanceInjector::date_directive, so without it

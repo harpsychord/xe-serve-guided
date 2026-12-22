@@ -12,6 +12,8 @@
 #include <string_view>
 #include <vector>
 
+#include "header_grammar.hpp"
+
 struct JsonVal;
 class Tokenizer;
 
@@ -23,9 +25,11 @@ class Sampler;
 struct SamplingParams;
 
 struct StructuredConstraintSpec {
-    enum class Mode { None, JsonObject, JsonSchema };
+    enum class Mode { None, JsonObject, JsonSchema, HeaderPrefix };
     Mode mode = Mode::None;
     std::shared_ptr<const JsonGrammar> grammar;
+    // HeaderPrefix only: the UTC date (YYYY-MM-DD) the reply header's Date field is pinned to.
+    std::string header_date;
 };
 
 struct StructuredGrammarStats {
@@ -55,6 +59,10 @@ public:
                      std::shared_ptr<const StructuredVocabulary> vocabulary, bool starts_in_thinking,
                      std::string_view thinking_end = "</think>", int thinking_start = -1);
     ~StructuredOutput();
+
+    // True when this instance enforces the ADR-009 reply-header prefix constraint instead of a
+    // JSON grammar (see StructuredConstraintSpec::Mode::HeaderPrefix).
+    bool header_constrained() const { return header_ != nullptr; }
 
     // The grammar position. Valid only for the object that saved it.
     struct Checkpoint {
@@ -97,7 +105,13 @@ public:
 
 private:
     struct State;
+    struct HeaderState;
     std::unique_ptr<State> state_;
+    // Non-null only for the ADR-009 reply-header constraint. When set, the JSON grammar
+    // machinery is bypassed entirely and the reply is constrained to open with the guidance
+    // header line (Status / Responsible owner / Author / Date / Scope), then released.
+    // Owned here so the JSON `State` stays untouched.
+    std::unique_ptr<HeaderState> header_;
 };
 
 int sample_structured_target(Sampler& sampler, float* row, int size, const SamplingParams& params,

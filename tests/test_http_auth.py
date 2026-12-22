@@ -94,9 +94,12 @@ def build_mock(out_dir: Path) -> Path:
     # src/guidance.cpp is required: http_server.cpp calls GuidanceState::validate/strict_/enforce_
     # and GuidanceInjector::date_directive, so without it the link fails with undefined references.
     # guidance.cpp needs OpenSSL (EVP, Ed25519 verify); sha256.hpp is header-only.
+    # src/header_grammar.cpp is required: structured_output.cpp (ADR-009 header constraint) calls
+    # HeaderGrammar::{for_date,consume,is_released}, so it must be linked alongside.
     cmd = [os.environ.get("CXX") or "g++", "-std=c++20", "-O1", "-Wall", "-Wextra", f"-I{ROOT / 'src'}",
            str(ROOT / "tests" / "http_mock_server.cpp"), str(ROOT / "src" / "http_server.cpp"),
            str(ROOT / "src" / "tokenizer.cpp"), str(ROOT / "src" / "structured_output.cpp"),
+           str(ROOT / "src" / "header_grammar.cpp"),
            str(ROOT / "src" / "guidance.cpp"), "-o", str(binary), "-lpthread", "-lcrypto"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:

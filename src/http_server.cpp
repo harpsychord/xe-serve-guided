@@ -2354,6 +2354,10 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                                  greq.thinking_budget, e.message, greq.thinking_tool_call_id, req_think_budget_msg)) return false;
     if (vocab_cache) {
         const bool starts_in_thinking = prompt_reasoning == PromptReasoning::Open;
+        // Shared by the JSON-grammar and ADR-009 header-constraint paths below.
+        const bool inkling = cfg.model_family == "inkling2" || cfg.model_family == "inkling2_loop";
+        const int thinking_start = is_chat && inkling && p.chat_opt.enable_thinking &&
+            p.chat_opt.effort != ThinkEffort::Off ? tok.token_to_id(rsplit.start_tag()) : -1;
         try {
             const auto format = xe2::parse_response_format(jbody);
             if (format.grammar) {
@@ -2362,9 +2366,6 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                 std::call_once(vocab_cache->once, [&] {
                     vocab_cache->vocab = xe2::build_structured_vocabulary(tok);
                 });
-                const bool inkling = cfg.model_family == "inkling2" || cfg.model_family == "inkling2_loop";
-                const int thinking_start = is_chat && inkling && p.chat_opt.enable_thinking &&
-                    p.chat_opt.effort != ThinkEffort::Off ? tok.token_to_id(rsplit.start_tag()) : -1;
                 // In a pre-closed reasoning prompt the close control token is impossible in the
                 // continuation. Structured requests always use full-vocabulary CPU selection, so
                 // this veto is exact there (including while the grammar is in its reasoning phase).
@@ -2372,6 +2373,20 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                     greq.sampling.suppressed_token_id = greq.thinking_close_id;
                 greq.structured = std::make_shared<xe2::StructuredOutput>(format, tok,
                     vocab_cache->vocab, starts_in_thinking, rsplit.end_tag(), thinking_start);
+            }
+            // ADR-009: when a guidance set is loaded and the client did not request a JSON
+            // response_format, constrain the reply to open with the guidance header line.
+            // Tool-capable requests are left alone: a tool-call reply is exempt (its header
+            // is checked post-hoc by record_guidance_verdict, which skips tool calls).
+            if (!greq.structured && !p.tools_enabled && xe2::GuidanceState::is_loaded()) {
+                std::call_once(vocab_cache->once, [&] {
+                    vocab_cache->vocab = xe2::build_structured_vocabulary(tok);
+                });
+                xe2::StructuredConstraintSpec header_spec;
+                header_spec.mode = xe2::StructuredConstraintSpec::Mode::HeaderPrefix;
+                header_spec.header_date = xe2::GuidanceInjector::current_utc_date();
+                greq.structured = std::make_shared<xe2::StructuredOutput>(
+                    header_spec, tok, vocab_cache->vocab, starts_in_thinking, rsplit.end_tag(), thinking_start);
             }
         } catch (const std::invalid_argument& ex) {
             e.message = ex.what();

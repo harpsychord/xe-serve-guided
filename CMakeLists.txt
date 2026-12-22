@@ -145,6 +145,7 @@ add_executable(xe-serve
     src/inkling2_dspark.cpp
     src/tokenizer.cpp
     src/structured_output.cpp
+    src/header_grammar.cpp
     src/guidance.cpp
     src/safetensors.cpp
     src/l0_runtime.cpp
@@ -226,6 +227,7 @@ add_executable(test_guidance_http
     src/tokenizer.cpp
     src/guidance.cpp
     src/structured_output.cpp
+    src/header_grammar.cpp
 )
 target_include_directories(test_guidance_http PRIVATE src)
 target_compile_options(test_guidance_http PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
@@ -292,6 +294,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_vision_residency_gpu.cpp
         src/l0_runtime.cpp
         src/tokenizer.cpp
         src/structured_output.cpp
+        src/header_grammar.cpp
     )
     target_include_directories(test_qwen4_vision_residency_gpu PRIVATE src)
     target_compile_options(test_qwen4_vision_residency_gpu PRIVATE -O2 -Wall -Wextra)
@@ -308,6 +311,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemochonk_vision_gpu.cpp")
         src/l0_runtime.cpp
         src/tokenizer.cpp
         src/structured_output.cpp
+        src/header_grammar.cpp
     )
     target_include_directories(test_nemochonk_vision_gpu PRIVATE src)
     target_compile_options(test_nemochonk_vision_gpu PRIVATE -O2 -Wall -Wextra)
@@ -344,6 +348,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/g1_grammar_census.cpp")
     add_executable(g1_grammar_census EXCLUDE_FROM_ALL
         tools/g1_grammar_census.cpp
         src/structured_output.cpp
+        src/header_grammar.cpp
         src/tokenizer.cpp
     )
     target_include_directories(g1_grammar_census PRIVATE src tools)
@@ -354,6 +359,7 @@ foreach(turbo_test test_agentic_turbo_cpu test_agentic_turbo_loop_cpu)
         add_executable(${turbo_test} EXCLUDE_FROM_ALL
             tests/${turbo_test}.cpp
             src/structured_output.cpp
+            src/header_grammar.cpp
             src/tokenizer.cpp
         )
         target_include_directories(${turbo_test} PRIVATE src tools)

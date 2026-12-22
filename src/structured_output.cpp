@@ -930,7 +930,7 @@ StructuredConstraintSpec parse_response_format(const JsonVal& body) {
     if (type == "text") return {};
     if (type == "json_object") {
         static const auto kJsonObjectGrammar = std::make_shared<const JsonGrammar>(JsonVal{}, true);
-        return {StructuredConstraintSpec::Mode::JsonObject, kJsonObjectGrammar};
+        return {StructuredConstraintSpec::Mode::JsonObject, kJsonObjectGrammar, std::string{}};
     }
     if (type != "json_schema") throw std::invalid_argument("unsupported response_format.type " + type);
     if (!format.has("json_schema")) bad_schema("missing json_schema field");
@@ -939,7 +939,7 @@ StructuredConstraintSpec parse_response_format(const JsonVal& body) {
         bad_schema("name must be a non-empty string");
     if (wrapper.has("strict") && wrapper.at("strict").type != JsonVal::Bool) bad_schema("strict must be boolean");
     if (!wrapper.has("schema")) bad_schema("missing schema");
-    return {StructuredConstraintSpec::Mode::JsonSchema, cached_schema_grammar(wrapper.at("schema"))};
+    return {StructuredConstraintSpec::Mode::JsonSchema, cached_schema_grammar(wrapper.at("schema")), std::string{}};
 }
 
 StructuredGrammarStats grammar_cache_stats(const StructuredConstraintSpec& spec) {
@@ -950,19 +950,90 @@ std::shared_ptr<const StructuredVocabulary> build_structured_vocabulary(const To
     return std::make_shared<const StructuredVocabulary>(tokenizer);
 }
 
+// ADR-009 reply-header constraint state (ADR-009). Held instead of the JSON `State` when a
+// request is constrained to open with the guidance header line. The DFA state *is* the partial
+// match, so byte-at-a-time feeding works; `released` latches once the header line is complete.
+struct StructuredOutput::HeaderState {
+    std::shared_ptr<const HeaderGrammar> grammar;
+    int state = 0;
+    const Tokenizer& tok;
+    std::shared_ptr<const StructuredVocabulary> vocabulary;
+    bool thinking;
+    int thinking_start;
+    std::string delimiter;
+    std::string pending;
+    std::string text;
+    std::vector<uint32_t> gpu_base, gpu_words;
+    int gpu_base_vocab = -1;
+    bool gpu_done = false;
+    std::string gpu_joined;
+
+    HeaderState(std::shared_ptr<const HeaderGrammar> g, const Tokenizer& t,
+                std::shared_ptr<const StructuredVocabulary> v, bool think, std::string_view end, int start)
+        : grammar(std::move(g)), state(grammar->initial_state()), tok(t),
+          vocabulary(v ? std::move(v) : build_structured_vocabulary(t)),
+          thinking(think), thinking_start(start), delimiter(end),
+          gpu_base((vocabulary->raw_tokens.size() + 31) / 32),
+          gpu_words((vocabulary->raw_tokens.size() + 31) / 32) {}
+};
+
+// Mark every token whose bytes keep the header DFA alive from `state`. Shared by mask() and
+// prepare_gpu_bitmask() so the CPU and GPU paths cannot drift. DFS over the token trie carries
+// the DFA state; a node's tokens are allowed iff the path there kept the DFA alive.
+static void header_allowed_tokens(const HeaderGrammar& grammar, const StructuredVocabulary& vocab,
+                                  int state, std::vector<uint8_t>& allowed) {
+    allowed.assign(vocab.raw_tokens.size(), 0);
+    std::vector<std::pair<int, int>> stack{{0, state}}; // {trie node, dfa state}
+    while (!stack.empty()) {
+        auto [node, dfa] = stack.back();
+        stack.pop_back();
+        for (int token : vocab.nodes[node].tokens) allowed[token] = 1;
+        for (int e = vocab.nodes[node].edge; e >= 0; e = vocab.edges[e].sibling) {
+            const int next = grammar.consume(dfa, std::string_view(
+                                         reinterpret_cast<const char*>(&vocab.edges[e].byte), 1));
+            if (next >= 0) stack.push_back({vocab.edges[e].next, next});
+        }
+    }
+}
+
+
 StructuredOutput::StructuredOutput(const StructuredConstraintSpec& spec, const Tokenizer& tokenizer,
                                    std::shared_ptr<const StructuredVocabulary> vocab, bool thinking,
-                                   std::string_view thinking_end, int thinking_start)
-    : state_(std::make_unique<State>(spec.grammar, tokenizer, std::move(vocab), thinking, thinking_end, thinking_start)) {}
+                                   std::string_view thinking_end, int thinking_start) {
+    if (spec.mode == StructuredConstraintSpec::Mode::HeaderPrefix) {
+        // ADR-009: constrain the reply to open with the guidance header line instead of a
+        // JSON grammar. The JSON machinery below is bypassed entirely.
+        header_ = std::make_unique<HeaderState>(
+            std::make_shared<const HeaderGrammar>(HeaderGrammar::for_date(spec.header_date)), tokenizer,
+            std::move(vocab), thinking, thinking_end, thinking_start);
+        return;
+    }
+    state_ = std::make_unique<State>(spec.grammar, tokenizer, std::move(vocab), thinking, thinking_end,
+                                     thinking_start);
+}
 StructuredOutput::~StructuredOutput() = default;
 
 // The DFA and mask caches only grow or are recomputed, so they stay valid across a restore.
 StructuredOutput::Checkpoint StructuredOutput::save_state() const {
+    if (header_) {
+        const auto& h = *header_;
+        return {h.thinking, h.thinking_start, h.state, h.pending, h.text};
+    }
     const auto& s = *state_;
     return {s.thinking, s.thinking_start, s.current, s.pending, s.text};
 }
 
 void StructuredOutput::restore_state(const Checkpoint& checkpoint) {
+    if (header_) {
+        auto& h = *header_;
+        h.gpu_base_vocab = -1;
+        h.thinking = checkpoint.thinking;
+        h.thinking_start = checkpoint.thinking_start;
+        h.state = checkpoint.current;
+        h.pending = checkpoint.pending;
+        h.text = checkpoint.text;
+        return;
+    }
     auto& s = *state_;
     s.gpu_base_vocab = -1;
     s.thinking = checkpoint.thinking;
@@ -973,15 +1044,41 @@ void StructuredOutput::restore_state(const Checkpoint& checkpoint) {
 }
 
 bool StructuredOutput::complete() const {
+    if (header_) {
+        const auto& h = *header_;
+        return !h.thinking && h.grammar->is_released(h.state);
+    }
     const auto& s = *state_;
     return !s.thinking && s.grammar.state_flags(s.current).accepting && s.grammar.documents_match(s.text);
 }
 
 bool StructuredOutput::is_thinking() const {
-    return state_->thinking;
+    return header_ ? header_->thinking : state_->thinking;
 }
 
 bool StructuredOutput::thinking_topk_unblocked(const float* vals, const int* ids, int k, const std::set<int>& eos) {
+    if (header_) {
+        auto& h = *header_;
+        if (!h.thinking || k <= 0) return false;
+        std::string joined;
+        for (int j = 0; j < k; ++j) {
+            if (!std::isfinite(vals[j])) return false;
+            const int id = ids[j];
+            if (eos.contains(id)) return false;
+            const auto it = h.vocabulary->reasoning_tail_by_id.find(id);
+            if (it == h.vocabulary->reasoning_tail_by_id.end()) continue;
+            std::string_view span = it->second;
+            if (!h.pending.empty()) {
+                joined = h.pending;
+                joined += it->second;
+                span = joined;
+            }
+            const auto end = span.find(h.delimiter);
+            if (end != std::string_view::npos && !prefix_is_valid(span.substr(end + h.delimiter.size())))
+                return false;
+        }
+        return true;
+    }
     auto& s = *state_;
     if (!s.thinking || k <= 0) return false;
     std::string joined;
@@ -1005,6 +1102,10 @@ bool StructuredOutput::thinking_topk_unblocked(const float* vals, const int* ids
 }
 
 bool StructuredOutput::prefix_is_valid(std::string_view bytes) {
+    if (header_) {
+        // Header mode: valid iff the bytes can continue the header DFA (no document check).
+        return header_->grammar->consume(header_->state, bytes) >= 0;
+    }
     auto& s = *state_;
     const int next = s.grammar.consume(s.current, bytes);
     if (next < 0) return false;
@@ -1014,6 +1115,52 @@ bool StructuredOutput::prefix_is_valid(std::string_view bytes) {
 }
 
 void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
+    if (header_) {
+        // ADR-009 reply-header constraint. While the header is incomplete, keep only tokens
+        // whose bytes keep the DFA alive; once released, lift the constraint entirely.
+        auto& h = *header_;
+        constexpr float blocked = -std::numeric_limits<float>::infinity();
+        if (h.thinking) {
+            // Reasoning is unconstrained; only the transition back into the answer matters.
+            // Mirror the JSON path: block EOS and validate reasoning tails against the DFA.
+            for (int id : eos) if (id >= 0 && id < size) logits[id] = blocked;
+            std::string joined;
+            for (const auto& [id, bytes] : h.vocabulary->reasoning_tails) {
+                if (id >= size || !std::isfinite(logits[id])) continue;
+                std::string_view span = bytes;
+                if (!h.pending.empty()) {
+                    joined = h.pending;
+                    joined += bytes;
+                    span = joined;
+                }
+                const auto end = span.find(h.delimiter);
+                if (end != std::string_view::npos && !prefix_is_valid(span.substr(end + h.delimiter.size())))
+                    logits[id] = blocked;
+            }
+            if (std::none_of(logits, logits + size, [](float v) { return std::isfinite(v); }))
+                throw std::runtime_error("no valid token can continue the structured response");
+            return;
+        }
+        if (h.grammar->is_released(h.state)) return; // header complete: everything is allowed
+        // Keep only tokens whose bytes keep the DFA alive (see header_allowed_tokens).
+        const auto& vocab = *h.vocabulary;
+        std::vector<uint8_t> allowed;
+        header_allowed_tokens(*h.grammar, vocab, h.state, allowed);
+        bool any = false;
+        const int n_allowed = (int)allowed.size();
+        for (int i = 0; i < size; ++i) {
+            if (i < n_allowed && allowed[i]) {
+                if (std::isfinite(logits[i])) any = true;
+            } else {
+                logits[i] = blocked; // includes the tail beyond the vocabulary
+            }
+        }
+        // EOS before the header completes would end the reply without it: block until released.
+        for (int id : eos) if (id >= 0 && id < size) logits[id] = blocked;
+        if (!any)
+            throw std::runtime_error("no valid token can continue the structured response");
+        return;
+    }
     auto& s = *state_;
     constexpr float blocked = -std::numeric_limits<float>::infinity();
     if (s.thinking) {
@@ -1115,12 +1262,50 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
 }
 
 GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(int suppressed) {
+    if (header_) {
+        const auto& h = *header_;
+        if (h.thinking || h.grammar->is_released(h.state))
+            return {GrammarGpuMaskView::Kind::Passthrough, -1, suppressed};
+        return prepare_gpu_bitmask(std::set<int>{}, suppressed, 0);
+    }
     if (state_->thinking) return {GrammarGpuMaskView::Kind::Passthrough, -1, suppressed};
     return prepare_gpu_bitmask(std::set<int>{}, suppressed);
 }
 
 GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eos, int suppressed, int vocab_size) {
     using Kind = GrammarGpuMaskView::Kind;
+    if (header_) {
+        auto& h = *header_;
+        const int V = vocab_size > 0 ? vocab_size : (int)h.vocabulary->raw_tokens.size();
+        const size_t words = (static_cast<size_t>(V) + 31) / 32;
+        if (h.thinking || h.grammar->is_released(h.state))
+            return {Kind::Passthrough, -1, suppressed, nullptr, 0, V};
+        // Build the allowed set into the persistent gpu_base, then copy to gpu_words (the
+        // returned view points at gpu_words, mirroring the JSON path's lifetime contract).
+        std::vector<uint8_t> allowed;
+        header_allowed_tokens(*h.grammar, *h.vocabulary, h.state, allowed);
+        h.gpu_base.assign(words, 0);
+        for (int id = 0; id < V && id < (int)allowed.size(); ++id) {
+            if (allowed[id]) h.gpu_base[id >> 5] |= 1u << (id & 31);
+        }
+        h.gpu_words = h.gpu_base;
+        // EOS before the header completes would end the reply without it; suppress it here.
+        for (int id : eos) if (id >= 0 && id < V) h.gpu_words[id >> 5] &= ~(1u << (id & 31));
+        if (suppressed >= 0 && suppressed < V) h.gpu_words[suppressed >> 5] &= ~(1u << (suppressed & 31));
+        int count = 0, found = -1;
+        for (size_t w = 0; w < words; ++w) {
+            uint32_t word = h.gpu_words[w];
+            while (word) {
+                const int b = std::countr_zero(word);
+                ++count;
+                found = (int)(w * 32 + b);
+                word &= word - 1;
+            }
+        }
+        if (!count) throw std::runtime_error("no valid token can continue the structured response");
+        return {count == 1 ? Kind::ForcedSingle : Kind::Bitmask, count == 1 ? found : -1, suppressed,
+                h.gpu_words.data(), (int)words, V};
+    }
     auto& s = *state_;
     const int V = vocab_size > 0 ? vocab_size : (int)s.vocabulary->raw_tokens.size();
     const size_t words = (static_cast<size_t>(V) + 31) / 32;
@@ -1202,6 +1387,8 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
 }
 
 bool StructuredOutput::can_jump_forward(bool reports_logprobs) const {
+    // Jump-forward is a JSON-grammar optimization; the header constraint does not implement it.
+    if (header_) return false;
     return !reports_logprobs && !state_->thinking && state_->thinking_start < 0;
 }
 
@@ -1237,6 +1424,34 @@ void StructuredOutput::commit_forced_run(std::span<const int> tokens, const std:
 }
 
 void StructuredOutput::accept(int token) {
+    if (header_) {
+        auto& h = *header_;
+        h.gpu_base_vocab = -1;
+        const int thinking_start = std::exchange(h.thinking_start, -1);
+        if (thinking_start >= 0 && token == thinking_start) {
+            h.thinking = true;
+            return;
+        }
+        std::string bytes = h.tok.decode_token_raw(token, !h.thinking);
+        if (h.thinking) {
+            h.pending += bytes;
+            const auto end = h.pending.find(h.delimiter);
+            if (end == std::string::npos) {
+                if (h.pending.size() >= h.delimiter.size())
+                    h.pending.erase(0, h.pending.size() - h.delimiter.size() + 1);
+                return;
+            }
+            bytes = h.pending.substr(end + h.delimiter.size());
+            h.pending.clear();
+            h.thinking = false;
+        }
+        if (bytes.empty()) return;
+        const int next = h.grammar->consume(h.state, bytes);
+        if (next < 0) throw std::runtime_error("token is not a valid structured response continuation");
+        h.state = next;
+        h.text += bytes;
+        return;
+    }
     auto& s = *state_;
     s.gpu_base_vocab = -1;
     const int thinking_start = std::exchange(s.thinking_start, -1);
