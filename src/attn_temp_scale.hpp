@@ -9,10 +9,10 @@
 // repetition loops; values > 1.0 sharpen it.
 //
 // Opt-in: default factor is 1.0 (no change). Values < 0.1 or > 10.0 are rejected
-// fail-closed. Env var: XE_ATTN_TEMP_SCALE. CLI: --attn-temp-scale <float>.
+// fail-closed. CLI: --attn-temp-scale <float>.
 //
 // Usage:
-//   auto cfg = AttnTempScale::parse(cli_value, env_value);
+//   auto cfg = AttnTempScale::parse(cli_value);
 //   float scale = cfg.scaled_attention_scale(head_dim);
 //   // pass `scale` to the QSA kernel launch instead of 1/sqrt(head_dim)
 
@@ -39,18 +39,13 @@ public:
         validate(factor_);
     }
 
-    // Parse from CLI value (may be nullptr) and env value (may be nullptr).
-    // CLI takes precedence over env. Returns default if both are null/empty.
+    // Parse from a CLI value (nullptr => default 1.0).
     // Throws std::runtime_error on invalid input (fail-closed).
-    static AttnTempScale parse(const char* cli_value, const char* env_value = nullptr) {
-        const char* raw = cli_value;
-        if (!raw || !*raw) {
-            raw = env_value;
-        }
-        if (!raw || !*raw) {
+    static AttnTempScale parse(const char* value) {
+        if (!value || !*value) {
             return AttnTempScale{}; // default: 1.0
         }
-        float factor = parse_float_strict(raw);
+        float factor = parse_float_strict(value);
         validate(factor);
         return AttnTempScale{factor};
     }
@@ -80,18 +75,18 @@ public:
     }
 
     float factor() const noexcept { return factor_; }
-    bool enabled() const noexcept { return factor_ > kDefault; }
+    bool enabled() const noexcept { return factor_ != kDefault; }
 
     // Validate a factor: must be finite, in [kMin, kMax].
     static void validate(float factor) {
         if (!std::isfinite(factor)) {
             throw std::runtime_error(
-                "Fail-closed: --attn-temp-scale / XE_ATTN_TEMP_SCALE must be finite (got " +
+                "Fail-closed: --attn-temp-scale must be finite (got " +
                 std::to_string(factor) + ")");
         }
         if (factor < kMin || factor > kMax) {
             throw std::runtime_error(
-                "Fail-closed: --attn-temp-scale / XE_ATTN_TEMP_SCALE must be in [1.0, 10.0] (got " +
+                "Fail-closed: --attn-temp-scale must be in [0.1, 10.0] (got " +
                 std::to_string(factor) + ")");
         }
     }
@@ -100,31 +95,25 @@ private:
     // Strict float parse: rejects trailing garbage, NaN, inf, empty strings.
     static float parse_float_strict(const char* s) {
         if (!s || !*s) {
-            throw std::runtime_error("Fail-closed: --attn-temp-scale / XE_ATTN_TEMP_SCALE is empty");
+            throw std::runtime_error("Fail-closed: --attn-temp-scale is empty");
         }
         char* end = nullptr;
         errno = 0;
         float val = std::strtof(s, &end);
         if (end == s) {
             throw std::runtime_error(
-                std::string("Fail-closed: --attn-temp-scale / XE_ATTN_TEMP_SCALE is not a number: '") + s + "'");
+                std::string("Fail-closed: --attn-temp-scale is not a number: '") + s + "'");
         }
         if (*end != '\0') {
             throw std::runtime_error(
-                std::string("Fail-closed: --attn-temp-scale / XE_ATTN_TEMP_SCALE has trailing garbage: '") + s + "'");
+                std::string("Fail-closed: --attn-temp-scale has trailing garbage: '") + s + "'");
         }
         if (errno == ERANGE) {
             throw std::runtime_error(
-                std::string("Fail-closed: --attn-temp-scale / XE_ATTN_TEMP_SCALE is out of range: '") + s + "'");
+                std::string("Fail-closed: --attn-temp-scale is out of range: '") + s + "'");
         }
         return val;
     }
 };
-
-// Convenience: read from environment only (for code paths that don't have CLI args).
-inline AttnTempScale attn_temp_scale_from_env() {
-    const char* env = std::getenv("XE_ATTN_TEMP_SCALE");
-    return AttnTempScale::parse(nullptr, env);
-}
 
 } // namespace xe2

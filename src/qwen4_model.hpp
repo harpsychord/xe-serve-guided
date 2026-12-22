@@ -126,7 +126,7 @@ struct Qwen4Config {
     int  mtp_pos_shift = 0;        // vLLM qwen4_exp unshifted RoPE position
 
     uint64_t had_seed = 101;
-    float attn_temp_scale = 1.0f; // QSA attention temperature scaling factor (>= 1.0; 1.0 = no change)
+    float attn_temp_scale = 1.0f; // QSA attention temperature scaling factor ([0.1, 10.0]; 1.0 = no change)
     std::vector<bool> is_linear;
 
     int hc_dim() const { return hc_count * hidden_size; }

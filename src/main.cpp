@@ -10103,13 +10103,6 @@ static int run_main(int argc, char** original_argv) {
         else throw std::runtime_error("Unknown CLI flag: " + a);
     }
 
-    // Env var fallback: XE_ATTN_TEMP_SCALE when --attn-temp-scale was not given on the CLI.
-    if (attn_temp_scale == 1.0f) {
-        if (const char* env = std::getenv("XE_ATTN_TEMP_SCALE"); env && *env) {
-            attn_temp_scale = xe2::AttnTempScale::parse(env).factor();
-        }
-    }
-
     if (!eval_seq_in.empty() && !eval_prefill_in.empty()) {
         throw std::runtime_error("Cannot combine --eval-seq-logits with --eval-prefill-logits");
     }
