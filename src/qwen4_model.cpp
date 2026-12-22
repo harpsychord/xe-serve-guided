@@ -6873,7 +6873,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     if (gqa < 1 || gqa > 16 || Hq != gqa * Hkv) {
         throw std::runtime_error("Fail-closed: QSA needs Hq = gqa * Hkv with 1 <= gqa <= 16 (Hq " + std::to_string(Hq) + ", Hkv " + std::to_string(Hkv) + ")");
     }
-    const float scale = 1.0f / std::sqrt((float)D);
+    const float scale = (1.0f / std::sqrt((float)D)) * cfg_.attn_temp_scale;
     // K = INT8 / V = Manifold4b decode and verify rows (M <= step_decode_rows_), plus XE_K8V4_XMX_PREFILL=0 fallback,
     // run the decode kernel (dense rows) or sparse stage 1 (indexer-selected rows) in row chunks that fit d_mid_o_.
     // A row's arithmetic depends on neither M nor the chunk, so verify rows match serial decode bit for bit.
@@ -13138,7 +13138,7 @@ void Qwen4Engine::enqueue_mtp_slots_body(const MtpSlotRequest* reqs, int num_slo
     const int Hkv = (mtp_layer_.qkv_gate_proj.N - Hq * 2 * cfg_.head_dim) / (2 * cfg_.head_dim);
     const int D = cfg_.head_dim;
     const int gqa = Hq / Hkv;
-    const float scale = 1.0f / std::sqrt((float)D);
+    const float scale = (1.0f / std::sqrt((float)D)) * cfg_.attn_temp_scale;
     const int qkvg_stride = mtp_layer_.qkv_gate_proj.N;
 
     launch_linear(mtp_layer_.qkv_gate_proj, d_mixed_, d_qkv_gate_, M_tot, xr_a, exact_m1);
@@ -15874,7 +15874,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
             const int Hkv = (lw.qkv_gate_proj.N - Hq * 2 * cfg_.head_dim) / (2 * cfg_.head_dim);
             const int D = cfg_.head_dim;
             const int gqa = Hq / Hkv;
-            const float scale = 1.0f / std::sqrt((float)D);
+            const float scale = (1.0f / std::sqrt((float)D)) * cfg_.attn_temp_scale;
             const int qkvg_stride = lw.qkv_gate_proj.N;
 
             // Batched QKV+Gate & Indexer QK projection across ALL M slots!
