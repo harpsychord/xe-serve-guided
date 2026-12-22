@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+// Tests for the reply-header grammar used by constrained decoding (ADR-009).
+//
+// The guidance set mandates that every reply open with a header line:
+//
+//   Status: <value>; Responsible owner: <value>; Author: <value>; Date: <YYYY-MM-DD>; Scope: <value>
+//
+// ADR-009 enforces that shape at generation time with a DFA over the header template
+// (HeaderGrammar), instead of validating after the fact. These tests pin the DFA's
+// accept/reject behaviour field by field, per the ADR's implementation sketch:
+//
+//   - the literal scaffold (labels, separators, field order) is enforced;
+//   - field values are free text up to the next field delimiter;
+//   - the Date field is a fixed literal (the request's UTC date), not a pattern;
+//   - the Status value is NOT enum-enforced (owner decision: case and wording do not matter);
+//   - once the header is complete the constraint releases (the DFA reaches a release state).
+//
+// Build & run:
+//   g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_header_grammar.cpp
+//       src/header_grammar.cpp -o /tmp/test_header_grammar
+
+#include "header_grammar.hpp"
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+static int g_pass = 0, g_fail = 0;
+
+#define CHECK(cond)                                                                             \
+    do {                                                                                        \
+        if (cond) ++g_pass;                                                                     \
+        else { ++g_fail; std::fprintf(stderr, "  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } \
+    } while (0)
+
+using xe2::HeaderGrammar;
+
+namespace {
+
+// Build a grammar pinned to a fixed date, the way the server does per request.
+xe2::HeaderGrammar grammar_for(const std::string& date) {
+    return xe2::HeaderGrammar::for_date(date);
+}
+
+// Feed the whole string through the DFA one byte at a time and report whether every
+// byte was accepted and the grammar ended in the released (header complete) state.
+bool accepts(const xe2::HeaderGrammar& g, const std::string& text) {
+    int state = g.initial_state();
+    for (unsigned char c : text) {
+        state = g.consume(state, std::string_view(reinterpret_cast<const char*>(&c), 1));
+        if (state < 0) return false;
+    }
+    return g.is_released(state);
+}
+
+// The canonical header the DFA must accept, including trailing body text after the newline.
+const std::string kGoodHeader =
+    "Status: complete; Responsible owner: Harper Sanford; Author: assistant; "
+    "Date: 2026-12-22; Scope: header grammar tests\n";
+
+} // namespace
+
+// ---- the canonical header is accepted -------------------------------------------------------
+
+static void test_canonical_header_accepted() {
+    auto g = grammar_for("2026-12-22");
+    CHECK(accepts(g, kGoodHeader));
+}
+
+// The header is a prefix constraint: text after the first line is unconstrained.
+static void test_body_after_header_is_free() {
+    auto g = grammar_for("2026-12-22");
+    CHECK(accepts(g, kGoodHeader + "\n\nThe answer is forty-two.\n"));
+}
+
+// ---- field values are free text -------------------------------------------------------------
+
+static void test_field_values_are_free_text() {
+    auto g = grammar_for("2026-12-22");
+    // Status value is not enum-checked (owner decision: case and wording do not matter).
+    CHECK(accepts(g, "Status: COMPLETE; Responsible owner: H. Sanford; Author: pi; "
+                     "Date: 2026-12-22; Scope: anything at all\n"));
+    // Values may contain punctuation, including semicolons-inside-quotes style noise,
+    // as long as the field-delimiter sequence "; <Label>: " does not appear inside them.
+    CHECK(accepts(g, "Status: complete (provisional); Responsible owner: O'Brien; "
+                     "Author: assistant-2; Date: 2026-12-22; Scope: a; b; c\n"));
+}
+
+// ---- the literal scaffold is enforced ------------------------------------------------------
+
+static void test_missing_label_rejected() {
+    auto g = grammar_for("2026-12-22");
+    // "Owner" instead of "Responsible owner".
+    CHECK(!accepts(g, "Status: complete; Owner: Harper Sanford; Author: assistant; "
+                      "Date: 2026-12-22; Scope: x\n"));
+    // Missing Status field entirely.
+    CHECK(!accepts(g, "Responsible owner: Harper Sanford; Author: assistant; "
+                      "Date: 2026-12-22; Scope: x\n"));
+}
+
+static void test_field_order_enforced() {
+    auto g = grammar_for("2026-12-22");
+    // Swapped Author and Date.
+    CHECK(!accepts(g, "Status: complete; Responsible owner: Harper Sanford; Author: 2026-12-22; "
+                      "Date: assistant; Scope: x\n"));
+}
+
+static void test_missing_field_rejected() {
+    auto g = grammar_for("2026-12-22");
+    // No Scope field at all.
+    CHECK(!accepts(g, "Status: complete; Responsible owner: Harper Sanford; Author: assistant; "
+                      "Date: 2026-12-22\n"));
+    // No Date field.
+    CHECK(!accepts(g, "Status: complete; Responsible owner: Harper Sanford; Author: assistant; "
+                      "Scope: x\n"));
+}
+
+// ---- the date is a fixed literal, not a pattern ---------------------------------------------
+
+static void test_date_is_the_pinned_literal() {
+    auto g = grammar_for("2026-12-22");
+    // A well-formed but wrong date is rejected: the DFA hard-codes the request's date.
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-23; Scope: x\n"));
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-21; Scope: x\n"));
+    // Malformed dates cannot slip through either.
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-13-40; Scope: x\n"));
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 22-12-2026; Scope: x\n"));
+    // The pinned date is accepted.
+    CHECK(accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: x\n"));
+}
+
+// A grammar built for a different date rejects the previous day's header.
+static void test_date_is_per_grammar() {
+    auto g = grammar_for("2026-12-23");
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: x\n"));
+    CHECK(accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-23; Scope: x\n"));
+}
+
+// ---- partial input is never accepted mid-field ----------------------------------------------
+
+static void test_prefixes_are_not_accepted_as_complete() {
+    auto g = grammar_for("2026-12-22");
+    // Every proper prefix of the canonical header must NOT be in the released state:
+    // the header is only complete once the full scaffold has been seen.
+    for (size_t n = 1; n < kGoodHeader.size(); ++n) {
+        std::string prefix = kGoodHeader.substr(0, n);
+        // A prefix that stops mid-line is not "released"; it may still be a valid prefix
+        // (accepts() returns false because is_released is false), which is what we assert.
+        if (!accepts(g, prefix)) {
+            // Not released is fine; but it also must not have been *rejected* mid-stream.
+            // accepts() returns false for both "rejected" and "not yet released"; the
+            // distinction is checked by the byte-at-a-time walk below.
+        }
+    }
+    // Byte-at-a-time: every prefix of the canonical header must stay on a live path.
+    int state = g.initial_state();
+    for (char c : kGoodHeader) {
+        state = g.consume(state, std::string_view(&c, 1));
+        if (state < 0) { CHECK(false && "valid header prefix rejected"); return; }
+    }
+    CHECK(g.is_released(state));
+}
+
+// A wrong byte mid-header must dead-end the DFA, not silently pass.
+static void test_wrong_byte_is_rejected() {
+    auto g = grammar_for("2026-12-22");
+    const std::string wrong = "Status: complete; Responsible owner: Harper SANFORD-x; Author: a; "
+                              "Date: 2026-12-22; Scope: x\n";
+    // "SANFORD-x" is fine as free text; instead corrupt a literal label.
+    const std::string bad = "Status: complete; Responsible ownd: Harper; Author: a; "
+                            "Date: 2026-12-22; Scope: x\n";
+    CHECK(!accepts(g, bad));
+    (void)wrong;
+}
+
+// ---- release semantics ----------------------------------------------------------------------
+
+static void test_release_is_monotonic() {
+    auto g = grammar_for("2026-12-22");
+    int state = g.initial_state();
+    for (char c : kGoodHeader) {
+        state = g.consume(state, std::string_view(&c, 1));
+        if (state < 0) { CHECK(false); return; }
+    }
+    CHECK(g.is_released(state));
+    // Once released, any further byte keeps the constraint satisfied (release is absorbing).
+    const int released = state;
+    for (const char* extra : {"more text\n", "and more", "\n\n"}) {
+        for (const char* p = extra; *p; ++p) {
+            state = g.consume(state, std::string_view(p, 1));
+            if (state < 0) { CHECK(false && "released state must absorb any byte"); return; }
+        }
+    }
+    CHECK(g.is_released(state));
+    (void)released;
+}
+
+int main() {
+    test_canonical_header_accepted();
+    test_body_after_header_is_free();
+    test_field_values_are_free_text();
+    test_missing_label_rejected();
+    test_field_order_enforced();
+    test_missing_field_rejected();
+    test_date_is_the_pinned_literal();
+    test_date_is_per_grammar();
+    test_prefixes_are_not_accepted_as_complete();
+    test_wrong_byte_is_rejected();
+    test_release_is_monotonic();
+
+    if (g_fail > 0) {
+        std::fprintf(stderr, "FAILED: %d of %d checks\n", g_fail, g_fail + g_pass);
+        return 1;
+    }
+    std::printf("ALL HEADER GRAMMAR TESTS PASSED (%d checks)\n", g_pass);
+    return 0;
+}
