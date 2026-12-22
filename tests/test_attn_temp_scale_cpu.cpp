@@ -105,10 +105,10 @@ int main() {
     }
 
     // -------------------------------------------------------------------------
-    // 8. Fail-closed: 0.5 < 1.0 is rejected.
+    // 8. Fail-closed: 0.05 < 0.1 is rejected.
     // -------------------------------------------------------------------------
     {
-        expect_throw([&]() { AttnTempScale::parse("0.5", nullptr); }, "0.5 is rejected");
+        expect_throw([&]() { AttnTempScale::parse("0.05", nullptr); }, "0.05 is rejected");
     }
 
     // -------------------------------------------------------------------------
@@ -196,10 +196,10 @@ int main() {
     }
 
     // -------------------------------------------------------------------------
-    // 20. Constructor validates: AttnTempScale(0.5f) throws.
+    // 20. Constructor validates: AttnTempScale(0.05f) throws.
     // -------------------------------------------------------------------------
     {
-        expect_throw([&]() { AttnTempScale cfg{0.5f}; }, "constructor rejects 0.5");
+        expect_throw([&]() { AttnTempScale cfg{0.05f}; }, "constructor rejects 0.05");
     }
 
     // -------------------------------------------------------------------------
