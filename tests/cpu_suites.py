@@ -92,6 +92,7 @@ SUITES = [
     cpp("test_host_pipeline_cpu", flags=PTHREAD),
     cpp("test_hardware_doctor_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_hardware_policy_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"], flags=PTHREAD),
+    cpp("test_header_grammar", srcs=["src/header_grammar.cpp"]),
     cpp("test_i8_decode_pf_cpu", flags=["-ffp-contract=off", "-pthread"]),
     cpp("test_i8_tiers_and_prefix", flags=PTHREAD),
     cpp("test_interleave_policy_cpu"),
