@@ -3,6 +3,7 @@
 
 #include "addons.hpp"
 #include "agent_launcher.hpp"
+#include "attn_temp_scale.hpp"
 #include "auto_profile.hpp"
 #include "dense_batch_scheduler.hpp"
 #include "drafter.hpp"
@@ -9055,6 +9056,7 @@ static void print_usage() {
         "           [--penalty-last-n N (default 64; 0 = entire response; applies to presence and frequency penalties)]\n"
         "           [--repetition-guard | --no-repetition-guard] [--repetition-guard-window N (>= 16)]\n"
         "           [--tool-loop-guard 0|3..16] [--solospec [--solospec-k 0..15]]\n"
+        "           [--attn-temp-scale 0.1..10.0 (QSA attention temperature; <1.0 flattens, >1.0 sharpens)]\n"
         "           [--pd-role none|prefill|decode] [--pd-bind <host:port>] [--pd-prefill-peer <host:port>] [--pd-min-tokens N] [--pd-key-env <ENV>]\n"
         "           [--max-generation-seconds S (0 = unlimited)]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
@@ -9682,6 +9684,7 @@ static int run_main(int argc, char** original_argv) {
     bool serve_mode = false;
     bool repl_mode = false;
     bool no_graph = false;
+    float attn_temp_scale = 1.0f;
     bool verify_w4a8 = false;
     bool dpas_m1 = false;
     bool force_spirv = false;
@@ -10015,6 +10018,10 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--top-p") { cli_top_p = parse_f32(a, next_val(a, i)); set_top_p = true; }
         else if (a == "--top-k") { cli_top_k = parse_int(a, next_val(a, i)); set_top_k = true; }
         else if (a == "--seed") seed = parse_u64(a, next_val(a, i));
+        else if (a == "--attn-temp-scale") {
+            attn_temp_scale = parse_f32(a, next_val(a, i));
+            xe2::AttnTempScale::validate(attn_temp_scale);
+        }
         else if (a == "--greedy") force_greedy = true;
         else if (a == "--print-tokens") print_token_ids = true;
         else if (a == "--no-graph") { no_graph = true; setenv("XE_NO_GRAPH", "1", 1); }
@@ -10055,6 +10062,13 @@ static int run_main(int argc, char** original_argv) {
             cli_sampling.*option->field = value;
         }
         else throw std::runtime_error("Unknown CLI flag: " + a);
+    }
+
+    // Env var fallback: XE_ATTN_TEMP_SCALE when --attn-temp-scale was not given on the CLI.
+    if (attn_temp_scale == 1.0f) {
+        if (const char* env = std::getenv("XE_ATTN_TEMP_SCALE"); env && *env) {
+            attn_temp_scale = xe2::AttnTempScale::parse(env).factor();
+        }
     }
 
     if (!eval_seq_in.empty() && !eval_prefill_in.empty()) {
@@ -12339,6 +12353,8 @@ static int run_main(int argc, char** original_argv) {
         req_decode_batch = std::clamp(req_decode_batch, 8, std::min(32, chunk));
         xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_quant,
                                     kv_unified, kv_pool_bytes, req_decode_batch);
+        tp_engine.cfg_.attn_temp_scale = attn_temp_scale;
+        for (auto& r : tp_engine.ranks_) r->cfg_.attn_temp_scale = attn_temp_scale;
         tp_engine.set_tp_prefill_int8(tp_prefill_int8);
         if (tp_prefill_int8) {
             std::fprintf(stderr, "[Qwen4-TP2] prefill collectives (AR + SP RS/AG): INT8 per-128-block + FP32 scale for M > %d rows "
@@ -12368,6 +12384,8 @@ static int run_main(int argc, char** original_argv) {
         const int req_decode_batch = std::clamp(std::max(8, max_concurrent), 8, std::min(32, chunk));
         xe2::Qwen4PPGroup pp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_quant,
                                     pp_split, moe_cache, kv_unified, kv_pool_bytes, req_decode_batch);
+        pp_engine.cfg_.attn_temp_scale = attn_temp_scale;
+        for (auto& r : pp_engine.ranks_) r->cfg_.attn_temp_scale = attn_temp_scale;
         return serve_qwen4_group(pp_engine, chunk, "PP", pp_size);
     }
 
@@ -12572,6 +12590,7 @@ static int run_main(int argc, char** original_argv) {
         req_decode_batch = std::clamp(req_decode_batch, 8, std::min(32, chunk));
         xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, 0, 1, nullptr, moe_cache, kv_layout,
                                 0, -1, kv_unified, kv_pool_bytes, req_decode_batch);
+        engine.cfg_.attn_temp_scale = attn_temp_scale;
         if (no_graph) engine.use_graph_replay_ = false;
         if (prefill_layer_slice > 0) {
             xe2::q4_check_prefill_layer_slice_supported(prefill_layer_slice, tp_size, pp_size, pp_auto, want_loop,

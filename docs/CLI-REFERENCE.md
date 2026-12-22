@@ -138,6 +138,7 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | `--repetition-guard-window <N>` | `64` | Tokens remembered for the repetition guard (`>= 16`). |
 | `--max-generation-seconds <S>` | `0` | Wall-clock cap from admission to the last token; `0` = unlimited. Generations past the cap end with `finish_reason: "timeout"` (`#167`). |
 | `--tool-loop-guard <0\|3..16>` | `0` (off) | Behavioral cross-turn and same-turn tool-call loop guard (`#167`, env `XE_TOOL_LOOP_GUARD`): refuses incoming chat histories with `>= N` consecutive identical canonical tool-call turns (`HTTP 400`) and stops repeated same-turn tool calls with `finish_reason: "tool_loop"`. |
+| `--attn-temp-scale <0.1..10.0>` | `1.0` | QSA attention temperature scaling: `< 1.0` flattens the attention distribution (reduces repetition loops), `> 1.0` sharpens it. Env `XE_ATTN_TEMP_SCALE`. |
 | `--print-tokens`, `--stop-on-eos` | off | Raw IDs; EOS stop (on in chat) |
 
 OpenAI-compatible Chat Completions, Completions, and Responses accept
