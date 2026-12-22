@@ -65,6 +65,7 @@ def py(name, kind="py", args=()):
 SUITES = [
     # Header-only or self-contained: g++ tests/<name>.cpp
     cpp("test_addons"),
+    cpp("test_attn_temp_scale_cpu"),
     cpp("test_auto_profile_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_bandwidth_drafting_cpu"),
     cpp("test_batched_spec_draft_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
