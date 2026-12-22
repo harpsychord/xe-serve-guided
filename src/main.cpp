@@ -9057,6 +9057,7 @@ static void print_usage() {
         "           [--penalty-last-n N (default 64; 0 = entire response; applies to presence and frequency penalties)]\n"
         "           [--repetition-guard | --no-repetition-guard] [--repetition-guard-window N (>= 16)]\n"
         "           [--tool-loop-guard 0|3..16] [--solospec [--solospec-k 0..15]]\n"
+        "           [--attn-temp-scale 0.1..10.0 (QSA attention temperature; <1.0 flattens, >1.0 sharpens)]\n"
         "           [--pd-role none|prefill|decode] [--pd-bind <host:port>] [--pd-prefill-peer <host:port>] [--pd-min-tokens N] [--pd-key-env <ENV>]\n"
         "           [--max-generation-seconds S (0 = unlimited)]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
