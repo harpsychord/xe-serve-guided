@@ -5,9 +5,10 @@
 // Attention temperature scaling for QSA sparse attention (Approach #2).
 //
 // Multiplies the QSA attention scale factor (1/sqrt(head_dim)) by a user-supplied
-// factor >= 1.0, flattening the softmax distribution to reduce repetition loops.
+// factor in [0.1, 10.0]. Values < 1.0 flatten the softmax distribution to reduce
+// repetition loops; values > 1.0 sharpen it.
 //
-// Opt-in: default factor is 1.0 (no change). Values < 1.0 or > 10.0 are rejected
+// Opt-in: default factor is 1.0 (no change). Values < 0.1 or > 10.0 are rejected
 // fail-closed. Env var: XE_ATTN_TEMP_SCALE. CLI: --attn-temp-scale <float>.
 //
 // Usage:
@@ -26,7 +27,7 @@ namespace xe2 {
 
 class AttnTempScale {
 public:
-    static constexpr float kMin = 1.0f;
+    static constexpr float kMin = 0.1f;
     static constexpr float kMax = 10.0f;
     static constexpr float kDefault = 1.0f;
 
