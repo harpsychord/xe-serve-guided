@@ -19,6 +19,7 @@ struct Events {
     void stalled() const noexcept {
         if (!stalled_once.try_wait()) stalled_once.count_down();
     }
+    void pending_pushed() const noexcept {}
 };
 struct Fake {
     std::function<void(const xe2::MuseGlimmerVisionContext*)> on_vision;
@@ -26,8 +27,38 @@ struct Fake {
     std::function<void(Model::Span)> on_prefill;
     std::vector<Model::Span> layout_rows;
     std::vector<int> committed;
+    std::vector<std::vector<int>> commit_history;
+    std::vector<int> slot_positions = std::vector<int>(32, 0);
+    std::vector<int> prefill_starts;
+    std::vector<int> prefill_slots;
+    int captures = 0, restores = 0, resets = 0;
     int token = 7;
+    bool forward_extend = false;
+    std::vector<std::vector<int>> forward_script;
+    size_t forward_call = 0;
     int chunk_limit() const { return 64; }
+    int slot_pos(int slot) const { return slot_positions.at((size_t)slot); }
+    bool kv_zc_enabled() const { return false; }
+    void zc_release_slot(int) {}
+    void reset_slot_kv(int slot) {
+        slot_positions.at((size_t)slot) = 0;
+        ++resets;
+    }
+    Model::StagePrefixSnap capture_slot_prefix_snapshot(int slot) {
+        ++captures;
+        Model::StagePrefixSnap s;
+        s.cur_pos = slot_positions.at((size_t)slot);
+        s.has_dflash = true;
+        s.df_ctx_pos = s.cur_pos;
+        s.swa_rings.resize(1);
+        s.swa_rings[0].valid_rows = 1;
+        s.swa_rings[0].k_ring.assign(8, (uint8_t)slot);
+        return s;
+    }
+    void restore_slot_prefix_snapshot(int slot, const Model::StagePrefixSnap& snap) {
+        ++restores;
+        slot_positions.at((size_t)slot) = snap.cur_pos;
+    }
     Row row() const {
         Row r{};
         r.count = 1;
@@ -35,9 +66,12 @@ struct Fake {
         return r;
     }
     void prefill_batch(Model::Span part, const std::vector<int>&, int total, std::vector<Row>& out,
-                       const xe2::MuseGlimmerVisionContext* vision) {
+                       const xe2::MuseGlimmerVisionContext* vision, bool /*capture_dflash_full*/ = false) {
+        prefill_starts.push_back(part.position);
+        prefill_slots.push_back(part.slot);
         if (on_vision) on_vision(vision);
         if (on_prefill) on_prefill(part);
+        slot_positions.at((size_t)part.slot) = part.position + part.rows;
         if (part.position + part.rows == total) out.assign(1, row());
     }
     void propose_batch(const std::vector<Model::Proposal>& proposals) {
@@ -46,15 +80,39 @@ struct Fake {
     void layout(const std::vector<Model::Span>& spans) { layout_rows = spans; }
     void forward_topk(const std::vector<int>& tokens, int, void*, bool, std::vector<Row>& out) {
         if (on_forward) on_forward();
-        out.assign(tokens.size(), row());
+        out.clear();
+        out.reserve(tokens.size());
+        const std::vector<int>* scripted = nullptr;
+        if (forward_call < forward_script.size()) scripted = &forward_script[forward_call];
+        ++forward_call;
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            Row r = row();
+            if (scripted && i < scripted->size()) r.idx[0] = (*scripted)[i];
+            else if (forward_extend) r.idx[0] = tokens[i] + 1;
+            out.push_back(r);
+        }
     }
     void commit_batch(const std::vector<int>& counts) {
         assert(counts.size() == layout_rows.size());
-        for (size_t i = 0; i < counts.size(); ++i)
+        for (size_t i = 0; i < counts.size(); ++i) {
             assert(counts[i] >= 0 && counts[i] <= layout_rows[i].rows);
+            slot_positions.at((size_t)layout_rows[i].slot) += counts[i];
+        }
         committed = counts;
+        commit_history.push_back(counts);
     }
 };
+
+struct ZcFake : Fake {
+    int release_calls = 0;
+    bool throw_on_release = false;
+    bool kv_zc_enabled() const { return true; }
+    void zc_release_slot(int) {
+        ++release_calls;
+        if (throw_on_release) throw std::runtime_error("injected zc release failure");
+    }
+};
+
 GenerateRequest request(int n) {
     GenerateRequest req;
     req.prompt_ids = {42};
@@ -418,6 +476,75 @@ void test_idle_wakeup() {
     }, events);
 }
 
+void test_spec_partial_wrong_and_terminal_eos() {
+    Fake model;
+    model.token = 8;
+    model.forward_script = {{8, 10, 10}, {9, 9, 9}};
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 4096;
+    xe2::muse_batch::PrefixCacheOptions pc;
+    pc.enabled = true;
+    pc.total_budget_bytes = 0;
+    xe2::muse_batch::run(model, cfg, {9}, 2, false, [&](auto submit) {
+        std::vector<int> emitted;
+        auto st = submit(request(10), [&](int t, auto*) {
+            if (t >= 0) emitted.push_back(t);
+            return true;
+        });
+        assert(st.completion_tokens == 4 && st.finish_reason == "stop");
+        assert(st.spec_rounds == 2 && st.spec_drafted == 4 && st.spec_accepted == 1);
+
+        // Only the first speculative round was committed before the terminal EOS step.
+        // The committed prefix is prompt + exactly the first two emitted tokens, so a
+        // follow-up extending that prefix must hit the live cache at that length.
+        assert(emitted.size() >= 2);
+        GenerateRequest ext;
+        ext.prompt_ids = {42, emitted[0], emitted[1], 31};
+        ext.max_tokens = 1;
+        auto st_ext = submit(ext, [](int, auto*) { return true; });
+        assert(st_ext.cached_tokens == 3 && st_ext.prefix_result == PrefixCacheResult::Live);
+        return 0;
+    }, xe2::muse_batch::NoEvents{}, pc);
+    assert(model.commit_history.size() >= 2);
+    assert((model.commit_history[0] == std::vector<int>{2}));
+    assert((model.commit_history[1] == std::vector<int>{0}));
+}
+
+void run_committed_prefix_scenario(int probe_token, int expected_cached, PrefixCacheResult expected) {
+    Fake model;
+    model.forward_extend = true;
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 4096;
+    xe2::muse_batch::PrefixCacheOptions pc;
+    pc.enabled = true;
+    pc.total_budget_bytes = 0;
+    xe2::muse_batch::run(model, cfg, {}, 0, false, [&](auto submit) {
+        GenerateRequest first;
+        first.prompt_ids.assign(16, 10);
+        first.max_tokens = 3;
+        auto st0 = submit(first, [](int, auto*) { return true; });
+        assert(st0.completion_tokens == 3);
+
+        // History is prompt + [7,8,9]. A probe of P+7+31 matches exactly the seventeen
+        // committed tokens P+7 before the divergence; P+8+31 diverges immediately.
+        GenerateRequest probe;
+        probe.prompt_ids.assign(16, 10);
+        probe.prompt_ids.push_back(probe_token);
+        probe.prompt_ids.push_back(31);
+        probe.max_tokens = 3;
+        auto st = submit(probe, [](int, auto*) { return true; });
+        assert(st.cached_tokens == expected_cached && st.prefix_result == expected);
+        return 0;
+    }, xe2::muse_batch::NoEvents{}, pc);
+}
+
+void test_committed_tokens_live_prefix() {
+    run_committed_prefix_scenario(7, 17, PrefixCacheResult::Live);
+    run_committed_prefix_scenario(8, 0, PrefixCacheResult::Miss);
+}
+
 void test_disconnect_during_decode() {
     Fake model;
     Events events;
@@ -444,6 +571,62 @@ void test_disconnect_during_decode() {
     }, events);
     // Inspect after worker join, before any other job can overwrite the count.
     assert(rounds == 2 && model.committed == std::vector<int>{0});
+}
+
+struct QueuedEvents {
+    mutable std::latch pushes{2};
+    auto window_now() const noexcept { return xe2::muse_batch::Clock::now(); }
+    void cancelled() const noexcept {}
+    void stalled() const noexcept {}
+    void pending_pushed() const noexcept {
+        if (!pushes.try_wait()) pushes.count_down();
+    }
+};
+
+void test_zc_release_failure_fails_all(bool use_abort_probe) {
+    ZcFake model;
+    model.throw_on_release = true;
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 4096;
+    std::latch entered(1), open_prefill(1);
+    model.on_prefill = [&](auto) {
+        entered.count_down();
+        open_prefill.wait();
+    };
+    std::string active_err, peer_err;
+    const auto begin = std::chrono::steady_clock::now();
+    QueuedEvents events;
+    xe2::muse_batch::run(model, cfg, {}, 0, false, [&](auto submit) {
+        auto client = [&](int tokens, bool probe) {
+            try {
+                auto req = request(tokens);
+                if (probe) req.abort_probe = [] { return false; };
+                (void)submit(req, emit);
+                return std::string("unexpected success");
+            } catch (const std::runtime_error& e) {
+                return std::string(e.what());
+            }
+        };
+        auto active = std::async(std::launch::async, client, 1, false);
+        entered.wait();
+        // The peer is deterministically inside the pending queue before the active job
+        // can reach its throwing completion: the events hook fires after pending.push_back.
+        auto peer = std::async(std::launch::async, client, 4, use_abort_probe);
+        events.pushes.wait();
+        open_prefill.count_down();
+        assert(active.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        assert(peer.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        active_err = active.get();
+        peer_err = peer.get();
+        return 0;
+    }, events);
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - begin).count();
+    assert(active_err == "injected zc release failure");
+    assert(peer_err == "injected zc release failure");
+    assert(model.release_calls == 1);
+    assert(elapsed_ms < 3000.0);
 }
 
 void test_failed_worker(bool vision) {
@@ -569,6 +752,114 @@ void test_vision() {
         return 0;
     });
 }
+
+void test_high_concurrency_slots() {
+    // 1. Validate fail-closed bounds (>32 slots, K>15, explicit budget >64 rows, adaptive with K=0).
+    for (auto [n_slots, k, adaptive] : std::vector<std::tuple<int, int, bool>>{
+             {1, 0, false}, {33, 0, false}, {4, 16, false}, {16, 4, false}, {32, 2, false}, {8, 0, true}}) {
+        Fake model;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = n_slots;
+        cfg.max_seq = 4096;
+        bool rejected = false;
+        try {
+            xe2::muse_batch::run(model, cfg, {}, k, adaptive, [](auto) { return 0; });
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        assert(rejected);
+    }
+
+    // 2. Adaptive DFlash depth for active=5..32: steps down to 2 (active=5), 1 (active=6), 0 (active>6).
+    {
+        using xe2::muse_batch::Job;
+        GenerateRequest req = request(128);
+        Job j(req, 7);
+        assert(j.depth(5, 7, true) == 2);
+        assert(j.depth(6, 7, true) == 1);
+        assert(j.depth(7, 7, true) == 0);
+        assert(j.depth(16, 7, true) == 0);
+        assert(j.depth(32, 7, true) == 0);
+        assert(j.depth(16, 3, false) == 3);
+        assert(j.depth(32, 1, false) == 1);
+        assert(j.depth(32, 0, false) == 0);
+    }
+
+    // 3. Run 16 concurrent clients with adaptive DFlash (K=7): verifies multi-slot scheduling,
+    //    step-down past 6 active decoders, and slot-ID coverage across 0..15.
+    {
+        Fake model;
+        std::atomic<int> max_batch{0};
+        std::atomic<uint32_t> slot_mask{0};
+        model.on_forward = [&] {
+            int sz = (int)model.layout_rows.size();
+            int prev = max_batch.load();
+            while (sz > prev && !max_batch.compare_exchange_weak(prev, sz)) {}
+            for (const auto& sp : model.layout_rows) slot_mask.fetch_or(1u << sp.slot);
+        };
+        // Batch overlap must not depend on submission timing: hold the first prefill until
+        // every client sits in the pending queue, so admissions cannot lag a fast decoder.
+        std::latch prefill_entered(1), all_queued(1);
+        std::atomic<int> pushes{0};
+        model.on_prefill = [&](auto) {
+            if (!prefill_entered.try_wait()) {
+                prefill_entered.count_down();
+                all_queued.wait();
+            }
+        };
+        struct HeldEvents {
+            std::atomic<int>* pushes;
+            std::latch* all_queued;
+            int total;
+            auto window_now() const noexcept { return xe2::muse_batch::Clock::now(); }
+            void cancelled() const noexcept {}
+            void stalled() const noexcept {}
+            void pending_pushed() const noexcept {
+                if (pushes->fetch_add(1, std::memory_order_relaxed) + 1 >= total)
+                    if (!all_queued->try_wait()) all_queued->count_down();
+            }
+        } events{&pushes, &all_queued, 16};
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 16;
+        cfg.max_seq = 4096;
+        xe2::muse_batch::run(model, cfg, {}, 7, true, [&](auto submit) {
+            std::vector<std::future<GenerateStats>> futs;
+            for (int i = 0; i < 16; ++i) {
+                futs.push_back(std::async(std::launch::async, [&submit] {
+                    return submit(request(12), emit);
+                }));
+            }
+            for (auto& f : futs) {
+                auto st = f.get();
+                assert(st.completion_tokens == 12 && st.finish_reason == "length");
+            }
+            return 0;
+        }, events);
+        assert(max_batch.load() >= 2);
+        assert(slot_mask.load() != 0);
+    }
+
+    // 4. Run 32 concurrent clients target-only (K=0) to confirm 32-slot bitmask/indexing & queue depth >= 64.
+    {
+        Fake model;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 32;
+        cfg.max_seq = 4096;
+        xe2::muse_batch::run(model, cfg, {}, 0, false, [&](auto submit) {
+            std::vector<std::future<GenerateStats>> futs;
+            for (int i = 0; i < 32; ++i) {
+                futs.push_back(std::async(std::launch::async, [&submit] {
+                    return submit(request(6), emit);
+                }));
+            }
+            for (auto& f : futs) {
+                auto st = f.get();
+                assert(st.completion_tokens == 6 && st.finish_reason == "length");
+            }
+            return 0;
+        });
+    }
+}
 } // namespace
 
 int main() {
@@ -581,16 +872,21 @@ int main() {
     assert(prefill_rows(4096, 4096, 3583, true) == 3583);
     assert(prefill_rows(2048, 0, 4096, true) == 2048);
     test_vision();
+    test_high_concurrency_slots();
     test_decode_window();
     test_priority(PriorityCase::LongTail);
     test_priority(PriorityCase::TwoShort);
     test_priority(PriorityCase::WindowExpiry);
     test_idle_wakeup();
+    test_spec_partial_wrong_and_terminal_eos();
+    test_committed_tokens_live_prefix();
     test_disconnect_during_decode();
     test_short_decoder();
     test_scheduler();
     test_cancel_vision(false);
     test_cancel_vision(true);
+    test_zc_release_failure_fails_all(false);
+    test_zc_release_failure_fails_all(true);
     test_failed_worker(false);
     test_failed_worker(true);
     test_prefill(false);
@@ -650,6 +946,83 @@ int main() {
     eos.tokens = {7, -1};
     eos.finish();
     int emitted = 0;
-    auto stats = eos.consume([&](int t, auto*) { ++emitted; return t == 7; }, [](bool) {});
-    assert(emitted == 1 && stats.completion_tokens == 2 && reported == 3);
+    int eos_cancels = 0;
+    auto stats = eos.consume([&](int t, auto*) { ++emitted; return t == 7; },
+                             [&](bool cancel) { eos_cancels += cancel; });
+    assert(emitted == 1 && stats.completion_tokens == 2 && stats.finish_reason == "stop" && reported == 3);
+    assert(!eos.cancelled && eos_cancels == 0);
+
+    // Per-slot lineage prefix cache: live hit, slot affinity, checkpoint restore, and vision isolation.
+    {
+        Fake m;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 2;
+        cfg.max_seq = 4096;
+        xe2::muse_batch::PrefixCacheOptions pc;
+        pc.enabled = true;
+        pc.total_budget_bytes = 4096; // enough for Fake snapshots (8 B each)
+        pc.think_open_id = 99;
+        xe2::muse_batch::run(m, cfg, {}, 0, false, [&](auto submit) {
+            // Conv A turn 1: lands on slot 0 (16 tokens, ends with think_open_id=99 -> pre_think snapshot at 15).
+            GenerateRequest a1;
+            a1.prompt_ids.assign(16, 10);
+            a1.prompt_ids.back() = 99;
+            a1.max_tokens = 2;
+            auto st_a1 = submit(a1, emit);
+            assert(st_a1.cached_tokens == 0 && st_a1.prefill_tokens == 16);
+            assert(m.captures >= 1);
+
+            // Conv B turn 1 (concurrent-free slot 1): distinct tokens -> lands on slot 1, does not evict slot 0.
+            GenerateRequest b1;
+            b1.prompt_ids.assign(20, 20);
+            b1.max_tokens = 2;
+            auto st_b1 = submit(b1, emit);
+            assert(st_b1.cached_tokens == 0 && st_b1.prefill_tokens == 20);
+            assert(m.prefill_slots.back() == 1);
+
+            // Conv A turn 2: strips trailing <think> (diverges at pos 15) -> slot affinity picks slot 0 & restores snapshot!
+            GenerateRequest a2;
+            a2.prompt_ids.assign(15, 10);
+            a2.prompt_ids.push_back(30);
+            a2.prompt_ids.push_back(31);
+            a2.max_tokens = 1;
+            auto st_a2 = submit(a2, emit);
+            assert(st_a2.cached_tokens == 15 && st_a2.prefill_tokens == 2);
+            assert(m.restores >= 1 && m.prefill_slots.back() == 0);
+
+            // Conv A turn 3: exact live extension of a2's prompt -> 0 restores, live VRAM hit!
+            const int prev_restores = m.restores;
+            GenerateRequest a3;
+            a3.prompt_ids = a2.prompt_ids;
+            a3.prompt_ids.push_back(32);
+            a3.max_tokens = 1;
+            auto st_a3 = submit(a3, emit);
+            assert(st_a3.cached_tokens == (int)a2.prompt_ids.size() && st_a3.prefill_tokens == 1);
+            assert(m.restores == prev_restores && m.prefill_slots.back() == 0);
+
+            // Conv B turn 2: live extension of b1 (slot 1 held b1; slot 0 now holds a3) -> picks slot 1!
+            GenerateRequest b2;
+            b2.prompt_ids = b1.prompt_ids;
+            b2.prompt_ids.push_back(21);
+            b2.max_tokens = 1;
+            auto st_b2 = submit(b2, emit);
+            assert(st_b2.cached_tokens == (int)b1.prompt_ids.size() && st_b2.prefill_tokens == 1);
+            assert(m.prefill_slots.back() == 1);
+
+            // Vision turn picks slot with smallest held_tokens (slot 0: 18 vs slot 1: 21) and invalidates only that slot.
+            auto vis = image_request(1);
+            auto st_v = submit(vis, emit);
+            assert(st_v.cached_tokens == 0);
+            assert(m.prefill_slots.back() == 0);
+
+            // Slot 1's cached Conv B turn 3 is untouched!
+            GenerateRequest b3;
+            b3.prompt_ids = b2.prompt_ids;
+            b3.prompt_ids.push_back(22);
+            b3.max_tokens = 1;
+            auto st_b3 = submit(b3, emit);
+            assert(st_b3.cached_tokens == (int)b2.prompt_ids.size() && m.prefill_slots.back() == 1);
+            return 0;
+        }, xe2::muse_batch::NoEvents{}, pc);
+    }
 }

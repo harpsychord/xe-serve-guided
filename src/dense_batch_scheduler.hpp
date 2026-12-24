@@ -2,11 +2,18 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
-// FIFO dense multi-slot scheduler shared by the Llama/Qwen dense and Inkling-2 engines.
+// FIFO dense multi-slot scheduler shared by the Llama/Qwen dense, Qwen3.5/3.8 hybrid, Inkling-2 and NemotronH engines.
 // A single worker thread owns all engine access. HTTP worker threads only queue requests and
 // drain per-job token queues, so request callbacks never run under scheduler or engine locks.
-
+//
+// Engine contract: num_slots_, max_seq_, cfg_.vocab_size, use_graph_replay_, prefill_slot(), decode_slots(n, slot_ids,
+// tok_ids, positions, out, logits) and read_topk_logits(n, K, ...) for the rows of the last decode step. Optional:
+// read_top64_and_mass_rows(n, temperatures, out) with read_last_logits_row(row, dst) let a row without top_k draw its
+// top-p nucleus from the GPU top-64 + softmax mass (Sampler::sample_nucleus_from_topk, the serial engines' path),
+// so its logits never cross to the host unless that draw asks for the full row.
+#include "dense_scheduler_prefix_glue.hpp"
 #include "http_server.hpp"
+#include "http_worker_pool.hpp"
 #include "llama_model.hpp"
 #include "xe_core/step_graph_cache.hpp"
 
@@ -34,95 +41,25 @@
 namespace xe2 {
 
 inline bool dense_batch_model(std::string_view type) noexcept {
-    return type == "llama" || type == "qwen3" || type == "inkling2_loop";
+    return type == "llama" || type == "qwen3" || type == "qwen3_5" || type == "qwen3_5_text" ||
+           type == "inkling2_loop" || type == "gemma4";
 }
 
-// Canonical multi-slot decode through the engine-owned recorded command lists. The cache is a
-// non-owning key/index layer: recording is deliberately done by the engine's ordinary decode_slots
-// call. That call has already produced this step's outputs, so a Recorded result must not be
-// replayed a second time. Returns false when the caller must use the ordinary noncanonical path.
-template <class Engine>
-bool dense_decode_slots_step_graph(Engine& engine, core::StepGraphCache<uint32_t>& cache, int n,
-                                   const int* slot_ids, const int* tok_ids, const int* positions,
-                                   int* out, bool full_logits) {
-    if (full_logits || n < 2 || !engine.use_graph_replay_) return false;
-    bool canonical = true;
-    int max_pos = 0;
-    for (int i = 0; i < n; ++i) {
-        canonical = canonical && slot_ids[i] == i;
-        if (positions[i] > max_pos) max_pos = positions[i];
-    }
-    if (!canonical) return false;
-
-    constexpr bool llama_shape = requires(Engine& e) {
-        e.graph_slots_;
-        e.h_graph_tok_;
-        e.h_graph_pos_;
-        e.h_graph_out_;
-    };
-    constexpr bool inkling_shape = requires(Engine& e) {
-        e.slot_graphs_;
-        e.h_slot_toks_;
-        e.h_slot_pos_;
-        e.h_slot_out_;
-    };
-    if constexpr (!llama_shape && !inkling_shape) {
-        return false;
-    } else {
-        int head_dim = 128;
-        if constexpr (requires { engine.cfg_.head_dim; }) head_dim = engine.cfg_.head_dim;
-        const uint32_t key = llama_shape
-            ? (uint32_t)((n << 4) | llama_split_bucket_for_pos_d(max_pos, head_dim))
-            : (uint32_t)n;
-        auto record = [&](uint32_t k) -> core::XeGraphHandle {
-            engine.decode_slots(n, slot_ids, tok_ids, positions, out, nullptr);
-            if constexpr (llama_shape) {
-                auto it = engine.graph_slots_.find((int)k);
-                return it == engine.graph_slots_.end() ? nullptr : it->second;
-            } else {
-                auto it = engine.slot_graphs_.find((int)k);
-                return it == engine.slot_graphs_.end() ? nullptr : it->second;
-            }
-        };
-        auto release = [](core::XeGraphHandle) {};
-        const auto result = cache.get_or_record(key, record, release);
-        // RecordFailed means the engine decode above already ran but did not publish a handle:
-        // its outputs are complete and must not be produced a second time.
-        if (result.status == core::XeGraphCacheStatus::Recorded ||
-            result.status == core::XeGraphCacheStatus::RecordFailed) return true;
-        if (result.status != core::XeGraphCacheStatus::Hit) return false;
-
-        int vocab = 0;
-        if constexpr (requires { engine.cfg_.unpadded_vocab_size; }) vocab = engine.cfg_.unpadded_vocab_size;
-        else vocab = engine.cfg_.vocab_size;
-        for (int i = 0; i < n; ++i) {
-            if (tok_ids[i] < 0 || tok_ids[i] >= vocab) throw std::invalid_argument("dense graph decode token out of range");
-            if (positions[i] < 0 || positions[i] >= engine.max_seq_) throw std::invalid_argument("dense graph decode position out of range");
-        }
-        if constexpr (requires(Engine& e) { e.imm_dirty_; e.l0_; }) {
-            if (engine.imm_dirty_) {
-                engine.l0_.sync();
-                engine.imm_dirty_ = false;
-            }
-        }
-        if constexpr (llama_shape) {
-            for (int i = 0; i < n; ++i) {
-                engine.h_graph_tok_[i] = tok_ids[i];
-                engine.h_graph_pos_[i] = positions[i];
-            }
-            engine.l0_.execute_recorded(result.graph);
-            for (int i = 0; i < n; ++i) out[i] = engine.h_graph_out_[i];
-        } else {
-            for (int i = 0; i < n; ++i) {
-                engine.h_slot_toks_[i] = tok_ids[i];
-                engine.h_slot_pos_[i] = positions[i];
-            }
-            engine.l0_.execute_recorded(result.graph);
-            for (int i = 0; i < n; ++i) out[i] = engine.h_slot_out_[i];
-        }
-        return true;
-    }
-}
+// Optional Tier-2 prefix store behind the scheduler: host snapshots of a slot's restoreable state,
+// so a conversation whose slot was reused can resume without re-prefilling (Inkling-2 today).
+// All calls run on the scheduler worker thread, which owns the engine; implementers only need
+// their own locking for diagnostic reads from other threads.
+struct DensePrefixTier2 {
+    virtual ~DensePrefixTier2() = default;
+    // Restore the longest cached strict prefix of `prompt` into a freshly reset slot.
+    // Returns the restored token count (0 = miss). Sets `restore_ms` when non-null.
+    virtual int restore(int slot, const std::vector<int32_t>& prompt, double* restore_ms = nullptr) = 0;
+    // Snapshot the slot's live state covering `n_tokens` (prompt + generated). Returns bytes stored, or -1 when skipped.
+    virtual int64_t capture(int slot, int n_tokens, const std::vector<int32_t>& tokens, double* capture_ms = nullptr) = 0;
+    // Diagnostics.
+    virtual size_t entries() const = 0;
+    virtual size_t bytes() const = 0;
+};
 
 template <class Engine>
 class DenseBatchScheduler {
@@ -187,13 +124,26 @@ class DenseBatchScheduler {
     std::vector<float> full_logits_;
     std::vector<float> topk_vals_;
     std::vector<int> topk_idxs_;
+    std::vector<char> nucleus_rows_;  // per decode row: sample from the GPU top-64 + mass (has_top64_ engines)
+    std::vector<float> top64_temps_;  // per decode row: its temperature for the softmax mass
+    std::vector<GpuTop64Mass> top64_mass_;
+    std::vector<float> nucleus_row_;  // one full logit row, only when a nucleus draw falls back to it
     size_t prefill_cursor_ = 0;
     uint64_t decode_ticks_ = 0;
     struct Prefix { std::vector<int32_t> tokens; uint64_t last_use = 0; };
     std::vector<Prefix> prefixes_;
+    DensePrefixTier2* tier2_ = nullptr;   // optional host-snapshot store (not owned)
+    // Skip Tier-2 snapshots of tiny contexts: re-prefilling them is cheaper than snapshot + restore.
+    static constexpr int kTier2MinTokens = 2048;
     size_t free_slots_ = 0;
     uint64_t tick_ = 0;
     uint64_t next_id_ = 0;
+
+    // The engine samples top-k-free nucleus rows from the GPU top-64 + softmax mass of the last decode step.
+    static constexpr bool has_top64_ =
+        requires(Engine& e, const float* t, GpuTop64Mass* g) { e.read_top64_and_mass_rows(0, t, g); } &&
+        requires(Engine& e, float* d) { e.read_last_logits_row(0, d); };
+
 
     static int engine_slots(Engine& e) {
         if constexpr (requires { e.num_slots_; }) return e.num_slots_;
@@ -242,6 +192,26 @@ class DenseBatchScheduler {
 
     // Worker-thread completion. No callback runs here.
     void finish_job(std::shared_ptr<Job> j, std::exception_ptr error = {}) {
+        if (!j || j->slot < 0 || (size_t)j->slot >= active_.size() || active_[(size_t)j->slot] != j) return;
+        if (!error && !j->cancelled.load(std::memory_order_relaxed)) {
+            try {
+                dense_scheduler_t2_capture(engine_, prefix_cache_enabled_, prefixes_[(size_t)j->slot].tokens, j->slot);
+                // Tier-2: snapshot long conversations as they finish so the next turn can skip re-prefill
+                // even after the slot is handed to a different conversation (worker thread owns the engine).
+                if (tier2_ != nullptr && prefix_cache_enabled_ &&
+                    j->pos >= kTier2MinTokens && j->pos <= engine_.max_seq_) {
+                    double capture_ms = 0.0;
+                    const int64_t stored = tier2_->capture(j->slot, j->pos, prefixes_[(size_t)j->slot].tokens, &capture_ms);
+                    if (stored > 0) j->stats.tier2_capture_ms = capture_ms;
+                }
+            } catch (const std::exception& e) {
+                // The worker thread must never finish a job twice or die because a caller-provided
+                // logger threw; report on stderr, which cannot throw back into the scheduler.
+                std::fprintf(stderr, "[dense-sched] tier2 capture failed: %s\n", e.what());
+            } catch (...) {
+                std::fprintf(stderr, "[dense-sched] tier2 capture failed\n");
+            }
+        }
         release_slot_locked(j, error != nullptr);
         const Clock::time_point now = Clock::now();
         if (j->stats.completion_tokens > 0) {
@@ -292,7 +262,7 @@ class DenseBatchScheduler {
             --free_slots_;
             queue_stats_->set_gauges(pending_.size(), free_slots_);
             const int slot = chosen.first;
-            const size_t matched = chosen.second;
+            size_t matched = chosen.second;
             j->slot = slot;
             j->admitted = true;
             j->start = Clock::now();
@@ -303,24 +273,58 @@ class DenseBatchScheduler {
             const auto setup_begin = Clock::now();
             std::exception_ptr admission_error;
             bool had_history = false;
+            size_t effective_match = matched;
+            bool t2_restored = false;
             try {
-                if constexpr (ring) engine_.reset_slot(slot);
+                // Ring-slot engines (Inkling-2's conv rings are not truncateable): reuse a slot
+                // only when the prompt strictly extends the slot's complete history. A partial
+                // match still has later-token state in its rings, so it must be wiped before reuse.
+                bool ring_live_hit = false;
+                if constexpr (ring) {
+                    if (prefix_cache_enabled_) ring_live_hit = matched != 0 && matched == prefixes_[(size_t)slot].tokens.size();
+                    if (!ring_live_hit) { engine_.reset_slot(slot); matched = 0; }
+                }
+                effective_match = matched;
                 if (prefix_cache_enabled_) {
+                    const auto t2 = dense_scheduler_t2_restore(engine_, true, j->req.prompt_ids, effective_match, slot);
+                    effective_match = t2.first;
+                    t2_restored = t2.second;
                     auto& hist = prefixes_[(size_t)slot].tokens;
                     had_history = !hist.empty();
-                    hist.resize(matched);
+                    if (t2_restored) {
+                        hist.assign(j->req.prompt_ids.begin(), j->req.prompt_ids.begin() + (ptrdiff_t)effective_match);
+                    } else {
+                        hist.resize(effective_match);
+                    }
                     hist.reserve(std::min((size_t)engine_.max_seq_, j->req.prompt_ids.size() + (size_t)j->req.max_tokens));
+                    if (effective_match == 0 && tier2_ != nullptr) {
+                        // Tier-2: bring an earlier conversation's snapshot back into this fresh slot.
+                        double restore_ms = 0.0;
+                        const int restored = tier2_->restore(slot, j->req.prompt_ids, &restore_ms);
+                        if (restored > 0) {
+                            effective_match = (size_t)restored;
+                            t2_restored = true;
+                            hist.assign(j->req.prompt_ids.begin(), j->req.prompt_ids.begin() + restored);
+                            j->stats.tier2_restore_ms = restore_ms;
+                        }
+                    }
                 }
             } catch (...) {
                 admission_error = std::current_exception();
             }
             queue_stats_->start_end(ms_since(setup_begin, Clock::now()) / 1000.0);
-            j->prefill_pos = j->stats.cached_tokens = (int)matched;
+            j->prefill_pos = j->stats.cached_tokens = (int)effective_match;
+            report_cache_read_tokens(j->req, (int)effective_match);
             if (prefix_cache_enabled_) {
-                j->stats.prefix_result = matched ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
-                if (!matched) {
+                j->stats.prefix_result = effective_match
+                    ? (t2_restored ? PrefixCacheResult::Snapshot : PrefixCacheResult::Live)
+                    : PrefixCacheResult::Miss;
+                if (!effective_match) {
                     j->stats.cache_miss_pos = 0;
                     j->stats.cache_miss_reason = had_history ? "token_mismatch" : "empty";
+                } else if (t2_restored) {
+                    j->stats.cache_miss_pos = -1;
+                    j->stats.cache_miss_reason.clear();
                 }
             } else {
                 j->stats.prefix_result = PrefixCacheResult::Disabled;
@@ -416,7 +420,7 @@ class DenseBatchScheduler {
             }
             j->prefill_pos = begin + m;
             j->stats.prefill_tokens += m;
-            if (j->cancelled.load(std::memory_order_relaxed)) {
+            if (j->cancelled.load(std::memory_order_relaxed) || xe2::serve_stop_requested()) {
                 finish_job(j);
                 return true;
             }
@@ -465,14 +469,21 @@ class DenseBatchScheduler {
         bool need_full = false;
         bool any_sampled = false;
         bool all_gpu_topk = true;
+        bool any_nucleus = false;
         constexpr bool has_topk = requires(Engine& e) { e.read_topk_logits(0, 0, (float*)nullptr, (int*)nullptr); };
         bool topk_rows_ok = true;
         if constexpr (has_topk && requires { engine_.max_logits_rows_; }) topk_rows_ok = n <= engine_.max_logits_rows_;
-        for (auto& j : decode_jobs_) {
+        for (int r = 0; r < n; ++r) {
+            const auto& j = decode_jobs_[(size_t)r];
             const bool cpu = j->req.sampling.needs_cpu_selection() || j->req.structured != nullptr;
             any_sampled = any_sampled || cpu;
             const bool gpu_row = has_topk && topk_rows_ok && !j->req.structured && j->req.sampling.uses_gpu_topk();
-            if (cpu && !gpu_row) need_full = true;
+            // A top-k-free top-p row (the NemotronH model card) draws from the GPU top-64 + mass of its logits.
+            const bool nucleus_row = has_top64_ && cpu && !gpu_row && !j->req.structured &&
+                                     Sampler::nucleus_from_topk_ok(j->req.sampling);
+            if constexpr (has_top64_) nucleus_rows_[(size_t)r] = nucleus_row ? 1 : 0;
+            any_nucleus = any_nucleus || nucleus_row;
+            if (cpu && !gpu_row && !nucleus_row) need_full = true;
             if (j->req.structured) all_gpu_topk = false;
             if (j->req.sampling.temperature > 0.0f && !j->req.sampling.uses_gpu_topk()) all_gpu_topk = false;
         }
@@ -485,8 +496,33 @@ class DenseBatchScheduler {
                 logits = full_logits_.data();
             }
             bool executed = false;
-            if (!need_full) executed = dense_decode_slots_step_graph(engine_, graphs_, n, dec_slots_.data(), dec_toks_.data(),
-                                                                   dec_pos_.data(), dec_out_.data(), false);
+            if (!need_full) {
+                if constexpr (dense_has_planned_v<Engine>) {
+                    int planned_mode = 0;
+                    float planned_temp = 0.0f;
+                    if (use_gpu_topk || any_nucleus) {
+                        if (any_nucleus) {
+                            bool same = true;
+                            bool first = true;
+                            float t0 = 0.0f;
+                            for (int r = 0; r < n; ++r) {
+                                if (!nucleus_rows_[(size_t)r]) continue;
+                                const float t = decode_jobs_[(size_t)r]->req.sampling.temperature;
+                                if (first) { t0 = t; first = false; }
+                                else if (t != t0) same = false;
+                            }
+                            if (same && t0 > 0.0f) { planned_mode = 2; planned_temp = t0; }
+                            else planned_mode = 1;
+                        } else {
+                            planned_mode = 1;
+                        }
+                    }
+                    executed = engine_.decode_slots_planned(n, dec_slots_.data(), dec_toks_.data(),
+                                                            dec_pos_.data(), dec_out_.data(), planned_mode, planned_temp);
+                }
+                if (!executed) executed = dense_decode_slots_step_graph(engine_, graphs_, n, dec_slots_.data(), dec_toks_.data(),
+                                                                       dec_pos_.data(), dec_out_.data(), false);
+            }
             if (!executed) {
                 engine_.decode_slots(n, dec_slots_.data(), dec_toks_.data(), dec_pos_.data(), dec_out_.data(), logits);
             }
@@ -496,6 +532,16 @@ class DenseBatchScheduler {
                     if (topk_vals_.size() < (size_t)n * 64) topk_vals_.resize((size_t)n * 64);
                     if (topk_idxs_.size() < (size_t)n * 64) topk_idxs_.resize((size_t)n * 64);
                     engine_.read_topk_logits(n, 64, topk_vals_.data(), topk_idxs_.data());
+                }
+            }
+            if constexpr (has_top64_) {
+                if (any_nucleus) {  // top-64 serves both nucleus and top-k rows; mass is only for nucleus rows
+                    for (int r = 0; r < n; ++r) {
+                        top64_temps_[(size_t)r] = nucleus_rows_[(size_t)r]
+                            ? decode_jobs_[(size_t)r]->req.sampling.temperature
+                            : 0.0f;
+                    }
+                    engine_.read_top64_and_mass_rows(n, top64_temps_.data(), top64_mass_.data());
                 }
             }
 
@@ -509,6 +555,11 @@ class DenseBatchScheduler {
                 try {
                     if (prefix_cache_enabled_) prefixes_[(size_t)j->slot].tokens.push_back((int32_t)dec_toks_[(size_t)r]);
                     int pick;
+                    // Greedy token, or the CPU's choice on the row's full logits that decode_slots copied.
+                    auto from_full_row = [&] {
+                        float* row = need_full ? full_logits_.data() + (size_t)r * (size_t)vocab_ : nullptr;
+                        return select_token(j, row, dec_out_[(size_t)r]);
+                    };
                     if constexpr (has_topk) {
                         if (use_gpu_topk && j->req.sampling.uses_gpu_topk() && !j->req.structured) {
                             bool forced = false;
@@ -518,13 +569,35 @@ class DenseBatchScheduler {
                                                                    j->req.sampling);
                             }, forced);
                             if (forced && j->req.structured) j->req.structured->accept(pick);
+                        } else if constexpr (has_top64_) {
+                            if (any_nucleus && !need_full && !j->req.structured && j->req.sampling.uses_gpu_topk()) {
+                                // A top-k row sharing a batch with nucleus rows reuses the top-64 already read back.
+                                bool forced = false;
+                                pick = j->req.thinking_budget.step([&] {
+                                    return j->sampler.sample_from_topk(top64_mass_[(size_t)r].val,
+                                                                       top64_mass_[(size_t)r].idx, 64,
+                                                                       j->req.sampling);
+                                }, forced);
+                                if (forced && j->req.structured) j->req.structured->accept(pick);
+                            } else if (nucleus_rows_[(size_t)r]) {
+                                // The serial engines' top-p path: one draw from the GPU top-64 + mass when that is
+                                // proven equal to the full-row draw, else the full row of these logits.
+                                bool forced = false;
+                                pick = j->req.thinking_budget.step([&] {
+                                    int tok = 0;
+                                    if (j->sampler.sample_nucleus_from_topk(top64_mass_[(size_t)r], vocab_, j->req.sampling, tok)) return tok;
+                                    engine_.read_last_logits_row(r, nucleus_row_.data());
+                                    return j->sampler.sample_one(nucleus_row_.data(), vocab_, j->req.sampling);
+                                }, forced);
+                                if (forced && j->req.structured) j->req.structured->accept(pick);
+                            } else {
+                                pick = from_full_row();
+                            }
                         } else {
-                            float* row = need_full ? full_logits_.data() + (size_t)r * (size_t)vocab_ : nullptr;
-                            pick = select_token(j, row, dec_out_[(size_t)r]);
+                            pick = from_full_row();
                         }
                     } else {
-                        float* row = need_full ? full_logits_.data() + (size_t)r * (size_t)vocab_ : nullptr;
-                        pick = select_token(j, row, dec_out_[(size_t)r]);
+                        pick = from_full_row();
                     }
                     j->token = pick;
                     ++j->pos;
@@ -539,6 +612,10 @@ class DenseBatchScheduler {
             const std::exception_ptr shared = std::current_exception();
             for (auto& j : decode_jobs_) finish_job(j, shared);
         }
+        // Drop this step's job references now: a finished job held here until the next step kept its request (and
+        // the HTTP metrics handle in its on_start closure) alive, so xe_serve_num_requests_running stayed above 0.
+        decode_finish_.clear();
+        decode_jobs_.clear();
         return true;
     }
 
@@ -577,7 +654,7 @@ class DenseBatchScheduler {
 
         std::lock_guard<std::mutex> lk(mu_);
         while (!pending_.empty()) {
-            finish_job(pending_.front(), std::make_exception_ptr(std::runtime_error("dense scheduler stopped")));
+            mark_done_locked_job(pending_.front(), std::make_exception_ptr(std::runtime_error("dense scheduler stopped")));
             pending_.pop_front();
         }
         for (auto& j : active_) {
@@ -613,14 +690,16 @@ class DenseBatchScheduler {
 public:
     DenseBatchScheduler(Engine& engine, int chunk, const std::set<int>& eos, int interval = 1,
                         bool enable_prefix_cache = false, bool log_requests = false,
-                        std::function<void(const std::string&)> log_sink = {})
+                        std::function<void(const std::string&)> log_sink = {},
+                        DensePrefixTier2* tier2 = nullptr)
         : engine_(engine), chunk_(chunk), vocab_(engine_vocab(engine)), interval_(std::max(1, interval)), eos_(eos),
-          prefix_cache_enabled_(enable_prefix_cache), log_requests_(log_requests), log_sink_(std::move(log_sink)) {
+          prefix_cache_enabled_(enable_prefix_cache), log_requests_(log_requests), log_sink_(std::move(log_sink)),
+          tier2_(tier2) {
         if (chunk_ <= 0) throw std::invalid_argument("dense scheduler prefill chunk must be positive");
         if (vocab_ <= 0) throw std::invalid_argument("dense scheduler engine vocab must be positive");
-        if constexpr (ring) {
-            if (prefix_cache_enabled_) throw std::invalid_argument("dense scheduler prefix cache cannot reuse ring slots");
-        }
+        // Ring-slot engines (e.g. Inkling-2) support Live/Tier-2 prefixes: a slot's window state stays
+        // intact for its exact history since the last reset, and admit_pending only skips the reset
+        // when the matched history guarantees that.
         const int nslots = engine_slots(engine);
         if (nslots <= 0) throw std::invalid_argument("dense scheduler engine slot count must be positive");
         free_slots_ = (size_t)nslots;
@@ -633,6 +712,12 @@ public:
         dec_out_.reserve(active_.size());
         decode_jobs_.reserve(active_.size());
         decode_finish_.reserve(active_.size());
+        if constexpr (has_top64_) {
+            nucleus_rows_.resize(active_.size());
+            top64_temps_.resize(active_.size());
+            top64_mass_.resize(active_.size());
+            nucleus_row_.resize((size_t)vocab_);
+        }
         worker_ = std::thread([this] { worker_loop(); });
     }
 
@@ -718,9 +803,14 @@ public:
             bool have_token = false, done = false, empty = false, probe = false;
             {
                 std::unique_lock<std::mutex> lk(j->mu);
-                (void)j->cv.wait_for(lk, std::chrono::milliseconds(50), [&] {
+                auto ready = [&] {
                     return !j->tokens.empty() || j->done || j->probe_due.load(std::memory_order_acquire);
-                });
+                };
+                if (req.abort_probe) {
+                    (void)j->cv.wait_for(lk, std::chrono::milliseconds(50), ready);
+                } else {
+                    j->cv.wait(lk, ready);
+                }
                 if (!j->tokens.empty()) {
                     t = std::move(j->tokens.front());
                     j->tokens.pop_front();

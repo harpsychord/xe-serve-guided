@@ -4,6 +4,7 @@
 #pragma once
 #include "l0_runtime.hpp"
 #include "exl3_dense_dec_sk.hpp"
+#include "exl3_dense_prefill.hpp"
 #include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
 #include "sampler.hpp"
@@ -137,6 +138,30 @@ struct Inkling2Visit {
     void* mlp_ring = nullptr;
 };
 
+// Host-side prefix snapshot of one slot's full state at a token count (Tier-2 prefix cache).
+// Local visits store only the sliding window rows [w0, n_tokens) (restore scatters them back by
+// pos % kv_cap); global visits store rows [0, n_tokens); every visit adds its four short-conv rings.
+struct Ink2VisitPrefixBlob {
+    bool is_local = true;
+    int rows = 0;          // rows captured of this visit's cache ([0, n) global, window local)
+    std::vector<uint8_t> k, v;
+};
+struct Ink2VisitRingBlob {
+    std::vector<uint8_t> k_ring, v_ring, attn_ring, mlp_ring;
+};
+struct Ink2SlotPrefix {
+    int n_tokens = 0;
+    std::vector<Ink2VisitPrefixBlob> visits;
+    std::vector<Ink2VisitRingBlob> rings;
+    size_t bytes() const {
+        size_t b = 0;
+        for (const auto& v : visits) b += v.k.size() + v.v.size();
+        for (const auto& r : rings)
+            b += r.k_ring.size() + r.v_ring.size() + r.attn_ring.size() + r.mlp_ring.size();
+        return b;
+    }
+};
+
 class Inkling2Engine {
 public:
     L0Runtime& l0_;
@@ -252,6 +277,13 @@ public:
     ze_kernel_handle_t k_exl3_in_f16_ = nullptr;
     ze_kernel_handle_t k_exl3_in_i8_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_gu_f16_ = nullptr;
+    // Qwen4 grouped EXL3 MoE prefill (prefill chunks M > 16 only; exact-FP16 raw1024 + i8u8 gate/up)
+    ze_kernel_handle_t k_exl3_moe_in_gu_pos_f16_ = nullptr;   // sorted FP16 gate/up prep + per-row sums
+    ze_kernel_handle_t k_exl3_moe_in_gu_pos_i8_ = nullptr;    // sorted per-row-INT8 gate/up prep
+    std::array<ze_kernel_handle_t, kExl3NumMoeBitrates> k_exl3_moe_pre_raw_t128_{};  // 128Mx128N gate/up (any N%128)
+    std::array<ze_kernel_handle_t, kExl3NumMoeBitrates> k_exl3_moe_pre_raw_t256_{};  // 128Mx256N down (N%256==0)
+    std::array<ze_kernel_handle_t, 6> k_exl3_moe_pre_i8u8_t128_{};                   // 128Mx128N i8xu8 gate/up (bits2<=10)
+    ze_kernel_handle_t k_exl3_swiglu_sorted_asum_ = nullptr;  // sorted softcap SwiGLU -> FP16 + per-row sum
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_dense_dec_{};
     Exl3DecSk exl3_sk_;   // Split-K dense decode for narrow-N projections (src/exl3_dense_dec_sk.hpp)
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_lmhead_dec_{};
@@ -259,6 +291,11 @@ public:
     std::array<ze_kernel_handle_t, kExl3NumMoeBitrates> k_exl3_moe_pre32_f16_{};
     std::array<ze_kernel_handle_t, kExl3NumI8Bitrates>  k_exl3_dense_pre_i8_{};
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_dense_pre_f16_{};
+    // L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl, M >= exl3_dp_min_rows)
+    Exl3DpKernels exl3_dp_;
+    Exl3DpScratch exl3_dp_scratch_{};
+    bool exl3_dp_enabled_ = false;
+    bool exl3_dp_int8_ = false;
 
     // Model weights
     void* w_embed_ = nullptr;
@@ -277,7 +314,8 @@ public:
     // Scratch buffers
     void* tok_ids_dev_ = nullptr;
     void* pos_dev_ = nullptr;
-    void* slot_pos_dev_ = nullptr;       // I32 [16] per-slot positions for decode_slots
+    void* slot_pos_dev_ = nullptr;       // I32 [32] per-slot positions for decode_slots
+    void* slot_ids_dev_ = nullptr;       // I32 [32] per-row slot ids for the batched slot kernels
     void* out_tok_dev_ = nullptr;
     void* dummy_dev_ = nullptr;
 
@@ -346,18 +384,23 @@ public:
     void* exl3_moe_gate_ = nullptr;      // BF16 [max_m * 8, 1152]
     void* exl3_moe_up_ = nullptr;        // BF16 [max_m * 8, 1152]
     void* exl3_moe_ad_ = nullptr;        // FP16 [max_m * 8, 1152]
-    void* exl3_logits_pad_ = nullptr;    // F32  [16, unembed_exl3_.N] when padded
+    void* exl3_moe_ad_asum_ = nullptr;   // F32  [max_m * 8] raw down_proj per-row affine-cancel sums
+    void* exl3_moe_ag_i8_ = nullptr;     // I8   [max_m * 8, 2304] i8u8 gate activations (sorted)
+    void* exl3_moe_au_i8_ = nullptr;     // I8   [max_m * 8, 2304] i8u8 up activations (sorted)
+    void* exl3_moe_gu_scales_ = nullptr; // F32  [4, max_m * 8] sx_g/sx_u/asum_g/asum_u
+    void* exl3_logits_pad_ = nullptr;    // F32  [32, unembed_exl3_.N] when padded
 
-    int* h_slot_toks_ = nullptr;         // pinned host [16]
-    int* h_slot_pos_ = nullptr;          // pinned host [16]
-    int* h_slot_out_ = nullptr;          // pinned host [16]
+    int* h_slot_toks_ = nullptr;         // pinned host [32]
+    int* h_slot_pos_ = nullptr;          // pinned host [32]
+    int* h_slot_ids_ = nullptr;          // pinned host [32] batched-row slot ids
+    int* h_slot_out_ = nullptr;          // pinned host [32]
     void* moe_xmx_sorted_ = nullptr;     // I32  [max_m * 8] original route per sorted row
     void* moe_xmx_tiles_ = nullptr;      // I32x4 [max_m * 8 / 32 + 128] (expert, row0, count, 0)
     void* moe_xmx_ntiles_ = nullptr;     // I32  [1]
     void* moe_xmx_xg_ = nullptr;         // BF16 [max_m * 8, 2304] gathered MoE inputs (sorted order)
     void* moe_xmx_act_ = nullptr;        // BF16 [max_m * 8, 1152] SwiGLU output (sorted order)
-    float* h_topk_val_ = nullptr;        // pinned host [16 * 64]
-    int*   h_topk_idx_ = nullptr;        // pinned host [16 * 64]
+    float* h_topk_val_ = nullptr;        // pinned host [32 * 64]
+    int*   h_topk_idx_ = nullptr;        // pinned host [32 * 64]
     float* h_mass_ = nullptr;            // pinned host [16 * 2]
     float* h_logits_pinned_ = nullptr;   // pinned host [unpadded_vocab_size] for single-sync full-logits graph replay
 
@@ -371,6 +414,9 @@ public:
     bool  m1_mass_ready_ = false;
     float m1_mass_ready_temp_ = 0.0f;
     bool  m1_topk_consumed_ = false;
+    // Contiguous per-visit KV/ring slabs across all slots: batched slot kernels index
+    // slab base + slot_id * stride, and per-slot views point into the same slabs.
+    std::vector<void*> slab_k_, slab_v_, slab_kring_, slab_vring_, slab_attnring_, slab_mlpring_;
 
     Inkling2Engine(L0Runtime& l0,
                    const std::string& kernel_dir,
@@ -400,6 +446,11 @@ public:
         l0_.sync();
     }
 
+    // Tier-2 prefix cache support: capture a slot's restoreable state at n_tokens, or restore one
+    // into a slot (reset + h2d). The caller owns the snapshot storage; capture syncs once at the end.
+    void capture_slot_prefix(int slot, int n_tokens, Ink2SlotPrefix& out);
+    void restore_slot_prefix(int slot, const Ink2SlotPrefix& snap);
+
 private:
     void load_config(const std::string& model_dir);
     void load_kernels(const std::string& kernel_dir);
@@ -409,10 +460,12 @@ private:
     void pre_record_m1_graph();
     ze_command_list_handle_t get_or_record_m1_mass_graph(bool capture_taps, float temperature);
     void launch_exl3_linear(const Ink2Exl3Linear& lin, void* x, void* out, int M, int out_stride = 0);
-    void launch_exl3_moe(const Inkling2LayerWeights& lw, int M);
+    void launch_exl3_moe(const Inkling2LayerWeights& lw, int M, bool prefill = true);
     void encode_forward(int M, bool compute_all_logits, bool capture_taps, int slot = 0,
                         int out_mode = 0, float mass_temp = 0.0f);
-    void encode_slots_forward(int C, const int* slot_ids);
+    // Batched C-slot forward: slot assignment is data (slot_ids_dev_), so any slot set —
+    // canonical or not — replays the same recorded command list per C.
+    void encode_slots_forward(int C);
     void invalidate_m1_sample_cache() noexcept {
         if (m1_topk_ready_ && !m1_topk_consumed_) m1_sample_hint_ = 0;
         m1_topk_ready_ = false;

@@ -153,7 +153,7 @@ void test_geometry() {
             assert(!a.ks && !a.vs && lay.scale_bytes == 0);
     }
     assert(xe2::dense_batch_model("llama") && xe2::dense_batch_model("qwen3") &&
-           xe2::dense_batch_model("inkling2_loop"));
+           xe2::dense_batch_model("inkling2_loop") && xe2::dense_batch_model("gemma4"));
     assert(!xe2::dense_batch_model("qwen3_hybrid") && !xe2::dense_batch_model("qwen4"));
     struct FakeRing : FakeDense {
         void reset_slot(int) {}
@@ -161,11 +161,11 @@ void test_geometry() {
     FakeRing ring;
     bool refused = false;
     try {
-        xe2::DenseBatchScheduler bad(ring, 4, {99}, 1, true);
+        xe2::DenseBatchScheduler ring_with_live_prefix(ring, 4, {99}, 1, true);
     } catch (const std::invalid_argument&) {
         refused = true;
     }
-    assert(refused);
+    assert(!refused);
 }
 
 void test_prefix_and_logs() {

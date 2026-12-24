@@ -5,6 +5,7 @@
 #include "env_flag.hpp"
 #include "kernel_spill_gate.hpp"
 #include "host_profile.hpp"
+#include "prefill_abort_gate.hpp"
 #include "ts_mbu.hpp"
 #include <level_zero/ze_api.h>
 #include <array>
@@ -66,7 +67,8 @@ public:
     std::string device_name_;
     uint32_t device_id_ = 0;
     uint32_t ip_version_ = 0;
-    std::string arch_tag_; // "bmg_g21" (B50/B60/B580), "bmg_g31" (B65/B70), or "" (SPIR-V JIT)
+    std::string arch_tag_; // "bmg_g21" (B50/B60/B580), "bmg_g31" (B65/B70), "lnl_m" (LNL), "ptl" (PTL), or "" (SPIR-V JIT)
+    bool is_integrated_ = false;
     bool force_spirv_ = false;
     // Optional owner-provided result, initially false. Must outlive this runtime.
     bool* teardown_confirmed_ = nullptr;
@@ -95,7 +97,8 @@ public:
         const int uncaught_;
     };
     mutable bool spirv_notified_ = false;
-    uint64_t total_vram_bytes_ = 0;
+    uint64_t total_vram_bytes_ = 0; // On UMA iGPUs, includes vram_reserve_bytes() so downstream subtraction avoids double-reserving OS headroom
+    uint64_t kmd_usable_vram_bytes_ = 0;
     bool vram_capped_ = false;
     uint64_t max_alloc_bytes_ = 0;
     std::atomic<uint64_t> alloc_device_bytes_{0};
@@ -346,7 +349,7 @@ public:
     void* alloc_host_cached(size_t bytes, size_t align = 64);
     void* alloc_host_wc(size_t bytes, size_t align = 64);
     void free_host(void* ptr);
-    void free_device(void* ptr, size_t bytes);   // returns a device allocation (and its bytes in alloc_device_bytes_) made by alloc_device*
+    void free_device(void* ptr, size_t bytes = 0); // returns a device allocation (and its bytes in alloc_device_bytes_) made by alloc_device*
     void* alloc_imported_host(size_t bytes);
     void  free_imported_host(void* ptr, size_t bytes = 0);
 
@@ -373,6 +376,8 @@ public:
     ze_event_handle_t copy_event(uint32_t i) const { return copy_events_.at(i); }
     void event_host_reset(ze_event_handle_t ev);
     void event_host_sync(ze_event_handle_t ev);   // blocks the host until `ev` is signalled (it must already be queued to signal)
+    // Low-latency bounded spin-poll using zeEventQueryStatus (checking the clock every 32 pauses) before yielding and blocking.
+    void event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us);
     void copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
                   uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
     void h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null);
@@ -385,6 +390,7 @@ public:
                   uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
     void bcs2_wait(ze_event_handle_t ev);
     bool create_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1);
+    void destroy_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1) noexcept;
     void bcs_wait(ze_event_handle_t ev);
     void ccs_wait(ze_event_handle_t ev);
     void ccs_barrier_signal(ze_event_handle_t ev);
@@ -421,9 +427,13 @@ public:
     // XE_L0_SPIN_SYNC=0 disables it (default on): sync()/sync_queue()/event_host_sync()/sync_bcs() poll with a zero
     // timeout (bounded pause spin, then yield) before they block.
     bool spin_sync_ = true;
+    uint32_t spin_us_ = 200;
+    uint32_t yield_limit_us_ = 2000;
     bool arg_cache_enabled_ = !env_flag_on("XE_L0_NO_ARG_CACHE");
     uint64_t arg_cache_hits_ = 0;
     uint64_t arg_cache_misses_ = 0;
+    void clear_dispatch_cache() noexcept { kernel_dispatch_cache_.clear(); }
+    size_t dispatch_cache_size() const noexcept { return kernel_dispatch_cache_.size(); }
     std::optional<HostScope> record_phase_; // XE_SERVE_HOST_PROFILE "record", open from begin_record* to the end
     // Drops a recording that failed: later appends go to the immediate list again.
     void abort_record() noexcept { active_cl_ = cmdlist_; record_phase_.reset(); }
@@ -513,10 +523,13 @@ private:
     void validate_kernel_dispatch(ze_kernel_handle_t k) const;
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);
     void* alloc_host_impl(size_t bytes, size_t align, uint32_t flags);
+    template <class Poll, class Wait> ze_result_t host_wait(Poll&& poll, Wait&& wait); // poll() / wait(timeout_ns)
     template <class Wait> ze_result_t host_wait(Wait&& wait); // wait(timeout_ns) -> ze_result_t
     void drain_before_imm_append() {
         if (deferred_seq_ > synced_seq_ && active_cl_ == cmdlist_) sync_queue();
     }
 };
+
+using L0PrefillAbortGate = PrefillAbortGate<L0Runtime, ze_event_pool_handle_t, ze_event_handle_t>;
 
 } // namespace xe2

@@ -3,16 +3,128 @@
 
 #include <algorithm>
 #include "l0_runtime.hpp"
+#include "platform_compat.hpp"
+#include "l0_module_path.hpp"
 #include "env_num.hpp"
 #include "host_pin_budget.hpp"
 #include "vram_reserve.hpp"
 #include "spin_wait.hpp"
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 
 namespace xe2 {
+
+// Ensure Intel NEO/IGC persistent on-disk compiler cache is enabled (without overriding explicit user
+// env vars) so 2nd-boot portable SPIR-V JIT on LNL/PTL iGPUs and --force-spirv runs is fast.
+static void ensure_neo_shader_cache_env() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const char* persist_env = std::getenv("NEO_CACHE_PERSISTENT");
+        if (persist_env != nullptr && persist_env[0] == '0' && persist_env[1] == '\0') {
+            return;
+        }
+        if (persist_env == nullptr) {
+            ::setenv("NEO_CACHE_PERSISTENT", "1", 0);
+        }
+        if (std::getenv("NEO_CACHE_DIR") == nullptr) {
+            const char* xdg = std::getenv("XDG_CACHE_HOME");
+            const char* home = std::getenv("HOME");
+#if defined(_WIN32)
+            if (!home || !home[0]) home = std::getenv("USERPROFILE");
+#endif
+            std::filesystem::path dir;
+            if (xdg != nullptr && xdg[0] != '\0' && std::filesystem::path(xdg).is_absolute()) {
+                dir = std::filesystem::path(xdg) / "neo_compiler_cache";
+            } else if (home != nullptr && home[0] != '\0' && std::filesystem::path(home).is_absolute()) {
+                dir = std::filesystem::path(home) / ".cache" / "neo_compiler_cache";
+            }
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(dir, ec);
+                if (!ec) {
+                    ::setenv("NEO_CACHE_DIR", dir.string().c_str(), 0);
+                } else if (std::getenv("XE_SERVE_L0_DEBUG") != nullptr) {
+                    std::fprintf(stderr, "[L0] debug: cannot create NEO shader cache dir %s: %s\n",
+                                 dir.string().c_str(), ec.message().c_str());
+                }
+            }
+        }
+    });
+}
+
+static uint64_t query_device_vram_bytes(ze_device_handle_t dev, uint64_t* out_kmd_usable = nullptr,
+                                        uint32_t* out_mem_cnt = nullptr) {
+    if (out_kmd_usable) *out_kmd_usable = 0;
+    if (out_mem_cnt) *out_mem_cnt = 0;
+    uint32_t mc = 0;
+    ze_result_t zr = zeDeviceGetMemoryProperties(dev, &mc, nullptr);
+    if (zr != ZE_RESULT_SUCCESS || mc == 0) {
+        if (zr != ZE_RESULT_SUCCESS) {
+            std::fprintf(stderr, "[L0] Warning: zeDeviceGetMemoryProperties(count) failed (code 0x%x)\n",
+                         static_cast<unsigned>(zr));
+        }
+        return 0;
+    }
+    std::vector<ze_device_memory_properties_t> mp(mc);
+#ifdef ZE_STRUCTURE_TYPE_DEVICE_MEMORY_EXT_PROPERTIES
+    std::vector<ze_device_memory_ext_properties_t> ext(mc);
+    for (uint32_t i = 0; i < mc; ++i) {
+        mp[i] = {};
+        mp[i].stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
+        ext[i] = {};
+        ext[i].stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_EXT_PROPERTIES;
+        mp[i].pNext = &ext[i];
+    }
+#else
+    for (uint32_t i = 0; i < mc; ++i) {
+        mp[i] = {};
+        mp[i].stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
+    }
+#endif
+    zr = zeDeviceGetMemoryProperties(dev, &mc, mp.data());
+    if (zr != ZE_RESULT_SUCCESS) {
+        std::fprintf(stderr, "[L0] Warning: zeDeviceGetMemoryProperties failed (code 0x%x)\n",
+                     static_cast<unsigned>(zr));
+        return 0;
+    }
+    uint64_t total = 0;
+    uint64_t kmd_usable = 0;
+    for (uint32_t i = 0; i < mc; ++i) {
+        total += mp[i].totalSize;
+#ifdef ZE_STRUCTURE_TYPE_DEVICE_MEMORY_EXT_PROPERTIES
+        kmd_usable += ext[i].physicalSize;
+#endif
+    }
+    if (out_kmd_usable) *out_kmd_usable = kmd_usable;
+    if (out_mem_cnt) *out_mem_cnt = mc;
+    return total;
+}
+
+static std::string classify_intel_gpu_arch(uint32_t ip_major, uint32_t ip_minor, uint32_t device_id) {
+    if ((ip_major == 20 && ip_minor == 1) || (device_id & 0xFFF0u) == 0xE200u || (device_id & 0xFFF0u) == 0xE210u) {
+        return "bmg_g21"; // Intel Arc Pro B50 / B60 / Arc B580 / B570
+    }
+    if ((ip_major == 20 && ip_minor == 2) || (device_id & 0xFFF0u) == 0xE220u) {
+        return "bmg_g31"; // Intel Arc Pro B65 / B70
+    }
+    if ((ip_major == 20 && ip_minor == 4) || (device_id & 0xFFE0u) == 0x64A0u) {
+        return "lnl_m"; // Intel Lunar Lake Xe2-LPG iGPU (Arc 130V / 140V)
+    }
+    if (ip_major == 30 || (device_id & 0xFFC0u) == 0xB080u) {
+        return "ptl"; // Intel Panther Lake Xe3-LPG iGPU (Arc B390)
+    }
+    if (ip_major == 12 && (ip_minor == 55 || ip_minor == 56 || ip_minor == 57)) {
+        return "acm_g10"; // DG2 / Xe1: A770, A770M, A750, A580 (DG2 fork target)
+    }
+    return {};
+}
+
+static bool is_supported_xe_igpu_arch(const std::string& arch) {
+    return arch == "lnl_m" || arch == "ptl";
+}
 
 void L0Runtime::list_devices() {
     ze_result_t zr = zeInit(ZE_INIT_FLAG_GPU_ONLY);
@@ -44,22 +156,34 @@ void L0Runtime::list_devices() {
             if (props.type != ZE_DEVICE_TYPE_GPU) continue;
             uint32_t ip_major = (ip_ext.ipVersion >> 22) & 0x3FFu;
             uint32_t ip_minor = (ip_ext.ipVersion >> 14) & 0xFFu;
-            const char* arch = "spirv-jit";
-            if ((ip_major == 20 && ip_minor == 1) || (props.deviceId & 0xFFF0u) == 0xE200u || (props.deviceId & 0xFFF0u) == 0xE210u) arch = "bmg_g21";
-            else if ((ip_major == 20 && ip_minor == 2) || (props.deviceId & 0xFFF0u) == 0xE220u) arch = "bmg_g31";
-            uint64_t vram = 0;
-            uint32_t mc = 0;
-            zeDeviceGetMemoryProperties(dev, &mc, nullptr);
-            if (mc > 0) {
-                std::vector<ze_device_memory_properties_t> mp(mc);
-                for (auto& m : mp) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
-                zeDeviceGetMemoryProperties(dev, &mc, mp.data());
-                vram = mp[0].totalSize;
+            const std::string arch_str = classify_intel_gpu_arch(ip_major, ip_minor, props.deviceId);
+            const char* arch = arch_str.empty() ? "spirv-jit" : arch_str.c_str();
+            const bool integrated = (props.flags & ZE_DEVICE_PROPERTY_FLAG_INTEGRATED) != 0;
+            uint64_t kmd_usable = 0;
+            uint64_t vram = query_device_vram_bytes(dev, &kmd_usable);
+            if (integrated) {
+                const uint64_t avail = mem_available_bytes();
+                std::printf("  [%d] %s | pci=0x%04x | ip=%u.%u.%u | arch=%s | UMA=%.2f GiB (host MemAvailable=%.2f GiB)\n",
+                            idx++, props.name, props.deviceId,
+                            ip_major, ip_minor, ip_ext.ipVersion & 0x3FFFu,
+                            arch, vram / 1073741824.0, avail / 1073741824.0);
+            } else if (kmd_usable > vram) {
+                std::printf("  [%d] %s | pci=0x%04x | ip=%u.%u.%u | arch=%s | VRAM=%.2f GiB (KMD usable=%.2f GiB)\n",
+                            idx++, props.name, props.deviceId,
+                            ip_major, ip_minor, ip_ext.ipVersion & 0x3FFFu,
+                            arch, vram / 1073741824.0, kmd_usable / 1073741824.0);
+            } else {
+                std::printf("  [%d] %s | pci=0x%04x | ip=%u.%u.%u | arch=%s | VRAM=%.2f GiB\n",
+                            idx++, props.name, props.deviceId,
+                            ip_major, ip_minor, ip_ext.ipVersion & 0x3FFFu,
+                            arch, vram / 1073741824.0);
             }
-            std::printf("  [%d] %s | pci=0x%04x | ip=%u.%u.%u | arch=%s | VRAM=%.2f GiB\n",
-                        idx++, props.name, props.deviceId,
-                        ip_major, ip_minor, ip_ext.ipVersion & 0x3FFFu,
-                        arch, vram / 1073741824.0);
+            if (!integrated && is_legacy_95pct_neo_runtime(vram, kmd_usable, props.deviceId)) {
+                const uint64_t rec = estimated_98pct_recovery_bytes(vram, kmd_usable);
+                std::printf("      Hint: Level Zero reports ~95%% of VRAM (Intel compute-runtime < 26.44). "
+                            "Upgrade intel-compute-runtime >= 26.44.40734.8 to recover ~%.2f GiB.\n",
+                            rec / 1073741824.0);
+            }
         }
     }
     if (idx == 0) {
@@ -89,18 +213,9 @@ std::vector<L0Runtime::GpuDeviceInfo> L0Runtime::probe_devices() {
             if (props.type != ZE_DEVICE_TYPE_GPU) continue;
             uint32_t ip_major = (ip_ext.ipVersion >> 22) & 0x3FFu;
             uint32_t ip_minor = (ip_ext.ipVersion >> 14) & 0xFFu;
-            std::string arch = "spirv-jit";
-            if ((ip_major == 20 && ip_minor == 1) || (props.deviceId & 0xFFF0u) == 0xE200u || (props.deviceId & 0xFFF0u) == 0xE210u) arch = "bmg_g21";
-            else if ((ip_major == 20 && ip_minor == 2) || (props.deviceId & 0xFFF0u) == 0xE220u) arch = "bmg_g31";
-            uint64_t vram = 0;
-            uint32_t mc = 0;
-            if (zeDeviceGetMemoryProperties(dev, &mc, nullptr) == ZE_RESULT_SUCCESS && mc > 0) {
-                std::vector<ze_device_memory_properties_t> mp(mc);
-                for (auto& m : mp) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
-                if (zeDeviceGetMemoryProperties(dev, &mc, mp.data()) == ZE_RESULT_SUCCESS) {
-                    vram = mp[0].totalSize;
-                }
-            }
+            std::string arch = classify_intel_gpu_arch(ip_major, ip_minor, props.deviceId);
+            if (arch.empty()) arch = "spirv-jit";
+            uint64_t vram = query_device_vram_bytes(dev);
             out.push_back(GpuDeviceInfo{props.name, vram, props.deviceId, arch});
         }
     }
@@ -116,6 +231,7 @@ bool L0Runtime::can_access_peer(const L0Runtime& a, const L0Runtime& b) {
 
 L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     allow_kernel_spills_ = kernel_spill_override_enabled(std::getenv("XE_ALLOW_KERNEL_SPILLS"));
+    ensure_neo_shader_cache_env();
     ze_result_t zr = zeInit(ZE_INIT_FLAG_GPU_ONLY);
     if (zr != ZE_RESULT_SUCCESS) {
         throw std::runtime_error(
@@ -198,25 +314,38 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     ip_version_ = ip_ext.ipVersion;
     uint32_t ip_major = (ip_version_ >> 22) & 0x3FFu;
     uint32_t ip_minor = (ip_version_ >> 14) & 0xFFu;
-    if (ip_major == 20 && ip_minor == 1) {
-        arch_tag_ = "bmg_g21"; // Intel Arc Pro B50 / B60 / Arc B580 / B570
-    } else if (ip_major == 20 && ip_minor == 2) {
-        arch_tag_ = "bmg_g31"; // Intel Arc Pro B65 / B70
-    } else if ((device_id_ & 0xFFF0u) == 0xE200u || (device_id_ & 0xFFF0u) == 0xE210u) {
-        arch_tag_ = "bmg_g21";
-    } else if ((device_id_ & 0xFFF0u) == 0xE220u) {
-        arch_tag_ = "bmg_g31";
-    } else {
-        arch_tag_.clear(); // Unknown Intel Xe stepping -> portable SPIR-V JIT fallback
+    arch_tag_ = classify_intel_gpu_arch(ip_major, ip_minor, device_id_);
+
+    // Allow Xe2/Xe3 integrated GPUs (Lunar Lake lnl_m, Panther Lake ptl) via portable
+    // SPIR-V JIT while still refusing legacy non-Xe2 iGPUs (e.g. Alder Lake Iris Xe
+    // sitting at index 0 next to a discrete Arc card).
+    is_integrated_ = (props.flags & ZE_DEVICE_PROPERTY_FLAG_INTEGRATED) != 0;
+    if (is_integrated_ && !is_supported_xe_igpu_arch(arch_tag_)) {
+        throw std::runtime_error(
+            "device " + std::to_string(device_idx) + " (" + std::string(props.name) +
+            ") is an unsupported integrated GPU; xe-serve supports discrete Intel Arc cards "
+            "and Lunar Lake / Panther Lake Xe2/Xe3 iGPUs "
+            "(use --list-devices and pass --device <index>)");
     }
 
-    uint32_t mem_cnt = 0;
-    zeDeviceGetMemoryProperties(device_, &mem_cnt, nullptr);
-    if (mem_cnt > 0) {
-        std::vector<ze_device_memory_properties_t> mp(mem_cnt);
-        for (auto& m : mp) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
-        zeDeviceGetMemoryProperties(device_, &mem_cnt, mp.data());
-        total_vram_bytes_ = mp[0].totalSize;
+    total_vram_bytes_ = query_device_vram_bytes(device_, &kmd_usable_vram_bytes_);
+    uint64_t uma_mem_avail = 0;
+    if (is_integrated_) {
+        set_vram_reserve_uma(true);
+        (void)HostPinBudget::process().apply_uma_default();
+        uma_mem_avail = mem_available_bytes();
+        const uint64_t reserve = vram_reserve_bytes();
+        const uint64_t l0_reported = total_vram_bytes_;
+        const uint64_t uma_cap = uma_safe_total_vram_bytes(l0_reported, uma_mem_avail, reserve, kUmaOsHeadroomBytes);
+        if (uma_mem_avail > 0 && (l0_reported == 0 || uma_cap < l0_reported)) {
+            const uint64_t allocatable = vram_allocatable_bytes(uma_cap, reserve);
+            std::printf("[L0] Device %d: UMA integrated GPU -> capping allocatable memory to %.2f GiB "
+                        "(cap=%.2f GiB, reserve=%.2f GiB, L0 reported %.2f GiB, host MemAvailable %.2f GiB, OS headroom %.2f GiB)\n",
+                        device_idx, allocatable / 1073741824.0, uma_cap / 1073741824.0,
+                        reserve / 1073741824.0, l0_reported / 1073741824.0,
+                        uma_mem_avail / 1073741824.0, kUmaOsHeadroomBytes / 1073741824.0);
+            total_vram_bytes_ = uma_cap;
+        }
     }
     // Strict cap parsing: a set-but-empty or unparsable XE_VRAM_CAP_GIB stops startup instead of silently
     // leaving VRAM uncapped (the old atof() turned "", "abc" and "nan" into 0.0 and "8x" into 8.0, and
@@ -238,6 +367,38 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
                 (ip_version_ >> 22) & 0x3FFu, (ip_version_ >> 14) & 0xFFu, ip_version_ & 0x3FFFu,
                 arch_tag_.empty() ? "spirv-jit" : arch_tag_.c_str(),
                 total_vram_bytes_ / 1073741824.0);
+    if (!vram_capped_ && total_vram_bytes_ > 0) {
+        const uint64_t reserve = vram_reserve_bytes();
+        const uint64_t allocatable = vram_allocatable_bytes(total_vram_bytes_, reserve);
+        if (is_integrated_ && uma_mem_avail > 0) {
+            std::printf("[L0] Device %d: UMA accounting: cap=%.2f GiB, host MemAvailable=%.2f GiB, "
+                        "maxAlloc=%.2f GiB, xe-serve reserve=%.2f GiB -> %.2f GiB allocatable\n",
+                        device_idx,
+                        total_vram_bytes_ / 1073741824.0,
+                        uma_mem_avail / 1073741824.0,
+                        max_alloc_bytes_ / 1073741824.0,
+                        reserve / 1073741824.0,
+                        allocatable / 1073741824.0);
+        } else if (kmd_usable_vram_bytes_ > total_vram_bytes_) {
+            const double pct = 100.0 * static_cast<double>(total_vram_bytes_) /
+                               static_cast<double>(kmd_usable_vram_bytes_);
+            std::printf("[L0] Device %d: VRAM accounting: KMD usable=%.2f GiB, L0 reported=%.2f GiB (%.1f%%), "
+                        "maxAlloc=%.2f GiB, xe-serve reserve=%.2f GiB -> %.2f GiB allocatable\n",
+                        device_idx,
+                        kmd_usable_vram_bytes_ / 1073741824.0,
+                        total_vram_bytes_ / 1073741824.0,
+                        pct,
+                        max_alloc_bytes_ / 1073741824.0,
+                        reserve / 1073741824.0,
+                        allocatable / 1073741824.0);
+        }
+        if (!is_integrated_ && is_legacy_95pct_neo_runtime(total_vram_bytes_, kmd_usable_vram_bytes_, device_id_)) {
+            const uint64_t rec = estimated_98pct_recovery_bytes(total_vram_bytes_, kmd_usable_vram_bytes_);
+            std::printf("[L0] Device %d: Hint: Level Zero reports ~95%% of VRAM (Intel compute-runtime < 26.44). "
+                        "Upgrade intel-compute-runtime >= 26.44.40734.8 to recover ~%.2f GiB.\n",
+                        device_idx, rec / 1073741824.0);
+        }
+    }
     std::printf("[L0] Device %d: uncompressed policy=%s, compression-hints extension=%s\n", device_idx,
                 uncompressed_policy_ == UncompressedPolicy::Peer ? "peer" :
                 (uncompressed_policy_ == UncompressedPolicy::All ? "all" : "none"),
@@ -294,6 +455,8 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
         }
     }
     if (const char* e = std::getenv("XE_L0_SPIN_SYNC")) spin_sync_ = !(e[0] == '0' && e[1] == '\0');
+    spin_us_ = parse_wait_us_env("XE_L0_SPIN_US", std::getenv("XE_L0_SPIN_US"), 200u, 20000u);
+    yield_limit_us_ = parse_wait_us_env("XE_L0_YIELD_LIMIT_US", std::getenv("XE_L0_YIELD_LIMIT_US"), 2000u, 50000u);
 }
 
 bool L0Runtime::try_drain_for_teardown() noexcept {
@@ -400,7 +563,7 @@ L0Runtime::~L0Runtime() {
             }
         }
         if (released) {
-            std::free(ip.first);
+            xe_aligned_free(ip.first);
             HostPinBudget::process().release(ip.second);
         }
     }
@@ -415,7 +578,38 @@ L0Runtime::~L0Runtime() {
     if (teardown_confirmed_) *teardown_confirmed_ = ok;
 }
 
+namespace {
+
+// Level Zero returns an anonymous enum; print it as hex plus the build log so a
+// failed zeModuleCreate is diagnosable instead of just "failed with empty log".
+std::string module_build_log_text(ze_module_build_log_handle_t log) {
+    if (!log) return "<no build log handle>";
+    size_t lsz = 0;
+    if (zeModuleBuildLogGetString(log, &lsz, nullptr) != ZE_RESULT_SUCCESS || lsz == 0) {
+        return "<empty build log>";
+    }
+    std::string s(lsz, '\0');
+    if (zeModuleBuildLogGetString(log, &lsz, s.data()) != ZE_RESULT_SUCCESS) {
+        return "<build log unreadable>";
+    }
+    s.resize(std::char_traits<char>::length(s.c_str()));
+    return s;
+}
+
+std::string describe_module_failure(const char* what, const std::string& path,
+                                    ze_result_t r, ze_module_build_log_handle_t log) {
+    char hex[16];
+    std::snprintf(hex, sizeof(hex), "0x%08x", (unsigned)r);
+    std::string msg = what + (" failed for " + path) + " (ze_result_t=" + hex + "): ";
+    msg += module_build_log_text(log);
+    return msg;
+}
+
+}  // namespace
+
 ze_module_handle_t L0Runtime::load_zebin(const std::string& path) {
+    const bool prof = (std::getenv("XE_LOAD_PROFILE") != nullptr && std::getenv("XE_LOAD_PROFILE")[0] == '1');
+    const auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) throw std::runtime_error("Cannot open zebin: " + path);
     size_t sz = (size_t)ifs.tellg();
@@ -429,19 +623,20 @@ ze_module_handle_t L0Runtime::load_zebin(const std::string& path) {
     mdesc.pInputModule = bin.data();
     ze_module_handle_t mod = nullptr;
     ze_module_build_log_handle_t log = nullptr;
+    const auto t1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     ze_result_t r = zeModuleCreate(context_, device_, &mdesc, &mod, &log);
+    const auto t2 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (prof) {
+        const auto sl = path.rfind('/');
+        const char* base = (sl == std::string::npos) ? path.c_str() : path.c_str() + sl + 1;
+        std::fprintf(stderr, "[load-prof] zeModuleCreate %s sz=%.2fMiB read=%.1fms create=%.1fms\n",
+                     base, sz / 1048576.0,
+                     std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                     std::chrono::duration<double, std::milli>(t2 - t1).count());
+    }
     if (r != ZE_RESULT_SUCCESS) {
-        std::string msg = "zeModuleCreate failed for " + path;
-        if (log) {
-            size_t lsz = 0;
-            zeModuleBuildLogGetString(log, &lsz, nullptr);
-            if (lsz > 0) {
-                std::string s(lsz, '\0');
-                zeModuleBuildLogGetString(log, &lsz, s.data());
-                msg += ": " + s;
-            }
-            zeModuleBuildLogDestroy(log);
-        }
+        std::string msg = describe_module_failure("zeModuleCreate(native)", path, r, log);
+        if (log) zeModuleBuildLogDestroy(log);
         throw std::runtime_error(msg);
     }
     if (log) zeModuleBuildLogDestroy(log);
@@ -458,27 +653,32 @@ ze_module_handle_t L0Runtime::load_spirv(const std::string& path, const std::str
     std::vector<uint8_t> spv(sz);
     ifs.read(reinterpret_cast<char*>(spv.data()), (std::streamsize)sz);
 
+    // Level Zero zeModuleCreate(IL_SPIRV) uses -ze-opt-large-register-file for 256-GRF mode,
+    // whereas ocloc OpenCL C callers pass -cl-intel-256-GRF-per-thread. Translate it so
+    // SPIR-V JIT modules on Xe2/Xe3 GPUs (e.g. LNL/PTL) compile with 256 GRF and 0 spills.
+    std::string effective_flags = build_flags;
+    {
+        const std::string ocl_256 = "-cl-intel-256-GRF-per-thread";
+        const std::string ze_256 = "-ze-opt-large-register-file";
+        size_t pos = effective_flags.find(ocl_256);
+        while (pos != std::string::npos) {
+            effective_flags.replace(pos, ocl_256.size(), ze_256);
+            pos = effective_flags.find(ocl_256, pos + ze_256.size());
+        }
+    }
+
     ze_module_desc_t mdesc{};
     mdesc.stype = ZE_STRUCTURE_TYPE_MODULE_DESC;
     mdesc.format = ZE_MODULE_FORMAT_IL_SPIRV;
     mdesc.inputSize = spv.size();
     mdesc.pInputModule = spv.data();
-    mdesc.pBuildFlags = build_flags.empty() ? nullptr : build_flags.c_str();
+    mdesc.pBuildFlags = effective_flags.empty() ? nullptr : effective_flags.c_str();
     ze_module_handle_t mod = nullptr;
     ze_module_build_log_handle_t log = nullptr;
     ze_result_t r = zeModuleCreate(context_, device_, &mdesc, &mod, &log);
     if (r != ZE_RESULT_SUCCESS) {
-        std::string msg = "zeModuleCreate(SPIR-V) failed for " + path;
-        if (log) {
-            size_t lsz = 0;
-            zeModuleBuildLogGetString(log, &lsz, nullptr);
-            if (lsz > 0) {
-                std::string ls(lsz, '\0');
-                zeModuleBuildLogGetString(log, &lsz, ls.data());
-                msg += ": " + ls;
-            }
-            zeModuleBuildLogDestroy(log);
-        }
+        std::string msg = describe_module_failure("zeModuleCreate(SPIR-V)", path, r, log);
+        if (log) zeModuleBuildLogDestroy(log);
         throw std::runtime_error(msg);
     }
     if (log) zeModuleBuildLogDestroy(log);
@@ -488,28 +688,50 @@ ze_module_handle_t L0Runtime::load_spirv(const std::string& path, const std::str
 
 ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const std::string& stem,
                                           const std::string& jit_build_flags) {
+    const bool l0_debug = std::getenv("XE_SERVE_L0_DEBUG") != nullptr;
     if (!force_spirv_ && !arch_tag_.empty()) {
         std::string aot = kernel_dir + "/" + stem + "_" + arch_tag_ + ".bin";
         std::ifstream test(aot, std::ios::binary);
         if (test.good()) {
             try {
-                return load_zebin(aot);
+                ze_module_handle_t mod = load_zebin(aot);
+                if (l0_debug) std::fprintf(stderr, "[L0] loaded native module %s\n", aot.c_str());
+                return mod;
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[L0] AOT load failed for %s (%s); falling back to SPIR-V JIT\n",
                              aot.c_str(), e.what());
             }
+        } else if (l0_debug) {
+            std::fprintf(stderr, "[L0] no native module %s\n", aot.c_str());
         }
     }
-    std::string spv = kernel_dir + "/" + stem + ".spv";
+    // DG2/Xe1 is the only arch-specific SPIR-V consumer. Battlemage uses the
+    // validated portable SPIR-V rather than a stale arch-specific artifact.
+    std::string spv = l0_select_spv_path(kernel_dir, stem, arch_tag_);
     {
         std::ifstream test(spv, std::ios::binary);
         if (test.good()) {
             if (!spirv_notified_) {
-                std::printf("[L0] Notice: using portable SPIR-V JIT (%s); first compile takes a few seconds.\n",
-                            force_spirv_ ? "--force-spirv requested" : "no prebuilt AOT for this GPU arch");
+                const char* persist_env = std::getenv("NEO_CACHE_PERSISTENT");
+                const bool cache_on = !(persist_env != nullptr && persist_env[0] == '0' && persist_env[1] == '\0');
+                const char* cache_dir = std::getenv("NEO_CACHE_DIR");
+                if (cache_on) {
+                    std::printf("[L0] Notice: using portable SPIR-V JIT (%s); first compile takes a few seconds "
+                                "(persistent NEO cache enabled%s%s).\n",
+                                force_spirv_ ? "--force-spirv requested" : "no prebuilt AOT for this GPU arch",
+                                (cache_dir && cache_dir[0] != '\0') ? ": " : "",
+                                (cache_dir && cache_dir[0] != '\0') ? cache_dir : "");
+                } else {
+                    std::printf("[L0] Notice: using portable SPIR-V JIT (%s); first compile takes a few seconds "
+                                "(persistent NEO cache disabled).\n",
+                                force_spirv_ ? "--force-spirv requested" : "no prebuilt AOT for this GPU arch");
+                }
                 spirv_notified_ = true;
             }
-            return load_spirv(spv, jit_build_flags);
+            const std::string spv_flags = l0_resolve_spirv_build_flags(stem, jit_build_flags);
+            ze_module_handle_t mod = load_spirv(spv, spv_flags);
+            if (l0_debug) std::fprintf(stderr, "[L0] loaded SPIR-V module %s\n", spv.c_str());
+            return mod;
         }
     }
     throw std::runtime_error("No compatible AOT (.bin) or SPIR-V (.spv) kernel module found for " + stem + " in " + kernel_dir);
@@ -601,7 +823,9 @@ ze_kernel_handle_t L0Runtime::get_kernel(ze_module_handle_t mod, const std::stri
     ze_kernel_handle_t k = nullptr;
     ze_result_t r = zeKernelCreate(mod, &kdesc, &k);
     if (r != ZE_RESULT_SUCCESS) {
-        throw std::runtime_error("zeKernelCreate failed for " + name);
+        char hex[16];
+        std::snprintf(hex, sizeof(hex), "0x%08x", (unsigned)r);
+        throw std::runtime_error("zeKernelCreate failed for " + name + " (ze_result_t=" + hex + ")");
     }
     register_kernel_props(k, name, false);
     kernels_[key] = k;
@@ -700,8 +924,12 @@ void L0Runtime::free_device(void* ptr, size_t bytes) {
 void* L0Runtime::alloc_host_impl(size_t bytes, size_t align, uint32_t flags) {
     if (bytes == 0) bytes = 64;
     if (!HostPinBudget::process().try_acquire(bytes, pin_current_available(bytes))) {
+        const uint64_t hr = HostPinBudget::process().headroom_bytes();
+        char hr_buf[64];
+        std::snprintf(hr_buf, sizeof(hr_buf), "%.0f MiB (%.2f GiB)", hr / 1048576.0, hr / 1073741824.0);
         throw std::runtime_error("pinned host allocation of " + std::to_string(bytes) +
-                                 " bytes refused: host memory budget requires 4 GiB of MemAvailable headroom");
+                                 " bytes refused: host memory budget requires " + std::string(hr_buf) +
+                                 " of MemAvailable headroom (override with XE_HOST_PIN_HEADROOM_MB=<MiB>)");
     }
     HostPinReservation pin(bytes);
     ze_host_mem_alloc_desc_t hdesc{}; hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
@@ -773,11 +1001,11 @@ void* L0Runtime::alloc_imported_host(size_t bytes) {
     for (size_t off = 0; off < alloc_bytes; off += 4096) p[off] = 0;
     const ze_result_t r = zex_import_ext_ptr_(driver_, ptr, alloc_bytes);
     if (r != ZE_RESULT_SUCCESS) {
-        std::free(ptr);
+        xe_aligned_free(ptr);
         return nullptr;
     }
     try { imported_host_allocs_.push_back({ptr, alloc_bytes}); } catch (...) {
-        if (zex_release_ext_ptr_(driver_, ptr) == ZE_RESULT_SUCCESS) std::free(ptr);
+        if (zex_release_ext_ptr_(driver_, ptr) == ZE_RESULT_SUCCESS) xe_aligned_free(ptr);
         throw;
     }
     pin.disarm();
@@ -797,7 +1025,7 @@ void L0Runtime::free_imported_host(void* ptr, size_t bytes) {
     ze_check(zex_release_ext_ptr_(driver_, ptr), "zexDriverReleaseImportedPointer");
     kernel_dispatch_cache_.clear(); // prevent stale pointer-bit reuse across imported-host release
     imported_host_allocs_.erase(it);
-    std::free(ptr);
+    xe_aligned_free(ptr);
     HostPinBudget::process().release(alloc_bytes);
 }
 
@@ -924,7 +1152,23 @@ void L0Runtime::event_host_reset(ze_event_handle_t ev) {
 
 void L0Runtime::event_host_sync(ze_event_handle_t ev) {
     const HostScope prof(HostPhase::Sync);
-    ze_check(host_wait([ev](uint64_t ns) { return zeEventHostSynchronize(ev, ns); }), "zeEventHostSynchronize");
+    ze_check(host_wait([ev] { return zeEventQueryStatus(ev); },
+                       [ev](uint64_t ns) { return zeEventHostSynchronize(ev, ns); }),
+             "zeEventHostSynchronize");
+}
+
+void L0Runtime::event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us) {
+    const HostScope prof(HostPhase::Sync);
+    if (!spin_sync_ || spin_us == 0) {
+        ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
+        return;
+    }
+    using std::chrono::microseconds;
+    const uint32_t yield_us = std::max(spin_us, yield_limit_us_);
+    ze_check(spin_then_block_batched(ZE_RESULT_NOT_READY, microseconds(spin_us), microseconds(yield_us),
+                                     [ev] { return zeEventQueryStatus(ev); },
+                                     [ev] { return zeEventHostSynchronize(ev, UINT64_MAX); }),
+             "zeEventHostSynchronize");
 }
 
 void L0Runtime::copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
@@ -948,7 +1192,10 @@ void L0Runtime::d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_ev
 
 void L0Runtime::h2d_bcs2(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null,
                          uint32_t wait_count, ze_event_handle_t* waits) {
-    if (bytes == 0) return;
+    if (bytes == 0) {
+        if (signal_or_null != nullptr) throw std::runtime_error("h2d_bcs2 of zero bytes cannot signal its event");
+        return;
+    }
     ze_command_list_handle_t cl = copy_cl2_ ? copy_cl2_ : copy_cl_;
     if (!cl) throw std::runtime_error("h2d_bcs2 without a copy engine (call init_copy_engine first)");
     ze_check(zeCommandListAppendMemoryCopy(cl, dst_dev, src_host, bytes, signal_or_null, wait_count, waits), "h2d_bcs2");
@@ -956,7 +1203,10 @@ void L0Runtime::h2d_bcs2(void* dst_dev, const void* src_host, size_t bytes, ze_e
 
 void L0Runtime::d2h_bcs2(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal_or_null,
                          uint32_t wait_count, ze_event_handle_t* waits) {
-    if (bytes == 0) return;
+    if (bytes == 0) {
+        if (signal_or_null != nullptr) throw std::runtime_error("d2h_bcs2 of zero bytes cannot signal its event");
+        return;
+    }
     ze_command_list_handle_t cl = copy_cl2_ ? copy_cl2_ : copy_cl_;
     if (!cl) throw std::runtime_error("d2h_bcs2 without a copy engine (call init_copy_engine first)");
     ze_check(zeCommandListAppendMemoryCopy(cl, dst_host, src_dev, bytes, signal_or_null, wait_count, waits), "d2h_bcs2");
@@ -982,6 +1232,13 @@ bool L0Runtime::create_host_event_pair(ze_event_pool_handle_t& pool, ze_event_ha
     ed.index = 1;
     if (zeEventCreate(pool, &ed, &ev1) != ZE_RESULT_SUCCESS) { zeEventDestroy(ev0); zeEventPoolDestroy(pool); pool = nullptr; ev0 = nullptr; return false; }
     return true;
+}
+
+void L0Runtime::destroy_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1) noexcept {
+    if (ev0) zeEventDestroy(ev0);
+    if (ev1) zeEventDestroy(ev1);
+    if (pool) zeEventPoolDestroy(pool);
+    pool = nullptr; ev0 = nullptr; ev1 = nullptr;
 }
 
 void L0Runtime::bcs_wait(ze_event_handle_t ev) {
@@ -1062,11 +1319,16 @@ void L0Runtime::barrier() {
     ze_check(zeCommandListAppendBarrier(active_cl_, nullptr, 0, nullptr), "barrier");
 }
 
-template <class Wait> ze_result_t L0Runtime::host_wait(Wait&& wait) {
-    if (!spin_sync_) return wait(UINT64_MAX);
+template <class Poll, class Wait> ze_result_t L0Runtime::host_wait(Poll&& poll, Wait&& wait) {
+    if (!spin_sync_ || yield_limit_us_ == 0) return wait(UINT64_MAX);
     using std::chrono::microseconds;
-    return spin_then_block(ZE_RESULT_NOT_READY, microseconds(200), microseconds(20000),
-                           [&] { return wait(0); }, [&] { return wait(UINT64_MAX); });
+    const uint32_t spin_us = std::min(spin_us_, yield_limit_us_);
+    return spin_then_block_batched(ZE_RESULT_NOT_READY, microseconds(spin_us), microseconds(yield_limit_us_),
+                                   std::forward<Poll>(poll), [&] { return wait(UINT64_MAX); });
+}
+
+template <class Wait> ze_result_t L0Runtime::host_wait(Wait&& wait) {
+    return host_wait([&] { return wait(0); }, wait);
 }
 
 void L0Runtime::sync() {

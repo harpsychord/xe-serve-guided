@@ -6,6 +6,11 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
+#include "xe2_common.h"
+// DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
+#include "dg2_block_io.h"
+#include "dg2_dpas.h"
+
 // ============================================================================
 // Inkling-2-Mini Native Xe2 (bmg_g31) OpenCL Kernels — Phase I-0
 // Zero LUTs, exact NVFP4 E2M1 + E4M3 & MXFP8 bit-rebias codecs, 0-spill gate
@@ -81,18 +86,7 @@ inline float ink2_e2m1_dot16(uint2 pk, float8 xa, float8 xb) {
     return ink2_dot16w(ink2_e2m1_dec16(pk), xa, xb);
 }
 
-inline float8 unpack_e4m3_8(uint2 w) {
-    ushort8 b = (ushort8)(
-        (ushort)((( w.x        & 0x7Fu) << 7) | (( w.x        & 0x80u) << 8)),
-        (ushort)((((w.x >>  8) & 0x7Fu) << 7) | (((w.x >>  8) & 0x80u) << 8)),
-        (ushort)((((w.x >> 16) & 0x7Fu) << 7) | (((w.x >> 16) & 0x80u) << 8)),
-        (ushort)((((w.x >> 24) & 0x7Fu) << 7) | (((w.x >> 24) & 0x80u) << 8)),
-        (ushort)((( w.y        & 0x7Fu) << 7) | (( w.y        & 0x80u) << 8)),
-        (ushort)((((w.y >>  8) & 0x7Fu) << 7) | (((w.y >>  8) & 0x80u) << 8)),
-        (ushort)((((w.y >> 16) & 0x7Fu) << 7) | (((w.y >> 16) & 0x80u) << 8)),
-        (ushort)((((w.y >> 24) & 0x7Fu) << 7) | (((w.y >> 24) & 0x80u) << 8)));
-    return convert_float8(as_half8(b));
-}
+inline float8 unpack_e4m3_8(uint2 w) { return convert_float8(xe2_e4m3_u32x2_to_h8(w.x, w.y)); }
 
 inline float8 unpack_bf16_8(uint4 v) {
     uint8 u = (uint8)(
@@ -1004,20 +998,25 @@ __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void ink2_sconv_static(
     __global const ushort* x_in,      // [M, C]
     __global const ushort* weight,    // [C, 4] (oldest..newest)
-    __global ushort*       ring,      // [16, C]
+    __global ushort*       ring,      // [S, 16, C] (slot-strided when slot_ids != 0)
     __global ushort*       out,       // [M, C]
     __global const ushort* addend,    // [M, C] or dummy
     __global const ushort* residual,  // [M, C] or dummy
-    __global const int*    pos_ptr,   // [1] starting position
+    __global const int*    pos_ptr,   // [1] starting position (per-row when slot_ids != 0)
     const int M,
     const int C,
     const int has_addend,
-    const int has_residual
+    const int has_residual,
+    __global const int*    slot_ids,  // [M] per-row slot id, or null (single-state M rows)
+    const long ring_stride            // ushort elements between consecutive slot rings
 ) {
     int c = get_global_id(0);
     if (c >= C) return;
 
     int pos0 = pos_ptr[0];
+    const bool per_slot = (slot_ids != 0);
+    const int m0 = per_slot ? (int)get_global_id(1) : 0;   // y dim = one slot row per WG
+    const int m1 = per_slot ? (m0 + 1) : M;
     float w0 = bf16_to_f32(weight[(long)c * 4 + 0]);
     float w1 = bf16_to_f32(weight[(long)c * 4 + 1]);
     float w2 = bf16_to_f32(weight[(long)c * 4 + 2]);
@@ -1028,11 +1027,20 @@ __kernel void ink2_sconv_static(
     float p2 = (pos0 >= 2) ? bf16_to_f32(ring[(long)((pos0 - 2) & 15) * C + c]) : 0.0f;
     float p1 = (pos0 >= 1) ? bf16_to_f32(ring[(long)((pos0 - 1) & 15) * C + c]) : 0.0f;
 
-    for (int m = 0; m < M; ++m) {
+    for (int m = m0; m < m1; ++m) {
+        const int sidx = per_slot ? slot_ids[m] : 0;
+        const int pos_r = per_slot ? pos_ptr[m] : (pos0 + m);
+        __global ushort* ring_m = ring + sidx * ring_stride;
+        if (per_slot) {
+            // Rows are independent slot states: refresh the taps from this row's ring.
+            p3 = (pos_r >= 3) ? bf16_to_f32(ring_m[(long)((pos_r - 3) & 15) * C + c]) : 0.0f;
+            p2 = (pos_r >= 2) ? bf16_to_f32(ring_m[(long)((pos_r - 2) & 15) * C + c]) : 0.0f;
+            p1 = (pos_r >= 1) ? bf16_to_f32(ring_m[(long)((pos_r - 1) & 15) * C + c]) : 0.0f;
+        }
         long off = (long)m * C + c;
         ushort cur_b = x_in[off];
         float cur = bf16_to_f32(cur_b);
-        ring[(long)((pos0 + m) & 15) * C + c] = cur_b;
+        ring_m[(long)(pos_r & 15) * C + c] = cur_b;
 
         float acc = w0 * p3;
         acc = fma(w1, p2, acc);
@@ -1059,15 +1067,17 @@ __kernel void ink2_sconv_static(
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void ink2_rel_attn_splitkv(
     __global const ushort* q_in,      // [M, 24, 128]
-    __global const ushort* k_cache,   // [kv_cap, 8, 128]
-    __global const ushort* v_cache,   // [kv_cap, 8, 128]
+    __global const ushort* k_cache,   // [S, kv_cap, 8, 128] (slot-strided when slot_ids != 0)
+    __global const ushort* v_cache,   // [S, kv_cap, 8, 128]
     __global const ushort* rel_bias,  // [M, 24, 1024]
     __global float*        o_part,    // [M, num_splits, 24, 128]
     __global float*        lse_part,  // [M, num_splits, 24]
-    __global const int*    pos_ptr,   // [1]
+    __global const int*    pos_ptr,   // [1] (per-row when slot_ids != 0)
     const int num_splits,
     const int kv_cap,
-    const int is_local
+    const int is_local,
+    __global const int*    slot_ids,  // [M] per-row slot id, or null (single-state M rows)
+    const long kv_stride               // ushort elements between consecutive slot caches
 ) {
     int hkv = get_group_id(0);
     int sp  = get_group_id(1);
@@ -1077,7 +1087,11 @@ __kernel void ink2_rel_attn_splitkv(
     int lane = lid & 15;
     int hq  = hkv * 3 + g;
 
-    int q_pos = pos_ptr[0] + m;
+    const bool per_slot = (slot_ids != 0);
+    const int sidx = per_slot ? slot_ids[m] : 0;
+    __global const ushort* kc = k_cache + sidx * kv_stride;
+    __global const ushort* vc = v_cache + sidx * kv_stride;
+    int q_pos = per_slot ? pos_ptr[m] : (pos_ptr[0] + m);
     int k_min = is_local ? max(0, q_pos - 1023) : 0;
     int k_tot = q_pos - k_min + 1;
     int chunk = (k_tot + num_splits - 1) / num_splits;
@@ -1112,14 +1126,14 @@ __kernel void ink2_rel_attn_splitkv(
     // Fast loop 1: keys with dist >= 1024 (global only: ZERO rel_bias load or branch!)
     for (int kp = ks; kp < far_end; ++kp) {
         long kv_off = ((long)hkv * kv_cap + kp) * 128;
-        float8 kv = unpack_bf16_8(((__global const uint4*)(k_cache + kv_off))[lane]);
+        float8 kv = unpack_bf16_8(((__global const uint4*)(kc + kv_off))[lane]);
         float s = sub_group_reduce_add(dot8(qv, kv));
         float m_new = fmax(m_i, s);
         float alpha = native_exp2(m_i - m_new);
         float p     = native_exp2(s - m_new);
         l_i = fma(l_i, alpha, p);
         m_i = m_new;
-        float8 vv = unpack_bf16_8(((__global const uint4*)(v_cache + kv_off))[lane]);
+        float8 vv = unpack_bf16_8(((__global const uint4*)(vc + kv_off))[lane]);
         acc = fma(acc, (float8)(alpha), vv * p);
     }
 
@@ -1127,14 +1141,14 @@ __kernel void ink2_rel_attn_splitkv(
     for (int kp = far_end; kp < ke; ++kp) {
         int slot = is_local ? (kp % kv_cap) : kp;
         long kv_off = ((long)hkv * kv_cap + slot) * 128;
-        float8 kv = unpack_bf16_8(((__global const uint4*)(k_cache + kv_off))[lane]);
+        float8 kv = unpack_bf16_8(((__global const uint4*)(kc + kv_off))[lane]);
         float s = sub_group_reduce_add(dot8(qv, kv)) + bf16_to_f32(rb[q_pos - kp]) * LOG2E;
         float m_new = fmax(m_i, s);
         float alpha = native_exp2(m_i - m_new);
         float p     = native_exp2(s - m_new);
         l_i = fma(l_i, alpha, p);
         m_i = m_new;
-        float8 vv = unpack_bf16_8(((__global const uint4*)(v_cache + kv_off))[lane]);
+        float8 vv = unpack_bf16_8(((__global const uint4*)(vc + kv_off))[lane]);
         acc = fma(acc, (float8)(alpha), vv * p);
     }
 
@@ -1300,19 +1314,24 @@ __kernel void ink2_moe_reduce_sconv(
     __global const ushort* Part,      // [M * 8, C]
     __global const float*  weights,   // [M, 8]
     __global const ushort* sconv_w,   // [C, 4]
-    __global ushort*       ring,      // [16, C]
+    __global ushort*       ring,      // [S, 16, C] (slot-strided when slot_ids != 0)
     __global ushort*       out,       // [M, C]
     __global const ushort* addend,    // [M, C] (attn_out)
     __global const ushort* residual,  // [M, C] or dummy
     __global const int*    pos_ptr,   // [1]
     const int M,
     const int C,
-    const int has_residual
+    const int has_residual,
+    __global const int*    slot_ids,  // [M] per-row slot id, or null (single-state M rows)
+    const long ring_stride            // ushort elements between consecutive slot rings
 ) {
     int c = get_global_id(0);
     if (c >= C) return;
 
     int pos0 = pos_ptr[0];
+    const bool per_slot = (slot_ids != 0);
+    const int m0 = per_slot ? (int)get_global_id(1) : 0;   // y dim = one slot row per WG
+    const int m1 = per_slot ? (m0 + 1) : M;
     float w0 = bf16_to_f32(sconv_w[(long)c * 4 + 0]);
     float w1 = bf16_to_f32(sconv_w[(long)c * 4 + 1]);
     float w2 = bf16_to_f32(sconv_w[(long)c * 4 + 2]);
@@ -1323,7 +1342,16 @@ __kernel void ink2_moe_reduce_sconv(
     float p2 = (pos0 >= 2) ? bf16_to_f32(ring[(long)((pos0 - 2) & 15) * C + c]) : 0.0f;
     float p1 = (pos0 >= 1) ? bf16_to_f32(ring[(long)((pos0 - 1) & 15) * C + c]) : 0.0f;
 
-    for (int m = 0; m < M; ++m) {
+    for (int m = m0; m < m1; ++m) {
+        const int sidx = per_slot ? slot_ids[m] : 0;
+        const int pos_r = per_slot ? pos_ptr[m] : (pos0 + m);
+        __global ushort* ring_m = ring + sidx * ring_stride;
+        if (per_slot) {
+            // Rows are independent slot states: refresh the taps from this row's ring.
+            p3 = (pos_r >= 3) ? bf16_to_f32(ring_m[(long)((pos_r - 3) & 15) * C + c]) : 0.0f;
+            p2 = (pos_r >= 2) ? bf16_to_f32(ring_m[(long)((pos_r - 2) & 15) * C + c]) : 0.0f;
+            p1 = (pos_r >= 1) ? bf16_to_f32(ring_m[(long)((pos_r - 1) & 15) * C + c]) : 0.0f;
+        }
         float tot = 0.0f;
         #pragma unroll
         for (int slot = 0; slot < 8; ++slot) {
@@ -1332,7 +1360,7 @@ __kernel void ink2_moe_reduce_sconv(
         }
         ushort cur_b = f32_to_bf16(tot);
         float cur = bf16_to_f32(cur_b);
-        ring[(long)((pos0 + m) & 15) * C + c] = cur_b;
+        ring_m[(long)(pos_r & 15) * C + c] = cur_b;
 
         float acc = w0 * p3;
         acc = fma(w1, p2, acc);
@@ -1375,7 +1403,10 @@ __kernel void ink2_attn_prologue_all(
     const int M,
     const int kv_cap,
     const int is_local,
-    const int kv_wgs                  // 16: branch A (K/V) here; 0: K/V done by ink2_prologue_kv_par
+    const int kv_wgs,                 // 16: branch A (K/V) here; 0: K/V done by ink2_prologue_kv_par
+    __global const int*    slot_ids,  // [M] per-row slot id, or null (single-state M rows)
+    const long kv_stride,             // ushort elements between consecutive slot KV caches
+    const long ring_stride            // ushort elements between consecutive slot K/V rings
 ) {
     int gid = get_group_id(0);
     int lid = get_local_id(0); // 0..127
@@ -1383,14 +1414,27 @@ __kernel void ink2_attn_prologue_all(
     int lane = lid & 15;
     int is_global = 1 - is_local;
     int pos0 = pos_ptr[0];
+    const bool per_slot = (slot_ids != 0);
     __local float s_sq[8];
     __local float s_scale;
     __local float s_r[16];
 
     if (gid < kv_wgs) {
         // Branch A: K/V conv + L2 clip / V RMSNorm + KV cache write
-        int h = gid & 7;
-        int is_v = gid >> 3;
+        // per-slot rows are independent slot states -> one (head, k/v, row) per work-group;
+        // single-state rows keep the sequential chunk loop with its register-carried taps.
+        int h, is_v, m0, m1;
+        if (per_slot) {
+            h = gid & 7;
+            is_v = (gid >> 3) & 1;
+            m0 = gid >> 4;
+            m1 = m0 + 1;
+        } else {
+            h = gid & 7;
+            is_v = gid >> 3;
+            m0 = 0;
+            m1 = M;
+        }
         int d = lid;
         int c = h * 128 + d;
 
@@ -1416,12 +1460,24 @@ __kernel void ink2_attn_prologue_all(
         float p3 = (pos0 >= 3) ? bf16_to_f32(ring[(long)((pos0 - 3) & 15) * 1024 + c]) : 0.0f;
         float p2 = (pos0 >= 2) ? bf16_to_f32(ring[(long)((pos0 - 2) & 15) * 1024 + c]) : 0.0f;
         float p1 = (pos0 >= 1) ? bf16_to_f32(ring[(long)((pos0 - 1) & 15) * 1024 + c]) : 0.0f;
+        if (per_slot) {
+            p3 = 0.0f; p2 = 0.0f; p1 = 0.0f;   // refreshed per row below
+        }
 
-        for (int m = 0; m < M; ++m) {
-            int pos = pos0 + m;
+        for (int m = m0; m < m1; ++m) {
+            const int sidx = per_slot ? slot_ids[m] : 0;
+            const int pos = per_slot ? pos_ptr[m] : (pos0 + m);
+            __global ushort* ring_m  = ring + sidx * ring_stride;
+            __global ushort* cache_m = cache + sidx * kv_stride;
+            if (per_slot) {
+                // Rows are independent slot states: refresh the taps from this row's ring.
+                p3 = (pos >= 3) ? bf16_to_f32(ring_m[(long)((pos - 3) & 15) * 1024 + c]) : 0.0f;
+                p2 = (pos >= 2) ? bf16_to_f32(ring_m[(long)((pos - 2) & 15) * 1024 + c]) : 0.0f;
+                p1 = (pos >= 1) ? bf16_to_f32(ring_m[(long)((pos - 1) & 15) * 1024 + c]) : 0.0f;
+            }
             ushort cur_b = x_in[(long)m * 1024 + c];
             float cur = bf16_to_f32(cur_b);
-            ring[(long)(pos & 15) * 1024 + c] = cur_b;
+            ring_m[(long)(pos & 15) * 1024 + c] = cur_b;
             float acc;
             if (is_global) {
                 long doff = ((long)m * 8 + h) * 4;
@@ -1450,7 +1506,7 @@ __kernel void ink2_attn_prologue_all(
             barrier(CLK_LOCAL_MEM_FENCE);
             float mult = s_scale;
             int slot = is_local ? (pos % kv_cap) : pos;
-            cache[((long)h * kv_cap + slot) * 128 + d] = f32_to_bf16(y * mult);
+            cache_m[((long)h * kv_cap + slot) * 128 + d] = f32_to_bf16(y * mult);
             p3 = p2; p2 = p1; p1 = cur;
         }
         return;
@@ -1476,7 +1532,7 @@ __kernel void ink2_attn_prologue_all(
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         float y = q * s_sq[0];
-        if (is_global) y = bf16_round(y) * log_scaling_tau(pos0 + m);
+        if (is_global) y = bf16_round(y) * log_scaling_tau(per_slot ? pos_ptr[m] : (pos0 + m));
         q_out[off] = f32_to_bf16(y);
         return;
     }
@@ -1491,7 +1547,7 @@ __kernel void ink2_attn_prologue_all(
         float tot = sub_group_reduce_add(r * r);
         float nrm = (tot > 0.0f) ? (tot * rsqrt(tot)) : 0.0f;
         float y = r * fmin(8.0f / (nrm + 1e-6f), 1.0f);
-        if (is_global) y = bf16_round(y) * log_scaling_tau(pos0 + m);
+        if (is_global) y = bf16_round(y) * log_scaling_tau(per_slot ? pos_ptr[m] : (pos0 + m));
         s_r[lid] = bf16_round(y);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -1515,13 +1571,15 @@ __kernel void ink2_attn_prologue_all(
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void ink2_rel_attn_local_1pass(
     __global const ushort* q_in,      // [M, 24, 128]
-    __global const ushort* k_cache,   // [kv_cap, 8, 128]
-    __global const ushort* v_cache,   // [kv_cap, 8, 128]
+    __global const ushort* k_cache,   // [S, kv_cap, 8, 128] (slot-strided when slot_ids != 0)
+    __global const ushort* v_cache,   // [S, kv_cap, 8, 128]
     __global const ushort* rel_bias,  // [M, 24, 1024]
     __global const ushort* qside_in,  // [M, 6552]
     __global ushort*       out,       // [M, 24 * 128]
-    __global const int*    pos_ptr,
-    const int kv_cap
+    __global const int*    pos_ptr,   // [1] (per-row when slot_ids != 0)
+    const int kv_cap,
+    __global const int*    slot_ids,  // [M] per-row slot id, or null (single-state M rows)
+    const long kv_stride               // ushort elements between consecutive slot caches
 ) {
     int hq = get_group_id(0);
     int m  = get_group_id(1);
@@ -1530,7 +1588,11 @@ __kernel void ink2_rel_attn_local_1pass(
     int lane = lid & 15;
     int hkv = hq / 3;
 
-    int q_pos = pos_ptr[0] + m;
+    const bool per_slot = (slot_ids != 0);
+    const int sidx = per_slot ? slot_ids[m] : 0;
+    __global const ushort* kc = k_cache + sidx * kv_stride;
+    __global const ushort* vc = v_cache + sidx * kv_stride;
+    int q_pos = per_slot ? pos_ptr[m] : (pos_ptr[0] + m);
     int k_min = max(0, q_pos - 1023);
     int k_tot = q_pos - k_min + 1;
     int chunk = (k_tot + 7) >> 3;
@@ -1552,14 +1614,14 @@ __kernel void ink2_rel_attn_local_1pass(
     for (int kp = ks; kp < ke; ++kp) {
         int slot = kp % kv_cap;
         long kv_off = ((long)hkv * kv_cap + slot) * 128;
-        float8 kv = unpack_bf16_8(((__global const uint4*)(k_cache + kv_off))[lane]);
+        float8 kv = unpack_bf16_8(((__global const uint4*)(kc + kv_off))[lane]);
         float s = sub_group_reduce_add(dot8(qv, kv)) + bf16_to_f32(rb[q_pos - kp]) * LOG2E;
         float m_new = fmax(m_i, s);
         float alpha = native_exp2(m_i - m_new);
         float p     = native_exp2(s - m_new);
         l_i = fma(l_i, alpha, p);
         m_i = m_new;
-        float8 vv = unpack_bf16_8(((__global const uint4*)(v_cache + kv_off))[lane]);
+        float8 vv = unpack_bf16_8(((__global const uint4*)(vc + kv_off))[lane]);
         acc = fma(acc, (float8)(alpha), vv * p);
     }
 
@@ -2935,6 +2997,99 @@ __kernel void ink2_exl3_swiglu_softcap_had128_f16(
 }
 
 // ============================================================================
+// 36b. Sorted softcap SwiGLU + down suh + H128 -> FP16 + per-row FP32 sum.
+// Feeds the raw1024 grouped EXL3 down_proj prefill (exl3_mul1_moe_pre_raw_*):
+// A = H128(softcap SwiGLU(g,u) * suh_d) in expert-sorted row order, Out_asum = row sum of A
+// (the exact pre-H128 FP32 affine cancel term of the raw kernels). Bit-identical SwiGLU/H128
+// math to ink2_exl3_swiglu_softcap_had128_f16; replaces it + the row gather (one launch less).
+// Grid: (P, 1, 1), Local: (128, 1, 1) -> 8 SGs cover the 9 H128 blocks of I = 1152.
+// ============================================================================
+#ifndef INKLING2_DECODE128_ONLY
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void ink2_exl3_swiglu_softcap_had128_sorted_asum_f16(
+    __global const ushort* restrict Gate_bf16,  // [P, I] BF16 (expert-sorted)
+    __global const ushort* restrict Up_bf16,    // [P, I] BF16 (expert-sorted)
+    __global const half*   restrict Suh,        // [E, I] FP16
+    __global const int*    restrict Ids,        // [P] original route expert ids
+    __global const int*    restrict Perm,       // [P] sorted pos -> original route row
+    __global half*         restrict Out_f16,    // [P, I] FP16 (expert-sorted)
+    __global float*        restrict Out_asum,   // [P] FP32
+    const int P,
+    const int I,
+    const int E,
+    const float gate_cap,
+    const float up_cap
+) {
+    __local float slm_sum[8];
+    const int pos  = (int)get_group_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    if (pos >= P) return;
+    const int n_blk = I >> 7;
+    const int orig = Perm[pos];
+    const int e    = Ids[orig];
+    float acc_sum = 0.0f;
+    if (e < 0 || e >= E) {
+        const ushort8 z = (ushort8)(0);
+        for (int blk = sg; blk < n_blk; blk += 8) {
+            const int k0 = blk * 128;
+            intel_sub_group_block_write_us8((__global ushort*)(Out_f16 + (long)pos * I + k0), z);
+        }
+        if (lane == 0) slm_sum[sg] = 0.0f;
+    } else {
+        __global const half* suh_e = Suh + (long)e * I;
+        for (int blk = sg; blk < n_blk; blk += 8) {
+            const int k0 = blk * 128;
+            const ushort8 graw = intel_sub_group_block_read_us8(Gate_bf16 + (long)pos * I + k0);
+            const ushort8 uraw = intel_sub_group_block_read_us8(Up_bf16   + (long)pos * I + k0);
+            const ushort8 sraw = intel_sub_group_block_read_us8((__global const ushort*)(suh_e + k0));
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float g = bf16_to_f32(graw[j]);
+                const float u = bf16_to_f32(uraw[j]);
+                v[j] = swiglu_softcap(g, u, gate_cap, up_cap) * (float)as_half(sraw[j]);
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = ink2_fwht16_lane(v[j], lane);
+            #pragma unroll
+            for (int j = 0; j < 8; j += 2) {
+                const float a = v[j], b = v[j + 1];
+                v[j] = a + b; v[j + 1] = a - b;
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; j += 4) {
+                const float a0 = v[j], a1 = v[j + 1], b0 = v[j + 2], b1 = v[j + 3];
+                v[j] = a0 + b0; v[j + 2] = a0 - b0;
+                v[j + 1] = a1 + b1; v[j + 3] = a1 - b1;
+            }
+            const float inv_s = 0.08838834764831845f;
+            ushort8 out_h;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float a = v[j], b = v[j + 4];
+                const half h0 = (half)((a + b) * inv_s);
+                const half h1 = (half)((a - b) * inv_s);
+                out_h[j]     = as_ushort(h0);
+                out_h[j + 4] = as_ushort(h1);
+                acc_sum += (float)h0 + (float)h1;
+            }
+            intel_sub_group_block_write_us8((__global ushort*)(Out_f16 + (long)pos * I + k0), out_h);
+        }
+        acc_sum = sub_group_reduce_add(acc_sum);
+        if (lane == 0) slm_sum[sg] = acc_sum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += slm_sum[i];
+        if (lane == 0) Out_asum[pos] = tot;
+    }
+}
+#endif // INKLING2_DECODE128_ONLY
+
+// ============================================================================
 // 37. In-Place FP32 Logit Softcapping for EXL3 Unembed (128-GRF 0-spill)
 // Grid: (ceil(N / 256), M, 1), Local: (256, 1, 1)
 // ============================================================================
@@ -2965,7 +3120,8 @@ __kernel void ink2_moe_build_tiles32(
     __global const int* restrict exp_len,
     __global const int* restrict num_unique,
     __global int*       restrict tiles,
-    __global int*       restrict ntiles
+    __global int*       restrict ntiles,
+    const int tile_sz                 // rows per tile (32 for pre32/XMX kernels, 128 for raw1024/i8u8 prefill)
 ) {
     const int lid  = (int)get_local_id(0);
     const int sg   = lid >> 4;
@@ -2974,7 +3130,7 @@ __kernel void ink2_moe_build_tiles32(
 
     const int nu = num_unique[0];
     const int len = (lid < nu) ? exp_len[lid] : 0;
-    const int nt  = (len + 31) >> 5;
+    const int nt  = (len + tile_sz - 1) / tile_sz;
     const int t_in = sub_group_scan_inclusive_add(nt);
     if (lane == 15) sg_t[sg] = t_in;
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -2986,10 +3142,10 @@ __kernel void ink2_moe_build_tiles32(
         const int e = unique_exp[lid];
         const int s0 = exp_start[lid];
         for (int j = 0; j < nt; ++j) {
-            const int off = j * 32;
+            const int off = j * tile_sz;
             tiles[3 * (tbase + j) + 0] = e;
             tiles[3 * (tbase + j) + 1] = s0 + off;
-            tiles[3 * (tbase + j) + 2] = min(32, len - off);
+            tiles[3 * (tbase + j) + 2] = min(tile_sz, len - off);
         }
     }
     if (lid == 127) ntiles[0] = tbase + nt;

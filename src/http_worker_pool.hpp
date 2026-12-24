@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include "adaptive_wait.hpp"
+#include "platform_compat.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -25,8 +28,38 @@ namespace xe2 {
 
 inline std::atomic<int> serve_stop{0};
 static_assert(std::atomic<int>::is_always_lock_free);
-inline void serve_signal(int) noexcept { serve_stop.store(1, std::memory_order_relaxed); }
+inline std::atomic<int> serve_wake_eventfd{-1};
+static_assert(std::atomic<int>::is_always_lock_free);
+// Process-lifetime eventfd: never closed while signal handlers are installed, avoiding close/write races.
+inline int serve_wake_fd() noexcept {
+    int fd = serve_wake_eventfd.load(std::memory_order_acquire);
+    if (fd >= 0) return fd;
+    static WakeEventFd s_wake;
+    fd = s_wake.fd();
+    if (fd >= 0) serve_wake_eventfd.store(fd, std::memory_order_release);
+    return fd;
+}
+inline void serve_wake_drain() noexcept {
+    const int fd = serve_wake_eventfd.load(std::memory_order_relaxed);
+    if (fd < 0) return;
+    uint64_t v = 0;
+    while (::read(fd, &v, sizeof(v)) == static_cast<ssize_t>(sizeof(v))) {}
+}
+inline bool serve_stop_requested() noexcept {
+    return serve_stop.load(std::memory_order_relaxed) != 0;
+}
+inline void serve_signal(int sig) noexcept {
+    // First signal requests graceful cancellation of all in-flight generations (#266);
+    // a second signal restores the default disposition and exits immediately.
+    if (serve_stop.exchange(1, std::memory_order_relaxed) != 0) {
+        ::signal(sig, SIG_DFL);
+        ::raise(sig);
+        return;
+    }
+    signal_eventfd_async_safe(serve_wake_eventfd.load(std::memory_order_relaxed));
+}
 inline void install_serve_signals() {
+    (void)serve_wake_fd();
     if (::signal(SIGINT, serve_signal) == SIG_ERR || ::signal(SIGTERM, serve_signal) == SIG_ERR)
         throw std::runtime_error("failed to install serve signal handlers");
 }
@@ -76,7 +109,7 @@ class HttpWorkerPool {
             {
                 std::lock_guard lock(mu_);
                 active_.erase(fd);
-                ::close(fd);
+                xe_close_socket(fd);
             }
         }
     }
@@ -112,7 +145,7 @@ public:
         {
             std::lock_guard lock(mu_);
             stopping_ = true;
-            for (int fd : pending_) ::close(fd);
+            for (int fd : pending_) xe_close_socket(fd);
             pending_.clear();
             for (int fd : active_) ::shutdown(fd, SHUT_RDWR);
         }

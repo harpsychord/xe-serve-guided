@@ -27,6 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/SergiioB/xe-serve/main/install.sh |
 docker pull ghcr.io/sergiiob/xe-serve:stable   # calm stable track (same as :latest)
 docker pull ghcr.io/sergiiob/xe-serve:edge     # optional pre-release (-rc.N) track
 ```
+The image runs as the non-root `xe` user. Keep passing `--device /dev/dri` plus the host render node's numeric group, for example `--group-add "$(stat -c %g /dev/dri/renderD128)"`, so the GPU remains accessible without `--user root`.
 
 ---
 

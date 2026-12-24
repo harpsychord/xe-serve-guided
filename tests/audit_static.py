@@ -24,6 +24,8 @@ Catches:
 17. Concise evergreen README.md, translations, docs/CASCADIA.md & issue-template onboarding hygiene.
 18. Intel IGC dot_acc_sat non-uniform uchar4 constant miscompile hazard.
 19. Intel IGC intel_sub_group_2d_block_{write,read} vector-pointer cast miscompile hazard (libigc2 2.28.4 / ze_info 1.73).
+20. Raw host sleep gate across src/** (sleep_for/sleep_until/usleep/nanosleep outside the audited pidfd fallback).
+21. Raw zeMemFree / zeMemAllocDevice gate across src/** (must route through L0Runtime so kernel_dispatch_cache_ is always invalidated).
 """
 import ast
 import glob
@@ -767,15 +769,64 @@ def _blank_cpp_comments_and_strings(txt):
     )
 
 
+def check_qwen38_gpu_test_abi():
+    """Regression gate for the GPU-only Qwen3.8/Flash-Next conformance harness."""
+    k_sigs, _ = _collect_cl_kernels()
+    path = os.path.join(ROOT, "tests", "test_qwen38_kernels_gpu.cpp")
+    nc = strip_cpp_comments(open(path).read())
+    fn_starts = [m.start() for m in re.finditer(r"^static void \w+\s*\(", nc, re.M)]
+    assigns = {}
+    for m in re.finditer(r"\b(?:ze_kernel_handle_t|auto)\s+(\w+)\s*=\s*d\.rt\.get_kernel\s*\(([^,\n]+),\s*\"([A-Za-z0-9_]+)\"\s*\)", nc):
+        assigns.setdefault(m.group(1), []).append((m.start(), m.group(2), m.group(3)))
+    mismatches, shape_bad, checked = [], [], 0
+    for m in re.finditer(r"d\.rt\.launch\s*\(", nc):
+        pos, depth, cur, args = m.end(), 1, [], []
+        while pos < len(nc) and depth:
+            ch = nc[pos]
+            if ch in "([{":
+                depth += 1; cur.append(ch)
+            elif ch in ")]}":
+                depth -= 1
+                if depth == 0: args.append("".join(cur).strip()); break
+                cur.append(ch)
+            elif ch == "," and depth == 1:
+                args.append("".join(cur).strip()); cur = []
+            else:
+                cur.append(ch)
+            pos += 1
+        if len(args) < 7 or not re.fullmatch(r"[A-Za-z_]\w*", args[0].strip()):
+            continue
+        handle = args[0].strip()
+        fn_start = max([x for x in fn_starts if x < m.start()], default=0)
+        prior = [x for x in assigns.get(handle, []) if fn_start <= x[0] < m.start()]
+        if not prior:
+            continue
+        _, mod_expr, kn = prior[-1]
+        if "old" in mod_expr or kn not in k_sigs:
+            continue
+        checked += 1
+        n_kargs, exp = len(args) - 7, k_sigs[kn][1]
+        ln = nc[:m.start()].count("\n") + 1
+        if n_kargs != exp:
+            mismatches.append((ln, handle, kn, n_kargs, exp))
+        if kn == "qwen4_moe_x4_down_red_prerot_sh" and f"16 * ({args[-1].strip()} + 1)" not in args[4]:
+            shape_bad.append((ln, kn, args[4], args[-1].strip()))
+    if mismatches or shape_bad:
+        raise AssertionError(f"Qwen3.8 GPU harness ABI/launch-shape drift: arity={mismatches} shape={shape_bad}")
+    print(f"[PASS] Qwen3.8 GPU harness ABI & shared-folded launch-shape check ({checked} current-kernel launches, 0 mismatches)")
+
+
 def check_hot_decode_no_sync():
     """G2: reject unguarded host sync() calls inside recorded decode step bodies and xe-hot-decode regions."""
     sync_pat = re.compile(r"(?:\.|->)(?:sync|sync_bcs)\s*\(|zeCommandQueueSynchronize|zeEventHostSynchronize")
     recorded_step_bodies = (
         ("gemma4_model.cpp", "Gemma4Engine::enqueue_step_body"),
         ("inkling2_model.cpp", "Inkling2Engine::encode_forward"),
+        ("lfm3_model.cpp", "Lfm3Engine::enqueue_step_body"),
         ("llama_model.cpp", "LlamaDenseEngine::enqueue_step_body"),
         ("nemochonk_model.cpp", "void run_mtp_forward"),
         ("nemotron_h_model.cpp", "NemotronHEngine::step_body"),
+        ("nemotron_h_model.cpp", "NemotronHEngine::step_rows"),
         ("qwen3_hybrid_model.cpp", "Qwen3HybridEngine::enqueue_step_body"),
         ("qwen4_model.cpp", "Qwen4Engine::enqueue_step_body"),
     )
@@ -841,8 +892,32 @@ def check_hot_decode_no_sync():
     )
 
 
+def check_hot_path_no_raw_sleep():
+    """Ban raw host sleeps in inference/runtime sources; adaptive_wait's non-pidfd process-wait fallback is the one cold-path exception."""
+    sleep_pat = re.compile(r"\b(?:(?:std::)?this_thread::)?sleep_(?:for|until)\s*\(|\busleep\s*\(|\bnanosleep\s*\(")
+    bad = []
+    allowed_fallback = 0
+    files = sorted(glob.glob(f"{ROOT}/src/**/*.cpp", recursive=True) + glob.glob(f"{ROOT}/src/**/*.hpp", recursive=True))
+    for path in files:
+        raw = open(path).read()
+        nc = _blank_cpp_comments_and_strings(raw)
+        bn = os.path.basename(path)
+        for m in sleep_pat.finditer(nc):
+            line_no = raw.count("\n", 0, m.start()) + 1
+            line = raw.splitlines()[line_no - 1].strip()
+            if bn == "adaptive_wait.hpp" and "std::this_thread::sleep_for" in line:
+                allowed_fallback += 1
+                continue
+            bad.append(f"{bn}:{line_no}: raw host sleep in src hot-path surface: {line[:120]}")
+    if allowed_fallback != 1:
+        bad.append(f"adaptive_wait.hpp: expected exactly one audited pidfd-unavailable sleep_for fallback, found {allowed_fallback}")
+    if bad:
+        raise AssertionError("Raw host sleep gate violation(s):\n  " + "\n  ".join(bad[:30]))
+    print(f"[PASS] Raw host sleep gate ({len(files)} src files recursively, 0 sleep_for/sleep_until/usleep/nanosleep outside the pidfd fallback)")
+
+
 def check_header_modularity_budget():
-    """G6: ratchet header size ceilings (no new src/*.hpp > 900 LOC) and contain #include \"qwen4_model.hpp\"."""
+    """G6: ratchet header size ceilings (no new src/**/*.hpp > 900 LOC) and contain #include \"qwen4_model.hpp\"."""
     max_new_header_lines = 900
     # Existing >900-line headers grandfathered at baseline + 40 lines slack (can only shrink over time).
     grandfathered_headers = {
@@ -867,38 +942,37 @@ def check_header_modularity_budget():
     allowed_qwen4_model_includers = {
         "main.cpp",
         "qwen4_model.cpp",
-        "qwen4_dflash2.cpp",
-        "qwen3_hybrid_model.cpp",
-        "gemma4_dflash.cpp",
-        "nemotron_h_dflash.cpp",
+        "qwen4_dflash2.hpp",
+        "qwen4_pp_group.hpp",
     }
 
+    src_root = os.path.join(ROOT, "src")
     bad = []
-    headers = sorted(glob.glob(f"{ROOT}/src/*.hpp"))
+    headers = sorted(glob.glob(f"{src_root}/**/*.hpp", recursive=True))
     for path in headers:
-        bn = os.path.basename(path)
+        rel = os.path.relpath(path, src_root).replace(os.sep, "/")
         n_lines = len(open(path).read().splitlines())
-        limit = grandfathered_headers.get(bn, max_new_header_lines)
+        limit = grandfathered_headers.get(rel, max_new_header_lines)
         if n_lines > limit:
-            kind = "grandfathered ceiling" if bn in grandfathered_headers else f"new-header limit ({max_new_header_lines})"
-            bad.append(f"src/{bn}: {n_lines} lines exceeds {kind} of {limit} lines")
+            kind = "grandfathered ceiling" if rel in grandfathered_headers else f"new-header limit ({max_new_header_lines})"
+            bad.append(f"src/{rel}: {n_lines} lines exceeds {kind} of {limit} lines")
 
     q4_inc_pat = re.compile(r'^\s*#\s*include\s*"qwen4_model\.hpp"', re.M)
-    cpps = sorted(glob.glob(f"{ROOT}/src/*.cpp"))
+    cpps = sorted(glob.glob(f"{src_root}/**/*.cpp", recursive=True))
     q4_includers = []
-    for path in cpps:
-        bn = os.path.basename(path)
+    for path in sorted(cpps + headers):
+        rel = os.path.relpath(path, src_root).replace(os.sep, "/")
         code = strip_cpp_comments(open(path).read())
         if q4_inc_pat.search(code):
-            q4_includers.append(bn)
-            if bn not in allowed_qwen4_model_includers:
-                bad.append(f"src/{bn}: forbidden #include \"qwen4_model.hpp\" (outside grandfathered set)")
+            q4_includers.append(rel)
+            if rel not in allowed_qwen4_model_includers:
+                bad.append(f"src/{rel}: forbidden #include \"qwen4_model.hpp\" (outside grandfathered set)")
 
     if bad:
         raise AssertionError("G6 header modularity budget violation(s):\n  " + "\n  ".join(bad[:30]))
     print(
         f"[PASS] G6 header modularity budget ({len(headers)} headers within limits, "
-        f"{len(q4_includers)}/{len(cpps)} .cpp files include qwen4_model.hpp)"
+        f"{len(q4_includers)}/{len(cpps) + len(headers)} .cpp/.hpp files include qwen4_model.hpp)"
     )
 
 
@@ -933,6 +1007,40 @@ def check_docker_and_release_parity():
             raise AssertionError(f"Could not parse {macro} in src/version.hpp or {var} in install.sh")
         if m_macro.group(1) != m_var.group(1):
             raise AssertionError(f"Kernel pack mismatch: version.hpp {macro}={m_macro.group(1)}, install.sh {var}={m_var.group(1)}")
+
+    if not re.search(r"^FROM ubuntu:[\d.]+@sha256:[0-9a-f]{64} AS base$", df_txt, re.M):
+        raise AssertionError("Pin the Ubuntu base by digest")
+    if not re.search(r"^ARG APT_SNAPSHOT=\d{8}T\d{6}Z$", df_txt, re.M):
+        raise AssertionError("Pin the Ubuntu archive snapshot in UTC")
+    with open(os.path.join(ROOT, ".github", "workflows", "docker.yml")) as workflow:
+        workflow_txt = workflow.read()
+        if not re.search(r"^\s+BUILD_KERNELS=pack$", workflow_txt, re.M):
+            raise AssertionError("Published images must require the verified kernel pack")
+        if not re.search(r"^\s+cache-from: type=gha,scope=\S+$", workflow_txt, re.M):
+            raise AssertionError("Docker workflow must restore the scoped GitHub Actions BuildKit cache")
+        if not re.search(r"^\s+cache-to: type=gha,mode=max,scope=\S+", workflow_txt, re.M):
+            raise AssertionError("Docker workflow must export the scoped GitHub Actions BuildKit cache in mode=max")
+
+    # Docker production hardening / incremental-rebuild contract. /build is a cache mount,
+    # so the compiled binary must be copied out of it before the RUN ends; otherwise the
+    # builder stage would contain no executable at all.
+    docker_required = {
+        "BuildKit syntax directive": r"^# syntax=docker/dockerfile:",
+        "persistent CMake/Ninja build cache": r"--mount=type=cache,id=xe-serve-cmake-build,target=/build",
+        "persistent ccache cache": r"--mount=type=cache,id=xe-serve-ccache,target=/ccache",
+        "binary copied out of cache-mounted /build": r"install -D -m 0755 /build/xe-serve /out/xe-serve",
+        "stripped runtime binary": r"strip --strip-unneeded /out/xe-serve",
+        "healthcheck against /health": r"^HEALTHCHECK .*\n?\s*CMD curl .*127\.0\.0\.1:8000/health",
+        "non-root runtime user": r"^USER xe$",
+        "OCI revision label": r"org\.opencontainers\.image\.revision",
+        "parallel IGC artifact stage": r"^FROM scratch AS intel-igc-artifact$",
+        "parallel Level Zero artifact stage": r"^FROM scratch AS level-zero-artifact$",
+    }
+    missing = [name for name, pattern in docker_required.items() if not re.search(pattern, df_txt, re.M)]
+    if missing:
+        raise AssertionError("Docker pipeline contract violation(s): " + ", ".join(missing))
+    if "/out/xe-serve" not in df_txt or "COPY --link --from=builder /out/xe-serve" not in df_txt:
+        raise AssertionError("Runtime must copy /out/xe-serve because cache-mounted /build is not committed to the image")
 
     # 2. Keep Dockerfile kernel binary count gate aligned with 3 * len(KERNEL_STEMS) in install.sh.
     m_stems = re.search(r'^KERNEL_STEMS="([^"]+)"', inst_txt, re.M)
@@ -1057,7 +1165,7 @@ def check_spdx_headers():
 
 XE_CORE_COLD_HEADERS = {"manifest_v2.hpp"}  # load-time only: may use std::string
 XE_CORE_HOT_BANNED = re.compile(r"#include\s*<(?:string|iostream|mutex|unordered_map|functional)>")
-XE_CORE_MODEL_IDENT = re.compile(r"\b(?:Q4\w*|Q3\w*|Qwen\w*|Gemma\w*|Inkling\w*|Llama\w*)\b")
+XE_CORE_MODEL_IDENT = re.compile(r"\b(?:Q4\w*|Q3\w*|Qwen\w*|Gemma\w*|Inkling\w*|Llama\w*|Lfm\w*)\b")
 
 
 def check_xe_core_contract():
@@ -1434,16 +1542,222 @@ def check_igc_2d_block_vector_ptr_bug():
     print("[PASS] IGC intel_sub_group_2d_block_{write,read} scalar-array argument gate")
 
 
+_SLM_PER_ITEM = re.compile(r"\b(?:sg|lane|lid|tid|sgid|sg_id|get_local_id|get_sub_group_id|get_sub_group_local_id)\b")
+_SLM_SG_INDEX = re.compile(r"^(?:\(\s*int\s*\)\s*)?(?:sg|sgid|sg_id|get_sub_group_id\s*\(\s*\))$")
+
+
+def _slm_exclusive_branches(body, blocks, r_pos, w_pos):
+    """True when r_pos and w_pos sit in different branches of one if/else chain that the whole work-group takes alike.
+
+    A condition that names a per-work-item value (`sg`, `lane`, `lid`, ...) can differ inside the work-group, so
+    such a chain does not keep the read and the write apart.
+    """
+    r_chain = [b for b in blocks if b[0] < r_pos < b[1]]
+    w_chain = [b for b in blocks if b[0] < w_pos < b[1]]
+    k = 0
+    while k < len(r_chain) and k < len(w_chain) and r_chain[k] == w_chain[k]:
+        k += 1
+    if k >= len(r_chain) or k >= len(w_chain):
+        return False
+    first, last = r_chain[k], w_chain[k]
+    head = body[max(body.rfind(c, 0, first[0]) for c in ";{}") + 1:first[0]]
+    if not re.match(r"\s*(?:else\s+)?if\s*\(", head) or _SLM_PER_ITEM.search(head):
+        return False
+    close_of = dict(blocks)
+    pos = first[1] + 1
+    while True:
+        m = re.match(r"\s*else\b([^{};]*)\{", body[pos:])
+        if not m or _SLM_PER_ITEM.search(m.group(1)):
+            return False
+        open_pos = pos + m.end() - 1
+        if open_pos == last[0]:
+            return True
+        if open_pos > last[0] or open_pos not in close_of:
+            return False
+        pos = close_of[open_pos] + 1
+
+
+def check_qwen4_slot_tables_sized():
+    """Every per-layer pointer table of Q4SlotState must be sized for every slot.
+
+    Qwen4Engine::select_slot() indexes each std::vector<void*> member of Q4SlotState for the slot it switches to.
+    A table that init_slot_pool() sized for slot 0 only reads out of bounds on the first request that lands on
+    another slot. init_slot_pool() therefore sizes all slots through one list (size_layer_tables); this gate keeps
+    that list in step with the struct.
+    """
+    hdr = open(f"{ROOT}/src/qwen4_model.hpp").read()
+    m = re.search(r"struct Q4SlotState \{(.*?)\n\};", hdr, re.S)
+    if not m:
+        raise AssertionError("src/qwen4_model.hpp: struct Q4SlotState not found")
+    tables = set(re.findall(r"^\s*std::vector<void\*>\s+(\w+)\s*;", m.group(1), re.M))
+    if not tables:
+        raise AssertionError("src/qwen4_model.hpp: no std::vector<void*> member found in Q4SlotState")
+    src = open(f"{ROOT}/src/qwen4_model.cpp").read()
+    m = re.search(r"const auto size_layer_tables = \[L\]\(Q4SlotState& st\) \{(.*?)\n    \};", src, re.S)
+    if not m:
+        raise AssertionError("src/qwen4_model.cpp: size_layer_tables not found in Qwen4Engine::init_slot_pool()")
+    sized = set(re.findall(r"&st\.(\w+)", m.group(1)))
+    calls = len(re.findall(r"\bsize_layer_tables\((?:s0|st)\);", src))
+    bad = []
+    if tables - sized:
+        bad.append("Q4SlotState tables not sized for every slot: " + ", ".join(sorted(tables - sized)))
+    if sized - tables:
+        bad.append("size_layer_tables names no Q4SlotState table: " + ", ".join(sorted(sized - tables)))
+    if calls != 2:
+        bad.append(f"size_layer_tables must size slot 0 and the later slots (found {calls} of 2 calls)")
+    if bad:
+        raise AssertionError("Qwen4 slot table sizing gate failed:\n  " + "\n  ".join(bad))
+    print(f"[PASS] Qwen4 slot table sizing gate ({len(tables)} per-layer tables sized for every slot)")
+
+
+def check_slm_reduction_result_slot():
+    """Block shared local memory that one reduction still reads while the next one already writes it.
+
+    A work-group reduction writes partial values to a local array, crosses a barrier and reads them back. Nothing
+    orders what comes after that barrier, so a sub-group that resumes early can be a whole pass ahead of one
+    that resumes late. Two patterns lose values that way:
+
+    1. Result slot: the total is kept in `arr[0]` and every work-item reads it, then the next pass writes
+       `arr[]` again. A late sub-group reads the next partial value instead of the result. On Battlemage this
+       made Muse Glimmer prefill differ from run to run for the same prompt. Keep each result in its own slot
+       (`local float sg_res[N]`).
+    2. Partials: the partial values in `arr[]` are read (by all sub-groups, or by the one that folds them), then
+       the next pass writes `arr[sub_group]` again. A late reader gets a mix of both passes. Give the next pass
+       its own array, or put a barrier in front of the reuse.
+
+    Textual order per function. A `barrier` or a `return` between the read and the write ends the window, and
+    so does an if/else chain that puts them in different branches, unless a condition names a per-work-item
+    value. A work-item that updates its own element (`arr[i] = f(arr[i])`) is not a reuse.
+    """
+    fn_pat = re.compile(r"^(?:__kernel\s+|kernel\s+|static\s+|inline\s+)*void\s+(\w+)\s*\(", re.M)
+    bad = []
+    for cl_path in sorted(glob.glob(f"{ROOT}/kernels/*.cl") + glob.glob(f"{ROOT}/kernels/*.h")):
+        txt = re.sub(r"//[^\n]*", lambda m: " " * len(m.group(0)), open(cl_path).read())
+        rel = os.path.relpath(cl_path, ROOT)
+        for fm in fn_pat.finditer(txt):
+            open_pos = txt.find("{", fm.end())
+            semi_pos = txt.find(";", fm.end())
+            if open_pos < 0 or (0 <= semi_pos < open_pos):
+                continue
+            body, _ = _extract_brace_block(txt, open_pos)
+            stack, blocks = [], []
+            for bi, ch in enumerate(body):
+                if ch == "{":
+                    stack.append(bi)
+                elif ch == "}" and stack:
+                    blocks.append((stack.pop(), bi))
+            blocks.sort()
+            arrays = set(re.findall(r"\blocal\s+\w+\s*\*?\s*(\w+)\s*(?:\[|,|\))", txt[fm.start():open_pos] + body))
+            for arr in sorted(arrays):
+                events = []
+                ev_pat = re.compile(r"\bbarrier\s*\(|\breturn\b|\b" + re.escape(arr) + r"\s*\[([^\]]+)\]\s*(=(?!=))?")
+                for m in ev_pat.finditer(body):
+                    if m.group(1) is None:
+                        events.append(("barrier" if m.group(0).startswith("barrier") else "return", m.start(), ""))
+                    else:
+                        events.append(("write" if m.group(2) else "read", m.start(), m.group(1).strip()))
+                written = shared = False   # shared: a write, then a barrier -> later reads see other work-items' values
+                seen = set()
+                for i, (kind, pos, idx) in enumerate(events):
+                    if kind == "write":
+                        written = True
+                    elif kind == "barrier":
+                        shared = shared or written
+                    if kind != "read" or not shared:
+                        continue
+                    for kind2, pos2, idx2 in events[i + 1:]:
+                        if kind2 in ("barrier", "return"):
+                            break
+                        if kind2 != "write" or idx2 == idx:
+                            continue
+                        result_slot = idx == "0"
+                        if not result_slot and not _SLM_SG_INDEX.match(idx2):
+                            continue
+                        if _slm_exclusive_branches(body, blocks, pos, pos2):
+                            continue
+                        l1 = txt.count("\n", 0, open_pos + pos) + 1
+                        l2 = txt.count("\n", 0, open_pos + pos2) + 1
+                        if (arr, l2) not in seen:
+                            seen.add((arr, l2))
+                            what = f"reads the result in {arr}[0]" if result_slot else f"reads the partials in {arr}[]"
+                            bad.append(f"{rel}:{l1}: {fm.group(1)} {what}; line {l2} writes {arr}[] again with no "
+                                       f"barrier in between (give it its own slot or array)")
+                        break
+    if bad:
+        raise AssertionError("SLM reduction memory rewritten before a barrier:\n  " + "\n  ".join(bad))
+    print("[PASS] SLM reduction reuse gate (no result slot or partials rewritten before the next barrier)")
+
+def check_no_raw_ze_mem_free():
+    """Ban raw zeMemFree / zeMemAllocDevice outside l0_runtime.* so kernel_dispatch_cache_ is never left stale (#389)."""
+    raw_ze_pat = re.compile(r"\b(?:zeMemFree|zeMemAllocDevice)\s*\(")
+    bad = []
+    files = sorted(glob.glob(f"{ROOT}/src/**/*.cpp", recursive=True) + glob.glob(f"{ROOT}/src/**/*.hpp", recursive=True))
+    for path in files:
+        bn = os.path.basename(path)
+        if bn in ("l0_runtime.cpp", "l0_runtime.hpp"):
+            continue
+        raw = open(path).read()
+        nc = _blank_cpp_comments_and_strings(raw)
+        for m in raw_ze_pat.finditer(nc):
+            line_no = raw.count("\n", 0, m.start()) + 1
+            line = raw.splitlines()[line_no - 1].strip()
+            bad.append(f"{bn}:{line_no}: raw {m.group(0).rstrip('(').strip()} bypasses L0Runtime tracking & dispatch-cache invalidation: {line[:120]}")
+    l0_cpp = _blank_cpp_comments_and_strings(open(f"{ROOT}/src/l0_runtime.cpp").read())
+    for fn_name in ("free_device", "free_host", "free_imported_host"):
+        m = re.search(rf"\bL0Runtime::{fn_name}\s*\([^)]*\)\s*\{{", l0_cpp)
+        if not m:
+            bad.append(f"l0_runtime.cpp: L0Runtime::{fn_name} definition not found")
+            continue
+        body, _ = _extract_brace_block(l0_cpp, m.end() - 1)
+        if "kernel_dispatch_cache_.clear()" not in body:
+            bad.append(f"l0_runtime.cpp: L0Runtime::{fn_name} must clear kernel_dispatch_cache_ on free")
+    if bad:
+        raise AssertionError("Raw zeMemFree / dispatch-cache invalidation gate failed:\n  " + "\n  ".join(bad[:30]))
+    print(f"[PASS] Raw zeMemFree / dispatch-cache invalidation gate ({len(files)} src files, 0 raw frees outside l0_runtime.*)")
+
+
+def check_subgroup_reqd_size():
+    """Every kernel using subgroup ops must declare intel_reqd_sub_group_size(...) so Xe3 IGC cannot silently pick SIMD32."""
+    bad = []
+    sg_op_pat = re.compile(r"\b(intel_sub_group_\w+|sub_group_\w+|get_sub_group_\w+)\b")
+    kern_pat = re.compile(r"\b(?:__)?kernel\s+void\s+(\w+)\s*\(")
+    cl_files = sorted(glob.glob(f"{ROOT}/kernels/*.cl"))
+    for path in cl_files:
+        raw = open(path).read()
+        nc = _blank_cpp_comments_and_strings(raw)
+        rel = os.path.relpath(path, ROOT)
+        for m in kern_pat.finditer(nc):
+            name = m.group(1)
+            pre = nc[max(0, m.start() - 300):m.start()]
+            if "intel_reqd_sub_group_size" in pre:
+                continue
+            bstart = nc.find("{", m.end())
+            if bstart < 0:
+                continue
+            body, _ = _extract_brace_block(nc, bstart)
+            op = sg_op_pat.search(body)
+            if op:
+                line_no = raw.count("\n", 0, m.start()) + 1
+                bad.append(f"{rel}:{line_no}: {name} uses {op.group(1)} without __attribute__((intel_reqd_sub_group_size(...)))")
+    if bad:
+        raise AssertionError("Subgroup kernel missing intel_reqd_sub_group_size:\n  " + "\n  ".join(bad[:30]))
+    print(f"[PASS] Subgroup intel_reqd_sub_group_size gate ({len(cl_files)} .cl files, 0 unannotated subgroup kernels)")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
+    check_qwen38_gpu_test_abi()
     check_duplicate_cl_kernels()
     check_decode128_spill_coverage()
+    check_subgroup_reqd_size()
     check_cpp_warnings()
     check_install_sh()
     check_privacy()
     check_h2d_lifetimes()
     check_hot_decode_no_sync()
+    check_hot_path_no_raw_sleep()
+    check_no_raw_ze_mem_free()
     check_header_modularity_budget()
     check_docker_and_release_parity()
     check_tests_wired_into_ci()
@@ -1454,4 +1768,6 @@ if __name__ == "__main__":
     check_readme_hygiene()
     check_igc_dot_acc_sat_bug()
     check_igc_2d_block_vector_ptr_bug()
+    check_slm_reduction_result_slot()
+    check_qwen4_slot_tables_sized()
     print("ALL STATIC STABILITY GATES PASSED!")

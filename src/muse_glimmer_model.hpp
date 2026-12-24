@@ -42,7 +42,7 @@ struct MuseGlimmerOptions {
     std::string dflash_dir; // optional path to Muse DFlash-2 assistant directory
     int dflash_k = 15;      // default K=15 (block_size=16)
     bool verbose = false;
-    int batch_slots = 1; // opt-in single-GPU EXL3 text serving
+    int batch_slots = 1; // opt-in single-GPU continuous batching (2..32 slots across INT4 & EXL3)
 };
 
 struct MuseGlimmerStageState {
@@ -105,8 +105,20 @@ public:
     void commit_batch(const std::vector<int>& counts);
     void prefill_batch(Span span, const std::vector<int32_t>& tokens, int prompt_size,
                        std::vector<MuseGlimmerTopKRow>& rows,
-                       const MuseGlimmerVisionContext* vision = nullptr);
+                       const MuseGlimmerVisionContext* vision = nullptr,
+                       bool capture_dflash_full = false);
     int chunk_limit() const;
+    int slot_pos(int slot) const;
+    void reset_slot_kv(int slot);
+
+    // Zero-copy shared-prefix paged global KV (opt-in XE_MUSE_KV_ZEROCOPY=1).
+    bool kv_zc_enabled() const;
+    size_t zc_try_attach_prefix(int slot, const std::vector<int32_t>& prompt_tokens, int sys_prefix_tokens = 0);
+    void zc_publish_prefix(int slot, const std::vector<int32_t>& prompt_tokens, int full_end_tokens);
+    void zc_prepare_slot_write(int slot, int start_pos, int end_pos);
+    void zc_release_slot(int slot);
+    uint64_t zc_cache_bytes() const;
+    void zc_log_stats(const char* tag) const;
 
     // Core execution entry points
     int forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits,
@@ -154,6 +166,8 @@ public:
 
     StagePrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const StagePrefixSnap& snap);
+    StagePrefixSnap capture_slot_prefix_snapshot(int slot);
+    void restore_slot_prefix_snapshot(int slot, const StagePrefixSnap& snap);
     void rollback_kv(int keep_pos);
     void rollback(int keep_pos) { rollback_kv(keep_pos); }
     void reset_kv();
@@ -164,6 +178,7 @@ public:
     int dflash_max_k() const;
     int dflash_block_size() const;
     void dflash_reset();
+    void dflash_observe_tokens(const int32_t* ids, int n);
     void dflash_ingest_last(int pos0, int n_rows, int row_offset = 0);
     void dflash_ingest_host_taps(int pos0, int n_rows,
                                  const std::vector<std::pair<int, std::vector<uint16_t>>>& taps_host,

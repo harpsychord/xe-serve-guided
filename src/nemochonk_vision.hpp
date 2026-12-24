@@ -13,6 +13,7 @@
 // The stem, merger and adapter (~68 MB) always live in VRAM.
 
 #include "nemochonk_vision_cpu.hpp"
+#include "qwen4_image_cache.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -26,14 +27,15 @@ class L0Runtime;
 
 struct NcImageEmbeds {
     int cols = 0, rows = 0;
-    uint64_t content_hash = 0;
-    std::vector<uint16_t> embeds_bf16; // [rows * cols, text_dim]
+    Qwen4ImageCache::Embeddings embeds_bf16; // [rows * cols, text_dim]
 };
 
 class NemoChonkVisionEncoder {
 public:
-    // params.json declares a vision_encoder and the checkpoint carries its patch conv weights.
+    // Consolidated or HF EXL3 configuration with a matching patch convolution.
     static bool has_vision_weights(const std::string& model_dir);
+    // Validate the embedded tower before reserving VRAM. No weight conversion or GPU allocation.
+    static void validate_exl3(const std::string& model_dir, const NcVisionConfig& cfg);
     // The optional nemochonk_vision kernel module (AOT .bin or portable .spv) is in kernel_dir.
     static bool kernels_present(const std::string& kernel_dir);
     // VRAM this encoder needs at peak (resident weights + arena + the largest image's scratch), for the
@@ -41,7 +43,7 @@ public:
     static uint64_t planned_vram_bytes(const NcVisionConfig& cfg, bool resident_weights);
 
     NemoChonkVisionEncoder(L0Runtime& rt, const std::string& kernel_dir, const std::string& model_dir,
-                           bool resident_weights);
+                           bool resident_weights, size_t cache_bytes = Qwen4ImageCache::default_capacity_bytes);
     ~NemoChonkVisionEncoder();
     NemoChonkVisionEncoder(const NemoChonkVisionEncoder&) = delete;
     NemoChonkVisionEncoder& operator=(const NemoChonkVisionEncoder&) = delete;
@@ -51,6 +53,7 @@ public:
                      std::string& err) const;
     NcImageEmbeds encode_image(const uint8_t* bytes, size_t len);
 
+    Qwen4ImageCache::Stats image_cache_stats() const;
     const NcVisionConfig& config() const;
     bool resident_weights() const;
     uint64_t host_weight_bytes() const;

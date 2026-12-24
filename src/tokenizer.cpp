@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <queue>
@@ -2276,7 +2277,7 @@ bool Tokenizer::is_supported_role(const std::string& role) {
 
 bool Tokenizer::supports_tool_calling(const std::string& model_family) const {
     if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
-    return model_family == "gemma4" || model_family == "deepseek_v41" || model_family == "deepseek_v41_text" ||
+    return model_family == "lfm3" || model_family == "gemma4" || model_family == "deepseek_v41" || model_family == "deepseek_v41_text" ||
            model_family == "glm5_next" || model_family == "glm5_next_text" ||
            model_family == "nemotron_h" || model_family == "nemotron_h_cascade3" ||
            model_family == "nemochonk" || model_family == "nemochonk_text" || model_family == "mistral5" || model_family == "mistral_large5" ||
@@ -3062,6 +3063,236 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         }
     };
 
+    if (model_family == "lfm3") {
+        // LiquidAI LFM3 chat_template.jinja: ChatML turns, an optional leading system turn whose tools live in
+        // <tools> lines, assistant reasoning as <think>...</think>, and XML <function>/<parameter> tool calls.
+        auto json_ascii_escape = [](const std::string& in) {
+            std::string out;
+            out.push_back('"');
+            auto hex4 = [&out](uint32_t v) {
+                static const char* h = "0123456789abcdef";
+                out += "\\u";
+                out.push_back(h[(v >> 12) & 15]); out.push_back(h[(v >> 8) & 15]);
+                out.push_back(h[(v >> 4) & 15]);  out.push_back(h[v & 15]);
+            };
+            for (size_t i = 0; i < in.size();) {
+                const unsigned char c = (unsigned char)in[i];
+                if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back((char)c); ++i; continue; }
+                if (c == '\b') { out += "\\b"; ++i; continue; }
+                if (c == '\f') { out += "\\f"; ++i; continue; }
+                if (c == '\n') { out += "\\n"; ++i; continue; }
+                if (c == '\r') { out += "\\r"; ++i; continue; }
+                if (c == '\t') { out += "\\t"; ++i; continue; }
+                if (c < 0x20) { hex4(c); ++i; continue; }
+                if (c < 0x80) { out.push_back((char)c); ++i; continue; }
+                size_t j = i;
+                uint32_t cp = utf8_next(in, j);
+                if (cp >= 0x10000) {
+                    cp -= 0x10000;
+                    hex4(0xD800 + (cp >> 10));
+                    hex4(0xDC00 + (cp & 1023));
+                } else {
+                    hex4(cp);
+                }
+                i = j;
+            }
+            out.push_back('"');
+            return out;
+        };
+        std::function<std::string(const JsonVal&)> jinja_json;
+        jinja_json = [&](const JsonVal& v) -> std::string {
+            switch (v.type) {
+                case JsonVal::Null: return "null";
+                case JsonVal::Bool: return v.b ? "true" : "false";
+                case JsonVal::Number: return json_number_py(v);
+                case JsonVal::String: return json_ascii_escape(v.str);
+                case JsonVal::Array: {
+                    std::string out = "[";
+                    for (size_t i = 0; i < v.arr.size(); ++i) {
+                        if (i) out += ", ";
+                        out += jinja_json(v.arr[i]);
+                    }
+                    out.push_back(']');
+                    return out;
+                }
+                case JsonVal::Object: {
+                    // Transformers renders this template with json.dumps insertion order (Jinja's sort_keys
+                    // policy is not enabled). JsonParser::Order::All retains that order in key_order.
+                    std::string out = "{";
+                    bool first = true;
+                    std::unordered_set<std::string_view> seen;
+                    auto emit = [&](const std::string& key, const JsonVal& val) {
+                        if (!seen.insert(key).second) return;
+                        if (!first) out += ", ";
+                        first = false;
+                        out += json_ascii_escape(key);
+                        out += ": ";
+                        out += jinja_json(val);
+                    };
+                    for (const auto& key : v.key_order) {
+                        auto it = v.obj.find(key);
+                        if (it != v.obj.end()) emit(it->first, it->second);
+                    }
+                    for (const auto& kv : v.obj) emit(kv.first, kv.second);
+                    out.push_back('}');
+                    return out;
+                }
+            }
+            return "null";
+        };
+        auto tool_fn_json = [&](const std::string& tool_json) {
+            JsonVal tool;
+            if (!JsonParser::try_parse_strict(tool_json, tool, false, JsonParser::Order::All) || tool.type != JsonVal::Object)
+                throw std::invalid_argument("lfm3 chat template: a tool is not a JSON object");
+            const JsonVal& fn = tool.has("function") ? tool.at("function") : tool;
+            if (fn.type != JsonVal::Object || !fn.has("name") || fn.at("name").type != JsonVal::String)
+                throw std::invalid_argument("lfm3 chat template: a tool has no function name");
+            std::string out = "{";
+            bool first = true;
+            std::unordered_set<std::string_view> seen;
+            auto emit = [&](const std::string& k, const JsonVal& v) {
+                if (k == "defer_loading" || !seen.insert(k).second) return;
+                if (!first) out += ", ";
+                first = false;
+                out += json_ascii_escape(k);
+                out += ": ";
+                out += jinja_json(v);
+            };
+            for (const auto& k : fn.key_order) {
+                auto it = fn.obj.find(k);
+                if (it != fn.obj.end()) emit(it->first, it->second);
+            }
+            for (const auto& kv : fn.obj) emit(kv.first, kv.second);
+            out.push_back('}');
+            return out;
+        };
+        auto render_value = [&](const JsonVal& v) -> std::string {
+            if (v.type == JsonVal::String) return v.str;
+            if (v.type == JsonVal::Bool) return v.b ? "true" : "false";
+            if (v.type == JsonVal::Null) return "null";
+            if (v.type == JsonVal::Object || v.type == JsonVal::Array) return jinja_json(v);
+            return json_number_py(v);
+        };
+
+        sp("<|startoftext|>");
+        size_t first = 0;
+        std::string system_prompt;
+        if (!messages.empty() && messages[0].role == "system") {
+            system_prompt = messages[0].content;
+            first = 1;
+        }
+        if (!opt.tools_json.empty()) {
+            std::string lines;
+            for (size_t i = 0; i < opt.tools_json.size(); ++i) {
+                if (i) lines += "\n";
+                lines += tool_fn_json(opt.tools_json[i]);
+            }
+            system_prompt += (system_prompt.empty() ? "" : "\n\n") + std::string("<tools>\n") + lines + "\n</tools>";
+        }
+        if (!system_prompt.empty()) {
+            sp("<|im_start|>system\n");
+            // The tools markup is template-owned, while the original system text is request data. Splitting here is
+            // token-exact because encode_spans joins the pieces before BPE.
+            const size_t tools_at = system_prompt.find("<tools>\n");
+            if (!opt.tools_json.empty() && tools_at != std::string::npos) {
+                dt(system_prompt.substr(0, tools_at));
+                sp(system_prompt.substr(tools_at));
+            } else {
+                dt(system_prompt);
+            }
+            sp("<|im_end|>\n");
+        }
+
+        int last_user = -1;
+        for (size_t i = first; i < messages.size(); ++i) if (messages[i].role == "user") last_user = (int)(i - first);
+        for (size_t mi = first; mi < messages.size(); ++mi) {
+            const ChatMessage& m = messages[mi];
+            const int rel = (int)(mi - first);
+            sp("<|im_start|>" + m.role + "\n");
+            if (m.role == "assistant") {
+                const bool keep = rel > last_user;  // LFM3 official template defaults preserve_thinking=false
+                if (!m.reasoning.empty() && keep) {
+                    sp("<think>");
+                    dt(m.reasoning);
+                    sp("</think>");
+                } else if (keep && m.content.find("</think>") == std::string::npos) {
+                    sp("<think></think>");
+                }
+                std::string content = m.content;
+                if (!keep) {
+                    const size_t close = content.rfind("</think>");
+                    if (close != std::string::npos) {
+                        content = content.substr(close + 8);
+                        const size_t b0 = content.find_first_not_of(" \t\n\r\f\v");
+                        content = (b0 == std::string::npos) ? std::string() : content.substr(b0);
+                    }
+                    content = "<think></think>" + content;
+                    if (content == "<think></think>") {
+                        sp("<think></think>");
+                        content.clear();
+                    } else if (content.rfind("<think></think>", 0) == 0) {
+                        sp("<think></think>");
+                        content.erase(0, 15);
+                    }
+                }
+                dt(content);
+                for (size_t tci = 0; tci < m.tool_calls.size(); ++tci) {
+                    const auto& tc = m.tool_calls[tci];
+                    if (tc.name.empty()) throw std::invalid_argument("lfm3 chat template: tool call missing function name");
+                    if (tci) sp("\n\n");
+                    sp("<tool_call>\n<function=");
+                    dt(tc.name);
+                    sp(">\n");
+                    JsonVal args;
+                    if (!tc.arguments_json.empty() &&
+                        JsonParser::try_parse_strict(tc.arguments_json, args, false, JsonParser::Order::All) &&
+                        args.type == JsonVal::Object) {
+                        std::vector<std::string> keys;
+                        for (const auto& k : args.key_order)
+                            if (args.obj.count(k) && std::ranges::find(keys, k) == keys.end()) keys.push_back(k);
+                        for (const auto& kv : args.obj)
+                            if (std::ranges::find(keys, kv.first) == keys.end()) keys.push_back(kv.first);
+                        for (const auto& key : keys) {
+                            sp("<parameter=");
+                            dt(key);
+                            sp(">\n");
+                            dt(render_value(args.obj.at(key)) + "\n");
+                            sp("</parameter>\n");
+                        }
+                    }
+                    sp("</function>\n</tool_call>");
+                }
+            } else if (m.role == "tool") {
+                if (m.content.find("<tool_response>") != std::string::npos) {
+                    dt(m.content);
+                } else {
+                    sp("<tool_response>\n");
+                    dt(m.content + "\n");
+                    sp("</tool_response>");
+                }
+            } else if (m.role == "user" || m.role == "system" || m.role == "developer") {
+                dt(m.content);
+            } else {
+                throw std::invalid_argument("lfm3 chat template: unsupported role '" + m.role + "'");
+            }
+            sp("<|im_end|>\n");
+        }
+        if (add_gen) {
+            sp("<|im_start|>assistant\n");
+            sp(thinking ? "<think>" : "<think></think>");
+            if (!thinking && !opt.tools_json.empty()) {
+                if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
+                    sp("<tool_call>\n<function=");
+                    dt(opt.tool_choice_name);
+                    sp(">\n");
+                } else if (opt.tool_choice_mode == "required") {
+                    sp("<tool_call>\n");
+                }
+            }
+        }
+        return;
+    }
+
     if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") {
         // Matches Qwen/Qwen4-35B-A3B chat_template.jinja & encoding_qwen4.py byte-for-byte
         const char* effort_word = !thinking ? "off"
@@ -3771,8 +4002,19 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                 sp("<|message|><atem:function_calls>\n<atem:invoke name=\"");
                 dt(muse_esc_attr(opt.tool_choice_name));
                 sp("\">\n");
+            } else if (!thinking && !opt.tools_json.empty() && opt.tool_choice_mode == "required") {
+                // tool_choice "required" (xe-serve extension), thinking off only: open the recipient header so the
+                // model names one of the declared tools and writes `<name><|message|><atem:function_calls>...`.
+                // The vocabulary merges "=user" and "=self", so after the bare "=" token neither is reachable.
+                // With thinking on that would also cut the to=self reasoning block, so that prompt stays as it was.
+                sp(" to=");
             } else if (!thinking && opt.tools_json.empty() && opt.tool_choice_mode != "required") {
                 sp(" to=user<|message|>");
+            } else if (!thinking) {
+                // Thinking off with tools: a to=user route would end the turn and lose tool calls,
+                // so close an empty reasoning block instead — the model continues the turn
+                // (to=commentary / to=tool / to=user) without spending to=self tokens.
+                sp(" to=self<|message|><|eom|>");
             }
         }
         return;
@@ -3789,7 +4031,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         bool first_user_seen = false;
         // mistral-common encode_user_content: text and image chunks in request order; each image is
         // ([IMG] x cols + [IMG_BREAK]) x rows with the final [IMG_BREAK] replaced by [IMG_END].
-        auto emit_nc_user_content = [&](const ChatMessage& msg) {
+        auto emit_nc_content = [&](const ChatMessage& msg) {
             if (msg.parts.empty()) {
                 dt(msg.content);
                 return;
@@ -3798,7 +4040,17 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
             const int32_t img_id = token_to_id("[IMG]");
             const int32_t brk_id = token_to_id("[IMG_BREAK]");
             const int32_t end_id = token_to_id("[IMG_END]");
-            for (const auto& part : msg.parts) {
+            // Tekken v15 inherits v13 tool encoding. A single trailing image
+            // follows the reference's force_img_first rule; interleaved images
+            // keep their order and the request's original image indices.
+            const auto& parts = msg.parts;
+            const bool image_first = msg.role == "tool" && parts.size() > 1 &&
+                parts.back().kind == ChatContentPart::Kind::Image &&
+                std::all_of(parts.begin(), parts.end() - 1, [](const auto& p) {
+                    return p.kind == ChatContentPart::Kind::Text;
+                });
+            for (size_t i = 0; i < parts.size(); ++i) {
+                const auto& part = image_first ? parts[i == 0 ? parts.size() - 1 : i - 1] : parts[i];
                 if (part.kind == ChatContentPart::Kind::Text) {
                     dt(part.text);
                     continue;
@@ -3848,6 +4100,10 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
             }
         };
 
+        int last_user_idx = -1;
+        for (size_t mi = 0; mi < messages.size(); ++mi) {
+            if (messages[mi].role == "user") last_user_idx = (int)mi;
+        }
         for (size_t mi = 0; mi < messages.size(); ++mi) {
             const auto& m = messages[mi];
             if (m.role == "system" || m.role == "developer") {
@@ -3860,7 +4116,10 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                     emit_tools_and_settings();
                 }
                 sp("[INST]");
-                emit_nc_user_content(m);
+                emit_nc_content(m);
+                if ((int)mi == last_user_idx && opt.add_generation_prompt && opt.tool_choice_mode == "required") {
+                    dt("\n\nYou MUST call at least one of the provided functions in your response.");
+                }
                 sp("[/INST]");
             } else if (m.role == "assistant") {
                 if (!m.reasoning.empty()) {
@@ -3886,7 +4145,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                 sp("</s>");
             } else if (m.role == "tool") {
                 sp("[TOOL_RESULTS]");
-                dt(m.content);
+                emit_nc_content(m);
                 sp("[/TOOL_RESULTS]");
             } else {
                 throw std::invalid_argument("nemochonk chat template: unsupported role '" + m.role + "'");
@@ -4325,6 +4584,7 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
         if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
             return "<atem:function_calls>\n<atem:invoke name=\"" + muse_esc_attr(opt.tool_choice_name) + "\">\n";
         }
+        // "required" (thinking off) only opens the recipient header in the prompt; the whole call body is generated.
         return "";
     }
     if (model_family == "nemochonk" || model_family == "nemochonk_text" ||
@@ -4345,6 +4605,12 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
     // With thinking on the template opens a reasoning block (render_chat_spans), which the model closes before any call.
     if (opt.enable_thinking && opt.effort != ThinkEffort::Off && (model_family == "gemma4" || token_to_id("<think>") >= 0))
         return "";
+    if (model_family == "lfm3") {
+        if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty())
+            return "<tool_call>\n<function=" + opt.tool_choice_name + ">\n";
+        if (opt.tool_choice_mode == "required") return "<tool_call>\n";
+        return "";
+    }
     if (model_family == "deepseek_v41" || model_family == "deepseek_v41_text") {
         // render_deepseek_v41 writes "\n\n" before this, as the template does before an assistant turn's calls block.
         const std::string open = "<" + kDsml + " calls>\n<" + kDsml + " invoke name=\"";
@@ -4744,6 +5010,14 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, c
             const size_t to_pos = hdr.rfind("to=");
             if (to_pos != std::string::npos) {
                 recipient = py_strip(hdr.substr(to_pos + 3));
+            } else {
+                // A prompt that already ends with " to=" (tool_choice "required") leaves only the bare recipient
+                // in the generated header, e.g. "get_weather" or "self".
+                const std::string bare = py_strip(hdr);
+                if (!bare.empty() && bare.find("<|") == std::string::npos &&
+                    bare.find_first_of(" \t\r\n") == std::string::npos) {
+                    recipient = bare;
+                }
             }
             if (recipient == "self") {
                 muse_state_ = MuseState::BodySelf;

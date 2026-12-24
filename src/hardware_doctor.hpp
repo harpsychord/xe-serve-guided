@@ -6,8 +6,10 @@
 // Every Linux input root is injectable, so the complete diagnostic matrix is CPU-testable
 // against synthetic sysfs/procfs/dev fixtures without root, a GPU, or Level Zero.
 
+#include "platform_compat.hpp"
 #include "device_topology.hpp"
 #include "hardware_policy.hpp"
+#include "pcie_root_port_reader.hpp"
 #include "json_mini.hpp"
 #include "version.hpp"
 
@@ -331,17 +333,11 @@ struct GpuSysInfo {
     std::string driver;
     std::string arch;
     bool battlemage = false;
+    bool xe_igpu = false;
 };
 
-inline std::string battlemage_arch(uint32_t device) {
-    // Match L0Runtime device-ID classification (src/l0_runtime.cpp):
-    //   0xE20x / 0xE21x -> bmg_g21 (Arc B570 / B580 / Pro B50 / Pro B60)
-    //   0xE22x          -> bmg_g31 (Arc Pro B65 / B65 Super / Pro B70, incl. 0xE223)
-    const uint32_t masked = device & 0xFFF0u;
-    if (masked == 0xE200u || masked == 0xE210u) return "bmg_g21";
-    if (masked == 0xE220u) return "bmg_g31";
-    return {};
-}
+using xe2::battlemage_arch;
+using xe2::integrated_xe_arch;
 
 inline std::vector<GpuSysInfo> scan_intel_gpus(const std::string& sys_root) {
     std::vector<GpuSysInfo> out;
@@ -366,6 +362,10 @@ inline std::vector<GpuSysInfo> scan_intel_gpus(const std::string& sys_root) {
         if (!sl_ec) g.driver = driver.filename().string();
         g.arch = battlemage_arch(g.device);
         g.battlemage = !g.arch.empty();
+        if (!g.battlemage) {
+            g.arch = integrated_xe_arch(g.device);
+            g.xe_igpu = !g.arch.empty();
+        }
         out.push_back(std::move(g));
     }
     std::sort(out.begin(), out.end(), [](const GpuSysInfo& a, const GpuSysInfo& b) { return a.card < b.card; });
@@ -396,10 +396,8 @@ inline bool connector_state_known(const std::string& sys_root, const std::string
 }
 
 inline double parse_link_speed(const std::string& s) {
-    std::istringstream is(s);
     double v = 0.0;
-    is >> v;
-    return is ? v : 0.0;
+    return xe2::pcie::parse_link_speed_gtps(s, v) ? v : 0.0;
 }
 
 inline int parse_link_width(const std::string& s) {
@@ -424,33 +422,25 @@ struct PcieLink {
     bool via_bridge = false;   // the values come from an upstream port, not the endpoint
 };
 
-inline PcieLink read_pcie_link_at(const fs::path& dir) {
-    PcieLink l;
-    l.cur_speed_s = read_trimmed(dir / "current_link_speed");
+inline void read_pcie_max_link_at(const fs::path& dir, PcieLink& l) {
     l.max_speed_s = read_trimmed(dir / "max_link_speed");
-    l.cur_width = parse_link_width(read_trimmed(dir / "current_link_width"));
     l.max_width = parse_link_width(read_trimmed(dir / "max_link_width"));
-    return l;
 }
 
 inline PcieLink read_pcie_link(const fs::path& device_path) {
-    PcieLink l = read_pcie_link_at(device_path);
-    const double max_speed = parse_link_speed(l.max_speed_s);
-    if (!hwpolicy::is_virtual_bridge_link(max_speed, l.max_width)) return l;
-    std::error_code ec;
-    fs::path p = fs::canonical(device_path, ec);
-    if (ec) return l;
-    for (int level = 0; level < 3; ++level) {
-        const fs::path parent = p.parent_path();
-        if (parent.empty() || parent == p) break;
-        p = parent;
-        PcieLink up = read_pcie_link_at(p);
-        const double up_speed = parse_link_speed(up.max_speed_s);
-        if (up.max_width == 0 && up_speed <= 0.0) break;   // left the PCI tree
-        if (!hwpolicy::is_virtual_bridge_link(up_speed, up.max_width)) {
-            up.via_bridge = true;
-            return up;
-        }
+    // Select the directory by negotiated *current* link state. The endpoint can expose the
+    // Battlemage low-power 2.5 GT/s x1 sentinel even when max_link_* truthfully describes the
+    // physical slot; judging the sentinel from max_link_* therefore misses exactly the case that
+    // needs the parent root/upstream port. pcie_root_port_reader walks PCI-function ancestors and
+    // fails closed if no non-sentinel current link exists.
+    const xe2::pcie::LinkTelemetry telemetry = xe2::pcie::read_pcie_link_telemetry(device_path);
+    const fs::path selected = telemetry.selected_path.empty() ? device_path : telemetry.selected_path;
+    PcieLink l;
+    read_pcie_max_link_at(selected, l);
+    if (telemetry.valid() && telemetry.source != xe2::pcie::LinkSource::EndpointSentinelUnresolved) {
+        l.cur_speed_s = telemetry.speed_text;
+        l.cur_width = telemetry.lanes;
+        l.via_bridge = telemetry.source == xe2::pcie::LinkSource::ParentBridge;
     }
     return l;
 }
@@ -695,17 +685,17 @@ inline bool probe_odirect(const fs::path& dir, std::string& error) {
         return false;
     }
     std::memset(aligned, 0, 4096);
-    const int fd = ::open(probe.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_DIRECT, 0600);
+    const int fd = ::open(probe.string().c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_DIRECT, 0600);
     if (fd < 0) {
         error = std::strerror(errno);
-        std::free(aligned);
+        xe_aligned_free(aligned);
         return false;
     }
-    ::unlink(probe.c_str());
+    ::unlink(probe.string().c_str());
     const ssize_t n = ::write(fd, aligned, 4096);
     const int write_errno = errno;
     ::close(fd);
-    std::free(aligned);
+    xe_aligned_free(aligned);
     if (n != 4096) {
         error = n < 0 ? std::strerror(write_errno) : "short O_DIRECT write";
         return false;
@@ -720,7 +710,7 @@ inline bool probe_odirect(const fs::path& dir, std::string& error) {
 inline hwpolicy::GpuTopology gpu_topology(const std::vector<GpuSysInfo>& gpus) {
     hwpolicy::GpuTopology t;
     for (const auto& g : gpus) {
-        if (!g.battlemage) continue;
+        if (!g.battlemage && !g.xe_igpu) continue;
         uint64_t vram = read_u64_file(g.device_path / "mem_info_vram_total");
         if (vram == 0) vram = read_u64_file(g.card_path / "mem_info_vram_total");
         if (vram == 0) vram = known_vram_bytes(g.device);   // the xe driver does not expose mem_info_vram_total
@@ -730,9 +720,7 @@ inline hwpolicy::GpuTopology gpu_topology(const std::vector<GpuSysInfo>& gpus) {
         }
         if (t.count == 0) {
             t.arch = g.arch;
-            const PcieLink link = read_pcie_link(g.device_path);
-            t.pcie_gt_s = parse_link_speed(link.cur_speed_s);
-            t.pcie_width = link.cur_width;
+            if (!g.xe_igpu) { const PcieLink l = read_pcie_link(g.device_path); t.pcie_gt_s = parse_link_speed(l.cur_speed_s); t.pcie_width = l.cur_width; }
         }
         ++t.count;
         if (vram > 0 && (t.vram_bytes == 0 || vram < t.vram_bytes)) t.vram_bytes = vram;
@@ -835,6 +823,11 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
     for (const auto& ent : fs::directory_iterator(dir, ec)) {
         if (ent.path().extension() == ".safetensors") m.weights_bytes += fs::file_size(ent.path(), ec);
     }
+    m.routed_expert_bytes = hwpolicy::scan_safetensors_expert_bytes(dir); m.ngram_sidecar_bytes = hwpolicy::ngram_sidecar_file_bytes(dir);
+    const auto has_mtp = [](const JsonVal& v) {
+        return v.type == JsonVal::Object && (v.has("mtp") || (v.has("mtp_num_hidden_layers") && v.at("mtp_num_hidden_layers").as_int() > 0));
+    };
+    m.embedded_mtp = has_mtp(cfg) || (cfg.has("text_config") && has_mtp(cfg.at("text_config")));
     const uint64_t vram_total = gpu.vram_bytes * static_cast<uint64_t>(std::max(0, gpu.count));
     const uint64_t usable = vram_total / 100ULL * 85ULL;   // keep ~15% of VRAM for KV, scratch and activations
     if (m.moe && vram_total > 0 && m.weights_bytes > usable) {
@@ -938,17 +931,25 @@ inline Report collect_report(const Options& input_opts) {
 
     const std::vector<GpuSysInfo> gpus = scan_intel_gpus(sys);
     int battlemage_count = 0;
-    for (const auto& g : gpus) if (g.battlemage) ++battlemage_count;
+    int xe_igpu_count = 0;
+    for (const auto& g : gpus) {
+        if (g.battlemage) ++battlemage_count;
+        if (g.xe_igpu) ++xe_igpu_count;
+    }
     if (gpus.empty()) {
         add_check(r, "gpu.intel", "gpu", Status::Fail,
                   "No Intel GPU found in sysfs",
                   "No PCI device with vendor 0x8086 was found under " + sys + "/class/drm.",
                   "Check `lspci -nnk | grep -A3 -E 'VGA|3D|Display'` and enable the Arc GPU in BIOS/firmware.");
-    } else if (battlemage_count == 0) {
+    } else if (battlemage_count == 0 && xe_igpu_count == 0) {
         add_check(r, "gpu.battlemage", "gpu", Status::Fail,
-                  "Intel display hardware is present, but no Arc Battlemage GPU was detected",
-                  "xe-serve supports Arc B570/B580 and Arc Pro B50/B60/B65/B70 Xe2 cards.",
-                  "Use a supported Battlemage card, or run xe-serve on the host that has it installed.");
+                  "Intel display hardware is present, but no supported Arc GPU was detected",
+                  "xe-serve supports Arc B570/B580, Arc Pro B50/B60/B65/B70 (Xe2), and Lunar Lake / Panther Lake Xe2/Xe3 iGPUs.",
+                  "Use a supported Intel Arc GPU, or run xe-serve on the host that has it installed.");
+    } else if (battlemage_count == 0) {
+        add_check(r, "gpu.xe_igpu", "gpu", Status::Pass,
+                  std::to_string(xe_igpu_count) + " Intel Arc Xe2/Xe3 integrated GPU" + (xe_igpu_count == 1 ? "" : "s") + " detected (SPIR-V JIT / UMA)",
+                  "Lunar Lake (lnl_m) / Panther Lake (ptl) PCI IDs are visible in sysfs; kernels compile via portable SPIR-V JIT.");
     } else {
         add_check(r, "gpu.battlemage", "gpu", Status::Pass,
                   std::to_string(battlemage_count) + " Intel Arc Battlemage GPU" + (battlemage_count == 1 ? "" : "s") + " detected",
@@ -964,7 +965,7 @@ inline Report collect_report(const Options& input_opts) {
     }
 
     for (const auto& g : gpus) {
-        if (!g.battlemage) continue;
+        if (!g.battlemage && !g.xe_igpu) continue;
         const std::string prefix = "gpu." + g.card;
         if (g.driver == "xe") {
             add_check(r, prefix + ".driver", "driver", Status::Pass,
@@ -1000,6 +1001,8 @@ inline Report collect_report(const Options& input_opts) {
                       g.card + " has no connected display output",
                       "The inference GPU is not driving a monitor.");
         }
+
+        if (g.xe_igpu) continue;
 
         const PcieLink link = read_pcie_link(g.device_path);
         const std::string& cur_speed_s = link.cur_speed_s;
@@ -1225,10 +1228,11 @@ inline Report collect_report(const Options& input_opts) {
         const auto source = mount_source_for_path(path, proc + "/mounts", &type);
         if (type != "zfs") return source;
         // st_blksize is an I/O hint, not a query of the dataset property.
-        struct stat st {};
-        uint64_t bytes = 0;
+        struct stat st {}; uint64_t bytes = 0;
         if (opt.block_size_probe) bytes = opt.block_size_probe(path);
+#if !defined(_WIN32)
         else if (::stat(path.c_str(), &st) == 0 && st.st_blksize > 0) bytes = st.st_blksize;
+#endif
         if (!bytes) return source;
         const bool large = bytes > 16384;
         add_check(r, id, "storage", large ? Status::Warn : Status::Pass,
@@ -1254,7 +1258,7 @@ inline Report collect_report(const Options& input_opts) {
             double free_gib = 0.0;
             if (opt.storage_free_probe) {
                 free_gib = static_cast<double>(opt.storage_free_probe(anc.string())) / 1073741824.0;
-            } else if (::statvfs(anc.c_str(), &vfs) == 0) {
+            } else if (::statvfs(anc.string().c_str(), &vfs) == 0) {
                 free_gib = static_cast<double>(vfs.f_bavail) * static_cast<double>(vfs.f_frsize) / 1073741824.0;
             }
             const std::string source = check_mount(anc.string(), "storage.zfs_recordsize");
@@ -1438,7 +1442,7 @@ inline Report collect_report(const Options& input_opts) {
                       "Run on an AVX2-or-newer x86-64 host to use --moe-cpu-cold.");
         } else {
             add_check(r, "cpu.isa", "cpu", Status::Pass, "CPU: " + cpu_line.str(),
-                      std::string("CPU-cold kernels run the ") + hwpolicy::cpu_isa_name(hwpolicy::cpu_cold_kernel_isa(topo.cpu.isa)) + " path.");
+                      std::string("CPU-cold kernels run the ") + hwpolicy::cpu_isa_name(topo.cpu.isa) + " path.");
         }
 
         if (topo.cpu.logical_cores > 0 && topo.cpu.isa != hwpolicy::CpuIsa::Scalar && topo.mem.budget > (3ULL << 30)) {
@@ -1572,7 +1576,7 @@ inline std::string policy_json(const PolicyReport& p) {
     std::string o;
     o += "  \"hardware\": {\n";
     o += "    \"cpu\": {\"isa\": " + json_escape(hwpolicy::cpu_isa_name(t.cpu.isa)) +
-         ", \"cpu_cold_kernel_isa\": " + json_escape(hwpolicy::cpu_isa_name(hwpolicy::cpu_cold_kernel_isa(t.cpu.isa))) +
+         ", \"cpu_cold_kernel_isa\": " + json_escape(hwpolicy::cpu_isa_name(t.cpu.isa)) +
          ", \"logical_cores\": " + std::to_string(t.cpu.logical_cores) +
          ", \"physical_cores\": " + std::to_string(t.cpu.physical_cores) +
          ", \"l3_mib\": " + std::to_string(t.cpu.l3_bytes >> 20) + "},\n";

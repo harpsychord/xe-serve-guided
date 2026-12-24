@@ -15,6 +15,11 @@ on:
 permissions:
   contents: write
 
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 1G
+  CCACHE_COMPRESS: "1"
+
 jobs:
   prebuilt-linux-x86_64:
     runs-on: ubuntu-24.04
@@ -39,10 +44,20 @@ jobs:
         with:
           ref: ${{ steps.rel.outputs.tag }}
 
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ccache-release-bundle-${{ runner.os }}-${{ hashFiles('src/**', 'CMakeLists.txt') }}
+          restore-keys: |
+            ccache-release-bundle-${{ runner.os }}-
+
       - name: Install build toolchain & Level-Zero headers
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq g++ cmake ninja-build lld libze-dev curl tar gzip
+          sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev curl tar gzip
 
       - name: Resolve kernel pack metadata from install.sh
         id: pack

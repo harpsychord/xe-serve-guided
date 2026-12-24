@@ -24,6 +24,20 @@ class StructuredVocabulary;
 class Sampler;
 struct SamplingParams;
 
+// Opaque process-wide runtime for descriptor-confined live-repository constraints.
+// Implementations are private to structured_output.cpp; servers construct one runtime
+// per tokenizer/repository root and pass it to every constrained StructuredOutput.
+class LiveRepoConstraintRuntime {
+public:
+    virtual ~LiveRepoConstraintRuntime() = default;
+};
+
+// Creates a fail-closed live-repository runtime rooted at an existing directory.
+// The root is pinned as an already-open directory file descriptor; all constrained
+// file opens use beneath/no-symlink descriptor resolution.
+std::shared_ptr<LiveRepoConstraintRuntime> create_live_repo_runtime(const Tokenizer& tokenizer,
+                                                                    const std::string& root);
+
 struct StructuredConstraintSpec {
     enum class Mode { None, JsonObject, JsonSchema, HeaderPrefix };
     Mode mode = Mode::None;
@@ -57,7 +71,8 @@ class StructuredOutput {
 public:
     StructuredOutput(const StructuredConstraintSpec& spec, const Tokenizer& tokenizer,
                      std::shared_ptr<const StructuredVocabulary> vocabulary, bool starts_in_thinking,
-                     std::string_view thinking_end = "</think>", int thinking_start = -1);
+                     std::string_view thinking_end = "</think>", int thinking_start = -1,
+                     std::shared_ptr<LiveRepoConstraintRuntime> live_repo = nullptr);
     ~StructuredOutput();
 
     // True when this instance enforces the ADR-009 reply-header prefix constraint instead of a
@@ -71,6 +86,9 @@ public:
         int current = 0;
         std::string pending;
         std::string text;
+        // Type-erased deep copy of the live-repository controller. It is created and
+        // interpreted only inside structured_output.cpp, keeping the public ABI opaque.
+        std::shared_ptr<void> live_state;
     };
     Checkpoint save_state() const;
     void restore_state(const Checkpoint& checkpoint);

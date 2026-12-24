@@ -11,6 +11,7 @@
 #include "tokenizer.hpp"
 #include "version.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -39,6 +40,10 @@ struct GenerateRequest {
     std::shared_ptr<xe2::StructuredOutput> structured;
     std::vector<std::string> stop_strings;
     bool stop_on_eos = true;
+    // Optional xe-serve scheduling hint parsed from x_priority. 1.0 is the
+    // ordinary default; experimental DP swarm allocation uses it only when
+    // explicitly enabled, so the uniform scheduler remains unchanged.
+    double priority_weight = 1.0;
     // Polled by backends on their owning thread between prefill chunks / queue waits: true means the
     // client is gone or the server is stopping, so the slot can be released before the first token.
     std::function<bool()> abort_probe;
@@ -55,7 +60,17 @@ struct GenerateRequest {
     int thinking_close_id = -1;
     // Tool requests on <think> families: the <tool_call> token, which also ends a reasoning block; -1 = none.
     int thinking_tool_call_id = -1;
+    // Anthropic Messages only: the request carries explicit cache_control breakpoints. The backend
+    // publishes the resolved prefix-hit length here as soon as admission/lookup knows it (-1 = unknown).
+    bool cache_control_present = false;
+    std::shared_ptr<std::atomic<int>> cache_read_tokens;
 };
+
+// Backends call this when prefix-cache lookup resolves. It is deliberately atomic: continuous
+// batching resolves on the GPU scheduler thread while the HTTP worker is already waiting for tokens.
+inline void report_cache_read_tokens(const GenerateRequest& req, int tokens) {
+    if (req.cache_read_tokens) req.cache_read_tokens->store(std::max(0, tokens), std::memory_order_release);
+}
 
 enum class PrefixCacheResult { Disabled, Live, Snapshot, Miss };
 
@@ -74,6 +89,8 @@ struct GenerateStats {
     PrefixCacheResult prefix_result = PrefixCacheResult::Disabled;
     int cache_miss_pos = -1;            // Cache-Miss Inspector: first diverging token index (-1 when hit/disabled)
     std::string cache_miss_reason;      // Cache-Miss Inspector: empty/token_mismatch/mode_mismatch_*/split_mismatch/image_mismatch/budget_zero/evicted_by_budget/capture_refused
+    double tier2_restore_ms = 0.0;      // Tier-2 host-snapshot restore time (0 = no Tier-2 restore ran)
+    double tier2_capture_ms = 0.0;      // Tier-2 host-snapshot capture time (0 = no Tier-2 capture ran)
     // Set by the backend when the decode path that actually ran is outside the greedy parity
     // guarantee (ndiff = 0 vs serial greedy), e.g. "g4df_batch_verify". Empty = covered.
     // The server reports it as X-Xe-Exact: false + X-Xe-Exact-Reason.
@@ -149,6 +166,9 @@ struct HttpServerConfig {
     // Guidance injection prepended to every chat request's leading system block ("" = disabled).
     // Filled from --guidance-dir at startup; the CLI --chat/--prompt/--repl paths inject the same text.
     std::string guidance_prefix;
+    // Empty disables live-repository grounding. When set, response_format schemas may use
+    // x-xe-live-path / x-xe-live-substring; without it those schemas fail closed at request time.
+    std::string repo_grounding_root;
     // Exit the serve loop after this many seconds with no requests in flight (0 = never).
     double idle_exit_seconds = 0.0;
     // True when the backend restores prompt prefixes (reported via GenerateStats::cached_tokens).
@@ -158,6 +178,11 @@ struct HttpServerConfig {
     std::function<xe2::Q4CaptureRefusalStats()> prefix_cache_refusals;
     // Unified KV pool scheduler counter. Null when the backend has no unified paged KV pool.
     std::function<uint64_t()> kv_pool_exhausted;
+    struct MoeMetricsSnapshot {
+        uint64_t decode_hits = 0, decode_misses = 0, prefill_hits = 0, prefill_misses = 0;
+        uint64_t active_slots = 0, total_slots = 0;
+    };
+    std::function<MoeMetricsSnapshot()> moe_metrics;
     std::shared_ptr<const xe2::QueueWaitStats> queue_wait; // scheduler queue gauges/histogram for /metrics; null = not exported
     // Largest prompt+generation (tokens) the backend's unified KV pool can hold for one request; 0 or a null
     // function = no limit beyond max_seq. A prompt that cannot fit is the client's input, so it is refused

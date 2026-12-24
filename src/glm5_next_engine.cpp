@@ -5,12 +5,14 @@
 
 #include "glm5_cold_read_pool.hpp"
 #include "glm5_host_tier.hpp"
+#include "dsv41_engram_coalesce.hpp"
 #include "dsv41_moe_prefill.hpp"
 #include "dsv41_repack.hpp"
 #include "exl3_cpu_cold_moe.hpp"
 #include "exl3_dense_dec_sk.hpp"
 #include "exl3_dense_prefill.hpp"
 #include "qwen4_exl3.hpp"
+#include "qwen4_moe_hot_profile.hpp"
 #include "safetensors.hpp"
 #include "vram_reserve.hpp"
 
@@ -23,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -36,6 +39,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <unistd.h>
 
 namespace xe2 {
 namespace {
@@ -163,8 +167,10 @@ struct Exl3Kernels {
     Exl3DecSk sk;
 
     void load(L0Runtime& rt, const std::string& kernel_dir) {
-        mod = rt.load_module(kernel_dir, "qwen4_exl3");
-        mod128 = rt.load_module(kernel_dir, "qwen4_exl3_decode128");
+        mod = rt.load_module(kernel_dir, "qwen4_exl3",
+                             "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
+        mod128 = rt.load_module(kernel_dir, "qwen4_exl3_decode128",
+                                "-cl-std=CL3.0 -cl-mad-enable");
         for (size_t i = 0; i < dec.size(); ++i) {
             const std::string suf = std::to_string(kExl3AllBits2[i]);
             dec[i] = rt.try_get_kernel(mod128, "exl3_mul1_dense_dec_b" + suf);
@@ -449,6 +455,7 @@ struct Glm5NextModel::Impl {
         void* q_norm = nullptr;
         void* kv_norm = nullptr;
         void* kv_b = nullptr;
+        bool kv_b_vnni = false;
         G5Linear ix_wq, ix_wk, ix_weights, ix_gate;
         void* ix_knorm_w = nullptr;
         void* ix_knorm_b = nullptr;
@@ -622,6 +629,8 @@ struct Glm5NextModel::Impl {
     bool kda_nobar_enable_ = true;    // XE_GLM5_KDA_NOBAR=0: fallback to SLM-barrier prepped KDA recurrence
     bool sa32_enable_ = true;         // XE_GLM5_SA32=0: fallback to 128-GRF sparse attention for prefill (M >= 32)
     bool mla_xmx_enable_ = true;
+    bool mla_vnni_enable_ = true;
+    bool mla_vnni_active_ = false;
     bool hc_split_enable_ = true;
     void* sink_neg = nullptr;
     void* logits_dev = nullptr;
@@ -659,6 +668,9 @@ struct Glm5NextModel::Impl {
         ze_kernel_handle_t fp8_linear_small = nullptr;
         ze_kernel_handle_t fp8_linear = nullptr;
         ze_kernel_handle_t fp8_xmx = nullptr;
+        ze_kernel_handle_t fp8_xmx_grouped = nullptr;
+        ze_kernel_handle_t gather_rows = nullptr;
+        ze_kernel_handle_t moe_accum_pair_rows = nullptr;
         ze_kernel_handle_t router_topk_small = nullptr;
         ze_kernel_handle_t router_topk = nullptr;
         ze_kernel_handle_t router_topk_par_small = nullptr;
@@ -715,6 +727,8 @@ struct Glm5NextModel::Impl {
         ze_kernel_handle_t mla_vproj = nullptr;
         ze_kernel_handle_t mla_qback_xmx = nullptr;
         ze_kernel_handle_t mla_vproj_xmx = nullptr;
+        ze_kernel_handle_t mla_qback_vnni = nullptr;
+        ze_kernel_handle_t mla_vproj_vnni = nullptr;
         ze_kernel_handle_t hc_mix_split_p1 = nullptr;
         ze_kernel_handle_t hc_mix_split_p2 = nullptr;
         ze_kernel_handle_t hc_mean_small = nullptr;
@@ -743,7 +757,11 @@ struct Glm5NextModel::Impl {
     void* embed = nullptr;
     bool embed_host_ = false;
     const TensorView* embed_tv_ = nullptr;
-    void* h_embed_stage_ = nullptr;
+    void* h_embed_stage_[2] = {nullptr, nullptr};
+    ze_event_pool_handle_t embed_ev_pool_ = nullptr;
+    ze_event_handle_t embed_ev_[2] = {nullptr, nullptr};
+    bool embed_ev_armed_[2] = {false, false};
+    int embed_lane_ = 0;
     void* d_embed_stage_ = nullptr;
     void* d_embed_seq_ids_ = nullptr;
     void* final_norm = nullptr;
@@ -780,6 +798,21 @@ struct Glm5NextModel::Impl {
         int g_bits2 = 0, u_bits2 = 0, d_bits2 = 0;
         Dsv41Repack3 rp{};
     };
+    std::string model_dir_;
+    std::vector<int> shard_fd_buf_;
+    bool cold_uring_ = true;
+#ifdef DSV41_HAVE_LINUX_IO_URING
+    std::unique_ptr<Dsv41IoUring> cold_io_;
+    Dsv41IoUring::AsyncBatch pre_cold_batch_;
+    std::vector<RawColdMeta> pre_cold_metas_;
+    std::vector<int> pre_cold_experts_;
+    int pre_cold_layer_ = -1;
+    bool pre_cold_submitted_ = false;
+#endif
+    std::unique_ptr<MoeHotProfile> hot_profile_;
+    std::string hot_profile_path_;
+    bool hot_profile_dirty_ = false;
+    uint32_t hot_profile_records_ = 0;
     std::unique_ptr<SafetensorsStore::H2DStream> io_stream_;
     std::unordered_map<uint64_t, int> host_slot_map;
     std::unordered_set<int> host_inflight_;   // host slots read by in-flight BCS uploads
@@ -1016,6 +1049,7 @@ struct Glm5NextModel::Impl {
     bool log_stats = false;
     bool decode128_enable_ = true;
     bool fp8_xmx_enable_ = true;
+    bool fp8_grouped_enable_ = true;
     int fp8_xmx_min_m_ = 17;
     int mla_xmx_min_m_ = kGlm5MlaXmxDefaultMinM;
     uint32_t arg_rebind_mask_ = 0;
@@ -1139,6 +1173,7 @@ struct Glm5NextModel::Impl {
         swap_v2_ = glm5_parse_swap_v2(std::getenv("XE_GLM5_SWAP_V2")) != 0;
         cold_pipe_ = glm5_parse_cold_pipe(std::getenv("XE_GLM5_COLD_PIPE")) != 0;
         cold_stream_ = glm5_parse_cold_stream(std::getenv("XE_GLM5_COLD_STREAM")) != 0;
+        cold_uring_ = glm5_parse_binary_switch("XE_GLM5_COLD_IO_URING", std::getenv("XE_GLM5_COLD_IO_URING"), 1) != 0;
         cpu_cold_max_ = exl3_cpu_cold_parse_max("XE_GLM5_CPU_COLD", std::getenv("XE_GLM5_CPU_COLD"), 0);
         mtp_norm_mode_ = glm5_mtp_parse_norm_mode(std::getenv("XE_GLM5_MTP_NORM"));
         mtp_norm_target_ = glm5_mtp_norm_target(mtp_norm_mode_);
@@ -1146,6 +1181,15 @@ struct Glm5NextModel::Impl {
     }
 
     ~Impl() {
+        if (hot_profile_ && hot_profile_dirty_ && !hot_profile_path_.empty()) {
+            try {
+                save_hot_profile();
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "[glm5_next] warning: cannot save hot-expert profile: %s\n", ex.what());
+            }
+        }
+        for (int fd : shard_fd_buf_) if (fd >= 0) ::close(fd);
+        shard_fd_buf_.clear();
         if (prof_) print_phase_profile();
         if (log_stats && (stat_vram_hits || stat_host_hits || stat_cold_reads || host_slot_map.size())) {
             const uint64_t total = stat_vram_hits + stat_host_hits + stat_cold_reads;
@@ -1154,7 +1198,7 @@ struct Glm5NextModel::Impl {
                          "host_hits=%llu (%.1f%%) cold_reads=%llu (%.1f%%) compulsory_cold=%llu repeat_cold=%llu "
                          "swaps=%llu vram_displacements=%llu host_displacements=%llu loan_evictions=%llu "
                          "evictions=%llu | cold_io=%.1f ms h2d_sync=%.1f ms | bcs=%s gpu_repack=%s "
-                         "swap_v2=%s cold_pipe=%s\n",
+                         "swap_v2=%s cold_pipe=%s io_uring=%s\n",
                          lb, le, (unsigned long long)total,
                          (unsigned long long)stat_vram_hits, total ? 100.0 * stat_vram_hits / total : 0.0,
                          (unsigned long long)stat_host_hits, total ? 100.0 * stat_host_hits / total : 0.0,
@@ -1164,7 +1208,12 @@ struct Glm5NextModel::Impl {
                          (unsigned long long)stat_host_displacements, (unsigned long long)stat_loan_evictions,
                          (unsigned long long)stat_evictions, stat_cold_ms, stat_h2d_ms,
                          use_bcs ? "on" : "off", gpu_repack_ok ? "on" : "off",
-                         swap_v2_ ? "on" : "off", cold_pipe_ ? "on" : "off");
+                         swap_v2_ ? "on" : "off", cold_pipe_ ? "on" : "off",
+#ifdef DSV41_HAVE_LINUX_IO_URING
+                         cold_io_ ? "on" : "off");
+#else
+                         "off");
+#endif
         }
         if (log_stats && cpu_cold_stats_.jobs > 0) {
             std::fprintf(stderr,
@@ -1213,7 +1262,17 @@ struct Glm5NextModel::Impl {
         free_host_buf(pre_pw_h);
         free_host_buf(pre_ord_h);
         free_host_buf(pre_tab_h);
-        if (h_embed_stage_) { rt.free_host(h_embed_stage_); h_embed_stage_ = nullptr; }
+        for (int i = 0; i < 2; ++i) {
+            if (h_embed_stage_[i]) { rt.free_host(h_embed_stage_[i]); h_embed_stage_[i] = nullptr; }
+            embed_ev_armed_[i] = false;
+        }
+        if (embed_ev_pool_) {
+            for (int i = 0; i < 2; ++i) {
+                if (embed_ev_[i]) { zeEventDestroy(embed_ev_[i]); embed_ev_[i] = nullptr; }
+            }
+            zeEventPoolDestroy(embed_ev_pool_);
+            embed_ev_pool_ = nullptr;
+        }
         if (d_embed_stage_) { rt.free_device(d_embed_stage_, (size_t)kEmbedHostStrip * (size_t)cfg.hidden * 2u); d_embed_stage_ = nullptr; }
         if (d_embed_seq_ids_) { rt.free_device(d_embed_seq_ids_, (size_t)kEmbedHostStrip * 4u); d_embed_seq_ids_ = nullptr; }
         if (mtp_argmax_dev_) { rt.free_device(mtp_argmax_dev_, 64); mtp_argmax_dev_ = nullptr; }
@@ -1280,6 +1339,9 @@ struct Glm5NextModel::Impl {
         k_.fp8_linear_small = kg128("glm5_fp8w128_linear_bf16");
         k_.fp8_linear = kg("glm5_fp8w128_linear_bf16");
         k_.fp8_xmx = kg128_try("glm5_fp8w128_xmx_bf16");
+        k_.fp8_xmx_grouped = kg128_try("glm5_fp8w128_xmx_grouped_bf16");
+        k_.gather_rows = kd128("dsv41_gather_rows_bf16");
+        k_.moe_accum_pair_rows = kg128_try("glm5_moe_accum_pair_rows_bf16");
         k_.router_topk_small = kg128("glm5_router_topk_sigmoid");
         k_.router_topk = kg("glm5_router_topk_sigmoid");
         k_.router_topk_par_small = kg128_try("glm5_router_topk_sigmoid_par");
@@ -1342,6 +1404,8 @@ struct Glm5NextModel::Impl {
         k_.mla_vproj = kg("glm5_mla_vproj_bf16");
         k_.mla_qback_xmx = kg128_try("glm5_mla_qback_xmx_bf16");
         k_.mla_vproj_xmx = kg128_try("glm5_mla_vproj_xmx_bf16");
+        k_.mla_qback_vnni = kg128_try("glm5_mla_qback_vnni_bf16");
+        k_.mla_vproj_vnni = kg128_try("glm5_mla_vproj_vnni_bf16");
         static const char* kHcSplitP1Name = "dsv41_hc_mix_split_p1";
         static const char* kHcSplitP2Name = "dsv41_hc_mix_split_p2";
         k_.hc_mix_split_p1 = kd128_try(kHcSplitP1Name);
@@ -1768,6 +1832,64 @@ struct Glm5NextModel::Impl {
         dev_slot_map.reserve((size_t)slots * 2);
         expert_freq_.reset((size_t)cfg.layers * (size_t)std::max(1, cfg.routed_experts));
 
+        // Cold expert reads use shared io_uring backend on the normal shard fds. Buffered io_uring reads are
+        // alignment-independent (unlike O_DIRECT) and still leave the host free while the kernel services the queue.
+        if (shard_fd_buf_.empty()) {
+            for (size_t i = 0; i < st.num_files(); ++i) {
+                const int fd = ::open(st.file_path((uint32_t)i).c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd < 0) throw std::runtime_error("glm5_next: cannot open shard " + st.file_path((uint32_t)i));
+                shard_fd_buf_.push_back(fd);
+            }
+        }
+#ifdef DSV41_HAVE_LINUX_IO_URING
+        if (cold_uring_ && !cold_io_ && !shard_fd_buf_.empty()) {
+            cold_io_ = std::make_unique<Dsv41IoUring>(128);
+            if (!cold_io_->valid()) cold_io_.reset();
+        }
+#endif
+
+        // XEH1 hot-expert profile: load the persisted router counts and seed the shared decayed-LFU table. The
+        // identity binds the checkpoint, stage range, EP shard, top-k and per-layer slab signatures, so a stale or
+        // foreign profile fails closed instead of silently warming the wrong residency set.
+        if (!opt.moe_hot_profile.empty()) {
+            std::vector<std::string> sigs;
+            sigs.reserve((size_t)std::max(0, le - lb));
+            for (int l = lb; l < le; ++l) {
+                sigs.push_back("L" + std::to_string(l) + ":e" + std::to_string(ep_rank_) + "/" +
+                               std::to_string(ep_size_) + ":" + (exl3 ? "exl3" : "fp8") + ":" +
+                               std::to_string(slab_slot_stride));
+            }
+            const uint64_t mh = moe_hot_profile_identity(model_dir_, lb, le, cfg.routed_experts,
+                                                         cfg.experts_per_token, sigs);
+            hot_profile_path_ = opt.moe_hot_profile;
+            auto loaded = MoeHotProfile::load(hot_profile_path_, mh, le - lb, cfg.routed_experts);
+            hot_profile_ = std::make_unique<MoeHotProfile>(loaded ? std::move(*loaded)
+                                                                  : MoeHotProfile(mh, le - lb, cfg.routed_experts));
+            size_t seeded = 0;
+            uint32_t max_cnt = 1;
+            for (int loc_l = 0; loc_l < le - lb; ++loc_l) {
+                for (int e = 0; e < cfg.routed_experts; ++e) max_cnt = std::max(max_cnt, hot_profile_->count(loc_l, e));
+            }
+            for (int loc_l = 0; loc_l < le - lb; ++loc_l) {
+                const int layer = lb + loc_l;
+                if (!cfg.is_sparse_mlp(layer)) continue;
+                for (int e = 0; e < cfg.routed_experts; ++e) {
+                    if (ep_layer() && !dsv41_ep_owns(e, ep_rank_, ep_size_)) continue;
+                    const uint32_t cnt = hot_profile_->count(loc_l, e);
+                    if (cnt == 0) continue;
+                    const uint64_t key = expert_key(layer, e, cfg.routed_experts);
+                    const uint16_t sf = std::max<uint16_t>(
+                        1u, (uint16_t)std::min<uint64_t>(64u, ((uint64_t)cnt * 64u + max_cnt - 1u) / max_cnt));
+                    expert_freq_.freq[(size_t)key] = sf;
+                    ++seeded;
+                }
+            }
+            if (seeded > 0) {
+                std::fprintf(stderr, "[glm5_next] stage=[%d,%d) hot-profile: loaded %zu expert frequencies from %s\n",
+                             lb, le, seeded, hot_profile_path_.c_str());
+            }
+        }
+
         h_raw_lane_bytes_ = (uint64_t)stage_cap_slots * slab_slot_stride;
         h_raw_stage_bytes = h_raw_lane_bytes_ * (uint64_t)h_raw_lanes_;
         h_raw_stage = static_cast<uint8_t*>(rt.alloc_imported_host((size_t)h_raw_stage_bytes));
@@ -1824,6 +1946,7 @@ struct Glm5NextModel::Impl {
                          "[glm5_next] stage=[%d,%d) cpu_cold: enabled (max=%d/layer, threads=%d, isa=%s)\n",
                          lb, le, cpu_cold_max_, nt, exl3_cpu_cold_isa_name(cpu_cold_pool_->isa()));
         }
+        warm_start_hot_profile();
     }
 
     // Thread-safe cold expert read straight into a staging slot (raw trellis for GPU repack, or CPU-packed fallback).
@@ -1878,6 +2001,285 @@ struct Glm5NextModel::Impl {
         meta.d_bits2 = read_one(ep + "down_proj", 2, cfg.hidden, cfg.moe_intermediate,
                                 slab_off_d_w, slab_off_d_aux, slab_off_d_svh, slab_max_d_w, slab_max_d_aux);
         return meta;
+    }
+
+#ifdef DSV41_HAVE_LINUX_IO_URING
+    // Plan one raw expert read as io_uring tasks. The tasks use the normal buffered shard fds: unlike O_DIRECT they
+    // require no 4 KiB destination/file alignment, while still completing asynchronously in the kernel at high QD.
+    void append_cold_io_task(const TensorView& tv, uint8_t* dst, std::vector<Dsv41ReadTask>& tasks) const {
+        if ((size_t)tv.file_idx >= shard_fd_buf_.size() || shard_fd_buf_[(size_t)tv.file_idx] < 0) {
+            throw std::runtime_error("Fail-closed glm5_next: expert tensor has no readable shard fd");
+        }
+        Dsv41ReadTask t;
+        t.fd = shard_fd_buf_[(size_t)tv.file_idx];
+        t.fd_buf = t.fd;
+        t.direct = false;
+        t.off = tv.file_off;
+        t.len = tv.nbytes;
+        t.need = tv.nbytes;
+        t.dst = dst;
+        tasks.push_back(t);
+    }
+
+    RawColdMeta plan_cold_expert_io(int layer, int e, uint8_t* dst, std::vector<Dsv41ReadTask>& tasks) const {
+        RawColdMeta meta;
+        meta.kind = exl3 ? G5Linear::Kind::EXL3 : G5Linear::Kind::FP8;
+        const std::string ep = "model.language_model.layers." + std::to_string(layer) +
+                               ".mlp.experts." + std::to_string(e) + ".";
+        auto plan_one = [&](const std::string& base, int pj, int N, int K,
+                            uint64_t off_w, uint64_t off_aux, uint64_t off_svh,
+                            uint64_t max_w, uint64_t max_aux) -> int {
+            if (exl3) {
+                const TensorView& tt = st.get(base + ".trellis");
+                const TensorView& tu = st.get(base + ".suh");
+                const TensorView& tv = st.get(base + ".svh");
+                need(tt.dtype == "I16" && tt.shape.size() == 3 && tt.shape[0] == K / 16 && tt.shape[1] == N / 16,
+                     "bad expert EXL3 trellis " + base);
+                const int bits2 = (int)tt.shape[2] / 8;
+                need(tt.nbytes <= max_w && tu.nbytes <= max_aux && tv.nbytes == (size_t)N * 2,
+                     "expert EXL3 tensor exceeds slab slot bounds: " + base);
+                append_cold_io_task(tt, dst + off_w, tasks);
+                append_cold_io_task(tu, dst + off_aux, tasks);
+                append_cold_io_task(tv, dst + off_svh, tasks);
+                meta.rp.raw_off[pj * 3 + 0] = off_w;   meta.rp.dst_off[pj * 3 + 0] = off_w;
+                meta.rp.raw_off[pj * 3 + 1] = off_aux; meta.rp.dst_off[pj * 3 + 1] = off_aux;
+                meta.rp.raw_off[pj * 3 + 2] = off_svh; meta.rp.dst_off[pj * 3 + 2] = off_svh;
+                meta.rp.k[pj] = K; meta.rp.n[pj] = N; meta.rp.bits2[pj] = bits2;
+                return bits2;
+            }
+            const TensorView& tw = st.get(base + ".weight");
+            const TensorView& ts = st.get(base + ".weight_scale_inv");
+            need(tw.dtype == "F8_E4M3" && ts.dtype == "F32", "routed FP8 experts require e4m3 + scale_inv");
+            need(tw.nbytes <= max_w && ts.nbytes <= max_aux,
+                 "expert FP8 tensor exceeds slab slot bounds: " + base);
+            append_cold_io_task(tw, dst + off_w, tasks);
+            append_cold_io_task(ts, dst + off_aux, tasks);
+            return 0;
+        };
+        meta.g_bits2 = plan_one(ep + "gate_proj", 0, cfg.moe_intermediate, cfg.hidden,
+                                slab_off_g_w, slab_off_g_aux, slab_off_g_svh, slab_max_gu_w, slab_max_gu_aux);
+        meta.u_bits2 = plan_one(ep + "up_proj", 1, cfg.moe_intermediate, cfg.hidden,
+                                slab_off_u_w, slab_off_u_aux, slab_off_u_svh, slab_max_gu_w, slab_max_gu_aux);
+        meta.d_bits2 = plan_one(ep + "down_proj", 2, cfg.hidden, cfg.moe_intermediate,
+                                slab_off_d_w, slab_off_d_aux, slab_off_d_svh, slab_max_d_w, slab_max_d_aux);
+        return meta;
+    }
+
+    void clear_pre_cold_noexcept() noexcept {
+        if (cold_io_ && pre_cold_submitted_) cold_io_->drain_async_noexcept(pre_cold_batch_);
+        pre_cold_submitted_ = false;
+        pre_cold_layer_ = -1;
+        pre_cold_experts_.clear();
+        pre_cold_metas_.clear();
+    }
+
+    // Non-blocking PRE_COLD submission for the first decode cold chunk. The batch reads into host-staging lane 0;
+    // sparse_mlp submits it before launching VRAM/RAM waves, while prepare_expert_batch reaps it only after those
+    // waves and any victim/promotion copies have been queued.
+    bool submit_pre_cold_experts(int layer, const std::vector<int>& es) {
+        if (!cold_io_ || es.empty() || es.size() > (size_t)std::max(1, stage_cap_slots)) return false;
+        if (pre_cold_submitted_) clear_pre_cold_noexcept();
+        // Host lane 0 may still be read by a previous pipelined BCS upload. That is the only correct reuse point;
+        // waiting here preserves correctness and still overlaps all subsequent GPU work in the common no-pipeline case.
+        if (cold_host_lane_up_ev_[0] != nullptr) rt.event_host_sync(cold_host_lane_up_ev_[0]);
+        uint8_t* hstage = h_raw_stage;
+        pre_cold_batch_ = Dsv41IoUring::AsyncBatch{};
+        pre_cold_batch_.tasks.reserve(es.size() * (exl3 ? 9u : 6u));
+        pre_cold_metas_.assign(es.size(), RawColdMeta{});
+        for (size_t i = 0; i < es.size(); ++i) {
+            pre_cold_metas_[i] = plan_cold_expert_io(layer, es[i], hstage + (uint64_t)i * slab_slot_stride,
+                                                     pre_cold_batch_.tasks);
+        }
+        if (!cold_io_->submit_async(pre_cold_batch_)) {
+            pre_cold_batch_ = Dsv41IoUring::AsyncBatch{};
+            pre_cold_metas_.clear();
+            cold_io_.reset();
+            return false;
+        }
+        pre_cold_experts_ = es;
+        pre_cold_layer_ = layer;
+        pre_cold_submitted_ = true;
+        return true;
+    }
+
+    bool pre_cold_matches(int layer, const std::vector<int>& es) const {
+        return pre_cold_submitted_ && pre_cold_layer_ == layer && pre_cold_experts_.size() == es.size() &&
+               std::equal(pre_cold_experts_.begin(), pre_cold_experts_.end(), es.begin());
+    }
+
+    // Submit one chunk of cold experts as one high-QD io_uring batch and reap it into `metas`. Returns false only
+    // when the ring itself is unavailable before submission; real I/O and validation failures remain fail-closed.
+    bool read_cold_experts_io_uring(int layer, const std::vector<int>& es, uint8_t* hstage,
+                                    std::vector<RawColdMeta>& metas) {
+        if (!cold_io_ || es.empty()) return false;
+        metas.assign(es.size(), RawColdMeta{});
+        Dsv41IoUring::AsyncBatch batch;
+        batch.tasks.reserve(es.size() * (exl3 ? 9u : 6u));
+        for (size_t i = 0; i < es.size(); ++i) {
+            metas[i] = plan_cold_expert_io(layer, es[i], hstage + (uint64_t)i * slab_slot_stride, batch.tasks);
+        }
+        if (!cold_io_->submit_async(batch)) {
+            cold_io_.reset();
+            return false;
+        }
+        std::string err;
+        cold_io_->wait_async(batch, {}, nullptr, err);
+        if (!err.empty()) throw std::runtime_error("glm5_next io_uring cold read: " + err);
+        if (batch.done != batch.tasks.size()) {
+            throw std::runtime_error("glm5_next io_uring cold read: incomplete batch");
+        }
+        return true;
+    }
+#endif
+
+    void save_hot_profile() {
+        if (!hot_profile_ || !hot_profile_dirty_ || hot_profile_path_.empty()) return;
+        hot_profile_->save_atomic(hot_profile_path_);
+        hot_profile_dirty_ = false;
+    }
+
+    // XEH1 warm start: fill the cold-start residency tiers hottest-first. Host RAM is populated first (using the
+    // empty VRAM slab as repack scratch for EXL3), then the persistent VRAM residents are loaded through the normal
+    // transactional path. In inclusive mode the host tier intentionally starts at rank 0 (duplicating hot VRAM);
+    // in exclusive mode it starts after the first slab_cap_slots ranks (zero duplicates).
+    void warm_start_hot_profile() {
+        if (!hot_profile_ || hot_profile_->pairs() == 0 || slab_cap_slots <= 0) return;
+        if (glm5_parse_binary_switch("XE_GLM5_HOT_PRELOAD", std::getenv("XE_GLM5_HOT_PRELOAD"), 1) == 0) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        const int E = cfg.routed_experts;
+        struct HotItem { int layer; int expert; };
+        std::vector<HotItem> ranked;
+        ranked.reserve(hot_profile_->pairs());
+        for (const int32_t rk : hot_profile_->ranked_keys()) {
+            const int loc_l = rk / E;
+            const int e = rk % E;
+            const int layer = lb + loc_l;
+            if (loc_l < 0 || layer >= le || !cfg.is_sparse_mlp(layer)) continue;
+            if (ep_layer() && !dsv41_ep_owns(e, ep_rank_, ep_size_)) continue;
+            ranked.push_back({layer, e});
+        }
+        if (ranked.empty()) return;
+        const size_t n_vram = std::min(ranked.size(), (size_t)slab_cap_slots);
+        const size_t host_begin = host_tier_.inclusive ? 0 : n_vram;
+        const size_t n_host = (host_cap_slots > 0 && host_begin < ranked.size())
+                                  ? std::min(ranked.size() - host_begin, (size_t)host_cap_slots)
+                                  : 0;
+        size_t host_loaded = 0;
+
+        // Host-tier preload. EXL3 host images must be GPU-repacked into slab format; if that kernel is unavailable
+        // (a tiny/fixture fallback), skip host preloading rather than silently caching raw trellis in the wrong layout.
+        const bool can_preload_host = n_host > 0 && (!exl3 || (gpu_repack_ok && k_.exl3_repack_expert && d_raw_stage));
+        if (can_preload_host) {
+            const size_t chunk_cap = (size_t)std::max(1, std::min(stage_cap_slots, slab_cap_slots));
+            uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
+            int next_host_slot = 0;
+            for (size_t c0 = 0; c0 < n_host; c0 += chunk_cap) {
+                const size_t cn = std::min(chunk_cap, n_host - c0);
+                uint8_t* hstage = h_raw_stage;
+                std::vector<RawColdMeta> metas(cn);
+                bool io_done = false;
+#ifdef DSV41_HAVE_LINUX_IO_URING
+                if (cold_io_) {
+                    Dsv41IoUring::AsyncBatch batch;
+                    batch.tasks.reserve(cn * (exl3 ? 9u : 6u));
+                    for (size_t i = 0; i < cn; ++i) {
+                        const HotItem& it = ranked[host_begin + c0 + i];
+                        metas[i] = plan_cold_expert_io(it.layer, it.expert,
+                                                       hstage + (uint64_t)i * slab_slot_stride, batch.tasks);
+                    }
+                    if (cold_io_->submit_async(batch)) {
+                        std::string err;
+                        cold_io_->wait_async(batch, {}, nullptr, err);
+                        if (!err.empty()) throw std::runtime_error("glm5_next io_uring warm read: " + err);
+                        if (batch.done != batch.tasks.size()) {
+                            throw std::runtime_error("glm5_next io_uring warm read: incomplete batch");
+                        }
+                        io_done = true;
+                    } else {
+                        cold_io_.reset();
+                    }
+                }
+#endif
+                if (!io_done) {
+                    for (size_t i = 0; i < cn; ++i) {
+                        const HotItem& it = ranked[host_begin + c0 + i];
+                        metas[i] = read_cold_expert_into(it.layer, it.expert,
+                                                         hstage + (uint64_t)i * slab_slot_stride,
+                                                         gpu_repack_ok, std::max(1, opt.io_threads));
+                    }
+                }
+
+                if (exl3) {
+                    // Repack the raw chunk through device scratch slots 0..cn-1, then copy the slab images to RAM.
+                    rt.h2d(d_raw_stage, hstage, (size_t)((uint64_t)cn * slab_slot_stride));
+                    for (size_t i = 0; i < cn; ++i) {
+                        const uint32_t ng = dsv41_repack_groups(metas[i].rp);
+                        rt.launch(k_.exl3_repack_expert, ng, 1u, 1u, 256u, 1u, 1u,
+                                  (uint8_t*)d_raw_stage + (uint64_t)i * slab_slot_stride,
+                                  dev_base + (uint64_t)i * slab_slot_stride,
+                                  metas[i].rp);
+                    }
+                    rt.sync();
+                    for (size_t i = 0; i < cn; ++i) {
+                        const int hs = next_host_slot++;
+                        rt.d2h(host_slot_ptr(hs), dev_base + (uint64_t)i * slab_slot_stride, (size_t)slab_slot_stride);
+                    }
+                    rt.sync();
+                } else {
+                    // FP8 raw tensor layout is already the slab layout (weight followed by scales at fixed offsets).
+                    for (size_t i = 0; i < cn; ++i) {
+                        const int hs = next_host_slot++;
+                        std::memcpy(host_slot_ptr(hs), hstage + (uint64_t)i * slab_slot_stride, (size_t)slab_slot_stride);
+                    }
+                }
+                for (size_t i = 0; i < cn; ++i) {
+                    const HotItem& it = ranked[host_begin + c0 + i];
+                    const int hs = (int)(host_loaded + i);
+                    const uint64_t key = expert_key(it.layer, it.expert, cfg.routed_experts);
+                    HostSlot& h = host_slots[(size_t)hs];
+                    h.key = key;
+                    h.tick = ++expert_tick;
+                    h.occupied = true;
+                    h.dec_hits = 0;
+                    h.kind = metas[i].kind;
+                    h.g_bits2 = metas[i].g_bits2;
+                    h.u_bits2 = metas[i].u_bits2;
+                    h.d_bits2 = metas[i].d_bits2;
+                    host_slot_map[key] = hs;
+                    host_bytes += slab_slot_stride;
+                }
+                host_loaded += cn;
+            }
+            gpu_synced_epoch = gpu_dispatch_epoch;
+        }
+
+        // VRAM preload, hottest-first, through the normal residency path so slot metadata, frequency and host
+        // invariants exactly match steady-state operation.
+        std::unordered_map<int, std::vector<int>> by_layer;
+        for (size_t i = 0; i < n_vram; ++i) by_layer[ranked[i].layer].push_back(ranked[i].expert);
+        size_t vram_loaded = 0;
+        const size_t chunk_cap = (size_t)std::max(1, stage_cap_slots);
+        for (auto& kv : by_layer) {
+            const int layer = kv.first;
+            const std::vector<int>& es = kv.second;
+            for (size_t c0 = 0; c0 < es.size(); c0 += chunk_cap) {
+                const size_t cn = std::min(chunk_cap, es.size() - c0);
+                std::vector<int> batch(es.begin() + (ptrdiff_t)c0, es.begin() + (ptrdiff_t)(c0 + cn));
+                std::vector<int> slots_out;
+                prepare_expert_batch(layer, batch, slots_out);
+                vram_loaded += cn;
+            }
+        }
+        rt.sync();
+        if (use_bcs) rt.sync_bcs();
+        gpu_synced_epoch = gpu_dispatch_epoch;
+        reset_bcs_events_after_sync();
+        host_pop_inflight_.clear();
+        cold_pop_live_ = false;
+        bcs_demote_live = false;
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[glm5_next] stage=[%d,%d) hot-profile warm-start: VRAM=%zu RAM=%zu experts (%.1fs)\n",
+                     lb, le, vram_loaded, host_loaded, secs);
     }
 
     void ensure_cold_ev_room(int need_n) {
@@ -2363,25 +2765,52 @@ struct Glm5NextModel::Impl {
             for (size_t c0 = 0; c0 < cold_pos.size(); c0 += chunk_cap) {
                 const size_t c1 = std::min(cold_pos.size(), c0 + chunk_cap);
                 const size_t cn = c1 - c0;
-                const int hlane = pipelined ? (cold_pipe_lane_++ & 1) : 0;
+                std::vector<int> es(cn);
+                for (size_t local = 0; local < cn; ++local) es[local] = batch[miss_idx[cold_pos[c0 + local]]];
+                bool use_pre_cold = false;
+#ifdef DSV41_HAVE_LINUX_IO_URING
+                use_pre_cold = (c0 == 0) && pre_cold_matches(layer, es);
+#endif
+                const int hlane = use_pre_cold ? 0 : (pipelined ? (cold_pipe_lane_++ & 1) : 0);
                 uint8_t* hstage = h_raw_stage + (uint64_t)hlane * h_raw_lane_bytes_;
-                if (pipelined && cold_host_lane_up_ev_[hlane] != nullptr) {
+                if (!use_pre_cold && pipelined && cold_host_lane_up_ev_[hlane] != nullptr) {
                     // The previous BCS upload from this pinned host lane must have read it before the CPU reuses it.
                     rt.event_host_sync(cold_host_lane_up_ev_[hlane]);
                 }
                 std::vector<RawColdMeta> metas(cn);
-                if (cn == 1) {
-                    const int e = batch[miss_idx[cold_pos[c0]]];
-                    metas[0] = read_cold_expert_into(layer, e, hstage, gpu_repack_ok, std::max(1, opt.io_threads));
-                } else {
-                    if (!cold_pool_) {
-                        cold_pool_ = std::make_unique<ColdReadPool>((size_t)std::max(1, std::min(8, opt.io_threads * 2)));
+                bool io_done = false;
+#ifdef DSV41_HAVE_LINUX_IO_URING
+                if (use_pre_cold) {
+                    std::string err;
+                    cold_io_->wait_async(pre_cold_batch_, {}, nullptr, err);
+                    pre_cold_submitted_ = false;
+                    if (!err.empty()) throw std::runtime_error("glm5_next io_uring PRE_COLD read: " + err);
+                    if (pre_cold_batch_.done != pre_cold_batch_.tasks.size()) {
+                        throw std::runtime_error("glm5_next io_uring PRE_COLD read: incomplete batch");
                     }
-                    cold_pool_->run(cn, [&](size_t local) {
-                        const int e = batch[miss_idx[cold_pos[c0 + local]]];
-                        metas[local] = read_cold_expert_into(
-                            layer, e, hstage + (uint64_t)local * slab_slot_stride, gpu_repack_ok, 1);
-                    });
+                    metas = pre_cold_metas_;
+                    pre_cold_metas_.clear();
+                    pre_cold_experts_.clear();
+                    pre_cold_layer_ = -1;
+                    io_done = true;
+                } else if (gpu_repack_ok || !exl3) {
+                    io_done = read_cold_experts_io_uring(layer, es, hstage, metas);
+                }
+#endif
+                if (!io_done) {
+                    if (cn == 1) {
+                        const int e = batch[miss_idx[cold_pos[c0]]];
+                        metas[0] = read_cold_expert_into(layer, e, hstage, gpu_repack_ok, std::max(1, opt.io_threads));
+                    } else {
+                        if (!cold_pool_) {
+                            cold_pool_ = std::make_unique<ColdReadPool>((size_t)std::max(1, std::min(8, opt.io_threads * 2)));
+                        }
+                        cold_pool_->run(cn, [&](size_t local) {
+                            const int e = batch[miss_idx[cold_pos[c0 + local]]];
+                            metas[local] = read_cold_expert_into(
+                                layer, e, hstage + (uint64_t)local * slab_slot_stride, gpu_repack_ok, 1);
+                        });
+                    }
                 }
 
                 if (gpu_repack_ok) {
@@ -2570,16 +2999,25 @@ struct Glm5NextModel::Impl {
                 rt.event_host_sync(cold_host_lane_up_ev_[lane]);
             }
             std::vector<RawColdMeta> metas(cn);
-            if (cn == 1) {
-                metas[0] = read_cold_expert_into(layer, cold_e[c0], hstage, true, std::max(1, opt.io_threads));
-            } else {
-                if (!cold_pool_) {
-                    cold_pool_ = std::make_unique<ColdReadPool>((size_t)std::max(1, std::min(8, opt.io_threads * 2)));
+            bool io_done = false;
+#ifdef DSV41_HAVE_LINUX_IO_URING
+            {
+                std::vector<int> es(cold_e.begin() + (ptrdiff_t)c0, cold_e.begin() + (ptrdiff_t)c1);
+                io_done = read_cold_experts_io_uring(layer, es, hstage, metas);
+            }
+#endif
+            if (!io_done) {
+                if (cn == 1) {
+                    metas[0] = read_cold_expert_into(layer, cold_e[c0], hstage, true, std::max(1, opt.io_threads));
+                } else {
+                    if (!cold_pool_) {
+                        cold_pool_ = std::make_unique<ColdReadPool>((size_t)std::max(1, std::min(8, opt.io_threads * 2)));
+                    }
+                    cold_pool_->run(cn, [&](size_t local) {
+                        metas[local] = read_cold_expert_into(
+                            layer, cold_e[c0 + local], hstage + (uint64_t)local * slab_slot_stride, true, 1);
+                    });
                 }
-                cold_pool_->run(cn, [&](size_t local) {
-                    metas[local] = read_cold_expert_into(
-                        layer, cold_e[c0 + local], hstage + (uint64_t)local * slab_slot_stride, true, 1);
-                });
             }
 
             // Decide free-host-slot population before allocating events so ensure_cold_ev_room never wraps mid-chunk.
@@ -2781,7 +3219,23 @@ struct Glm5NextModel::Impl {
         lw.sparse.o = load_linear(rt, st, p + ".o_proj", cfg.hidden, Hh * cfg.v_head_dim, exl3, &stream, opt.io_threads);
         lw.sparse.q_norm = upload_bf16_tensor(rt, st.get(p + ".q_a_layernorm.weight"));
         lw.sparse.kv_norm = upload_bf16_tensor(rt, st.get(p + ".kv_a_layernorm.weight"));
-        lw.sparse.kv_b = upload_bf16_tensor(rt, st.get(p + ".kv_b_proj.weight"));
+        if (mla_vnni_active_) {
+            auto h = tensor_as_bf16(st.get(p + ".kv_b_proj.weight"));
+            if (h.size() != static_cast<size_t>(Hh) * 512u * 512u) {
+                throw std::runtime_error("Fail-closed: unexpected kv_b_proj.weight size for VNNI pack");
+            }
+            std::vector<uint32_t> packed(static_cast<size_t>(Hh) * 131072u);
+            glm5_pack_kv_b_vnni(h.data(), Hh, packed.data());
+            const size_t bytes = packed.size() * 4u;
+            void* dev = rt.alloc_device(bytes, 64);
+            rt.h2d(dev, packed.data(), bytes);
+            rt.sync();
+            lw.sparse.kv_b = dev;
+            lw.sparse.kv_b_vnni = true;
+        } else {
+            lw.sparse.kv_b = upload_bf16_tensor(rt, st.get(p + ".kv_b_proj.weight"));
+            lw.sparse.kv_b_vnni = false;
+        }
 
         const std::string ip = p + ".indexer.";
         const int iw = cfg.index_heads * cfg.index_head_dim;
@@ -3088,7 +3542,9 @@ struct Glm5NextModel::Impl {
                                          cfg.attention_heads * cfg.qk_head_dim});
         // EXL3 projections are only ever launched for at most a strip of rows (whole-chunk calls are BF16).
         exl3_a_elems = (size_t)std::min(M, kLayerStripRows) * (size_t)max_exl3_k;
-        pre_wq_bytes = grouped ? (size_t)moe_strip_item_cap() * (size_t)H * (size_t)cfg.moe_intermediate : 0;
+        pre_wq_bytes = grouped ? (exl3 ? (size_t)moe_strip_item_cap() * (size_t)H * (size_t)cfg.moe_intermediate
+                                       : (size_t)kMoeMaxPairs * (size_t)H * 2)
+                               : 0;
         pre_tab_dev_cap_ = grouped ? prefill_tab_cap(M) : 0;
         pre_pairs_cap_ = grouped ? (size_t)M * (size_t)cfg.experts_per_token : 0;
         x_hc_bytes_ = plan.regions[kGabXhc].bytes;
@@ -3461,12 +3917,17 @@ struct Glm5NextModel::Impl {
     }
 
     void load_all(const std::string& model_dir) {
+        model_dir_ = model_dir;
         st.open_dir(model_dir);
         exl3 = cfg.quant == Glm5QuantKind::Exl3Mul1;
-        mod_glm = rt.load_module(opt.kernel_dir, "glm5_next_ops");
-        mod_glm128 = rt.load_module(opt.kernel_dir, "glm5_next_ops_decode128");
-        mod_ds = rt.load_module(opt.kernel_dir, "deepseek_v41_ops");
-        mod_ds128 = rt.load_module(opt.kernel_dir, "deepseek_v41_ops_decode128");
+        mod_glm = rt.load_module(opt.kernel_dir, "glm5_next_ops",
+                                 "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+        mod_glm128 = rt.load_module(opt.kernel_dir, "glm5_next_ops_decode128",
+                                    "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+        mod_ds = rt.load_module(opt.kernel_dir, "deepseek_v41_ops",
+                                "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+        mod_ds128 = rt.load_module(opt.kernel_dir, "deepseek_v41_ops_decode128",
+                                   "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
         if (const char* pd = std::getenv("XE_EXL3_PREFILL_DTYPE")) {
             if (pd[0] != '\0') {
                 const std::string v(pd);
@@ -3500,8 +3961,10 @@ struct Glm5NextModel::Impl {
         kda_chunk_enable_ = env_flag("XE_GLM5_KDA_CHUNK", true);
         hc_xmx_enable_ = env_flag("XE_GLM5_HC_XMX", true);
         mla_xmx_enable_ = env_flag("XE_GLM5_MLA_XMX", true);
+        mla_vnni_enable_ = env_flag("XE_GLM5_MLA_VNNI", true);
         decode128_enable_ = env_flag("XE_GLM5_DECODE128", true);
         fp8_xmx_enable_ = env_flag("XE_GLM5_FP8_XMX", true);
+        fp8_grouped_enable_ = env_flag("XE_GLM5_FP8_GROUPED", true);
         auto env_int_range = [](const char* name, int def, int lo, int hi) {
             const char* v = std::getenv(name);
             if (!v || v[0] == '\0') return def;
@@ -3546,6 +4009,9 @@ struct Glm5NextModel::Impl {
                          "runs the token loops until kernels/build_all.sh rebuilds the pack\n");
         }
         if (mla_xmx_enable_) mla_xmx_enable_ = k_.mla_qback_xmx && k_.mla_vproj_xmx;
+        mla_vnni_active_ = mla_vnni_enable_ && mla_xmx_enable_ && mla_xmx_min_m_ == 1 &&
+                           k_.mla_qback_vnni != nullptr && k_.mla_vproj_vnni != nullptr &&
+                           cfg.qk_nope_head_dim == 256 && cfg.v_head_dim == 256 && cfg.kv_lora_rank == 512;
         if (kda_nobar_enable_) {
             kda_nobar_enable_ = kda_prep_enable_ && k_.kda_step_nobar_small && k_.kda_step_nobar;
             if (!kda_nobar_enable_ && kda_nobar_explicit) {
@@ -3568,6 +4034,13 @@ struct Glm5NextModel::Impl {
             if (all_ok && k_.swiglu && k_.moe_accum_block && k_.moe_finish_bf16) {
                 grouped_prefill_ok_ = true;
             }
+        } else if (!exl3 && fp8_xmx_enable_ && fp8_grouped_enable_ &&
+                   (cfg.hidden % 128 == 0) && (cfg.moe_intermediate % 128 == 0) &&
+                   k_.fp8_xmx_grouped && k_.gather_rows && k_.moe_accum_pair_rows &&
+                   k_.swiglu && k_.moe_finish_shared) {
+            // pre_wq is FP8-dead scratch in this path; the grouped arena sizes it as the
+            // [kMoeMaxPairs,H] BF16 down-projection output slab.
+            grouped_prefill_ok_ = true;
         }
         // Compact-arena safety net: verify up front that every sparse layer of this stage runs the grouped path for
         // ANY router output, so the aliased Compact arena can never drop into the per-expert path mid-call (whose
@@ -3625,7 +4098,14 @@ struct Glm5NextModel::Impl {
             if (embed_host_) {
                 need(emb.nbytes == (size_t)cfg.vocab * (size_t)cfg.hidden * 2u, "embed_tokens byte size mismatch");
                 embed_tv_ = &emb;
-                h_embed_stage_ = rt.alloc_host((size_t)kEmbedHostStrip * (size_t)cfg.hidden * 2u, 64);
+                h_embed_stage_[0] = rt.alloc_host((size_t)kEmbedHostStrip * (size_t)cfg.hidden * 2u, 64);
+                if (rt.create_host_event_pair(embed_ev_pool_, embed_ev_[0], embed_ev_[1])) {
+                    h_embed_stage_[1] = rt.alloc_host((size_t)kEmbedHostStrip * (size_t)cfg.hidden * 2u, 64);
+                } else {
+                    embed_ev_pool_ = nullptr;
+                    embed_ev_[0] = nullptr;
+                    embed_ev_[1] = nullptr;
+                }
                 d_embed_stage_ = rt.alloc_device((size_t)kEmbedHostStrip * (size_t)cfg.hidden * 2u, 64);
                 d_embed_seq_ids_ = rt.alloc_device((size_t)kEmbedHostStrip * 4u, 64);
                 std::vector<int32_t> seq((size_t)kEmbedHostStrip);
@@ -4244,6 +4724,186 @@ struct Glm5NextModel::Impl {
         return true;
     }
 
+    // Grouped routed-expert compute for native FP8 checkpoints. Pairs are counting-sorted once on the host,
+    // their token rows are gathered on the GPU into contiguous pair-major scratch, and every projection runs as
+    // one multi-tile XMX launch per slab batch. The FP8 path keeps the router weight in the final accumulation
+    // (unlike the EXL3 rotated-input path), so the small helper remains exactly the same elementwise swiglu.
+    bool sparse_mlp_grouped_fp8(int layer, const void* x, void* out, int M, const int32_t* ids_h, const float* w_h) {
+        if (exl3 || !grouped_prefill_ok_ || !scratch_has_grouped_ || pre_q8 == nullptr || pre_gp == nullptr ||
+            pre_up == nullptr || pre_a_g == nullptr || pre_wq == nullptr || pre_tok == nullptr || pre_pw == nullptr ||
+            pre_tab == nullptr) {
+            return false;
+        }
+        const int topk = cfg.experts_per_token;
+        const int P = M * topk;
+        const int E = cfg.routed_experts;
+        const int H = cfg.hidden, I = cfg.moe_intermediate;
+        if ((size_t)P > pre_pairs_cap_ || pre_tok_h == nullptr || pre_pw_h == nullptr || pre_tab_h == nullptr) {
+            return false;
+        }
+
+        moe_cnt_.assign((size_t)E, 0);
+        moe_flat_.resize((size_t)P);
+        for (int p = 0; p < P; ++p) {
+            const int e = ids_h[p];
+            need(e >= 0 && e < E, "router id outside expert range");
+            if (ep_layer() && !dsv41_ep_owns(e, ep_rank_, ep_size_)) continue;
+            ++moe_cnt_[(size_t)e];
+        }
+        moe_off_.resize((size_t)E + 1);
+        moe_off_[0] = 0;
+        for (int e = 0; e < E; ++e) moe_off_[(size_t)e + 1] = moe_off_[(size_t)e] + moe_cnt_[(size_t)e];
+        moe_cur_.resize((size_t)E);
+        for (int e = 0; e < E; ++e) moe_cur_[(size_t)e] = moe_off_[(size_t)e];
+        for (int p = 0; p < P; ++p) {
+            const int e = ids_h[p];
+            if (ep_layer() && !dsv41_ep_owns(e, ep_rank_, ep_size_)) continue;
+            moe_flat_[(size_t)moe_cur_[(size_t)e]++] = p;
+        }
+        const int P_local = moe_off_[(size_t)E];
+        if (P_local == 0) {
+            need(ep_layer(), "router selected no experts");
+            rt.memset_zero(moe_acc, (size_t)M * (size_t)H * 4);
+            ep_allreduce_routed(moe_acc, x4, out, M);
+            return true;
+        }
+
+        std::vector<int> sorted_e((size_t)P_local);
+        int32_t* nt = static_cast<int32_t*>(pre_tok_h);
+        float* npw = static_cast<float*>(pre_pw_h);
+        int q = 0;
+        for (int e = 0; e < E; ++e) {
+            for (int idx = moe_off_[(size_t)e]; idx < moe_off_[(size_t)e + 1]; ++idx) {
+                const int p_orig = moe_flat_[(size_t)idx];
+                sorted_e[(size_t)q] = e;
+                nt[q] = p_orig / topk;
+                npw[q] = w_h[p_orig];
+                ++q;
+            }
+        }
+        need(q == P_local, "grouped FP8 MoE pair count mismatch");
+        rt.h2d(pre_tok, nt, (size_t)P_local * 4);
+        rt.h2d(pre_pw, npw, (size_t)P_local * 4);
+        rt.memset_zero(moe_acc, (size_t)M * (size_t)H * 4);
+
+        struct Seg {
+            int e = 0;
+            int first = 0;
+            int last = 0;
+        };
+        const int slot_cap = std::max(1, slab_cap_slots - loan_slots_);
+        size_t tab_words_used = 0;
+        for (int block0 = 0; block0 < P_local; block0 += kMoeMaxPairs) {
+            const int block1 = std::min(P_local, block0 + kMoeMaxPairs);
+            const int nb = block1 - block0;
+            rt.launch(k_.gather_rows, (uint32_t)((H + 255) / 256), (uint32_t)nb, 1u, 256u, 1u, 1u,
+                      x, (uint8_t*)pre_tok + (size_t)block0 * 4, pre_q8, nb, H);
+
+            std::vector<Seg> segs;
+            segs.reserve((size_t)std::min(nb, E));
+            for (int pos = block0; pos < block1;) {
+                const int e = sorted_e[(size_t)pos];
+                int last = pos + 1;
+                while (last < block1 && sorted_e[(size_t)last] == e) ++last;
+                segs.push_back({e, pos, last});
+                pos = last;
+            }
+
+            for (size_t s0 = 0; s0 < segs.size();) {
+                const size_t s1 = std::min(segs.size(), s0 + (size_t)slot_cap);
+                moe_ordered_.clear();
+                moe_ordered_.reserve(s1 - s0);
+                for (size_t si = s0; si < s1; ++si) moe_ordered_.push_back(segs[si].e);
+                ++gpu_dispatch_epoch;
+                prepare_expert_batch(layer, moe_ordered_, moe_miss_slots_);
+
+                int32_t* tab_h = static_cast<int32_t*>(pre_tab_h) + tab_words_used;
+                void* tab_d = (uint8_t*)pre_tab + tab_words_used * 4;
+                struct SmallTile {
+                    int slot = 0;
+                    int row = 0;
+                    int rows = 0;
+                };
+                std::vector<SmallTile> small_tiles;
+                int n_tiles = 0;
+                for (size_t si = s0; si < s1; ++si) {
+                    const Seg& sg = segs[si];
+                    const int slot = moe_miss_slots_[si - s0];
+                    for (int pos = sg.first; pos < sg.last; pos += 32) {
+                        const int rows = std::min(32, sg.last - pos);
+                        const int row = pos - block0;
+                        // Per-expert rollback chooses XMX per kLayerStripRows slice of the expert's
+                        // token-ordered row list, not from the expert's total row count.
+                        const int ord = pos - moe_off_[(size_t)sg.e];
+                        const int strip0 = (ord / kLayerStripRows) * kLayerStripRows;
+                        const int strip_rows = std::min(kLayerStripRows, moe_cnt_[(size_t)sg.e] - strip0);
+                        if (strip_rows >= fp8_xmx_min_m_) {
+                            tab_h[3 * n_tiles + 0] = slot;
+                            tab_h[3 * n_tiles + 1] = row;
+                            tab_h[3 * n_tiles + 2] = rows;
+                            ++n_tiles;
+                        } else {
+                            small_tiles.push_back({slot, row, rows});
+                        }
+                    }
+                }
+                tab_words_used += (size_t)3 * (size_t)n_tiles;
+                need(tab_words_used <= pre_tab_dev_cap_, "grouped FP8 prefill tile table overflow");
+                rt.h2d(tab_d, tab_h, (size_t)3 * (size_t)n_tiles * 4);
+
+                // Experts below XE_GLM5_FP8_XMX_MIN_M total rows keep the exact scalar projection of the per-expert
+                // path; the grouped XMX launch covers every tile of an expert launch_linear would have given to XMX.
+                const long sb = (long)slab_slot_stride;
+                auto fp8_project = [&](const void*xin, void* yout, long woff, long soff, int N, int K) {
+                    if (n_tiles > 0) {
+                        rt.launch(k_.fp8_xmx_grouped, (uint32_t)((N + 63) / 64), (uint32_t)n_tiles, 1u,
+                                  128u, 1u, 1u, xin, expert_slab, tab_d, yout,
+                                  sb, woff, soff, N, K, 0);
+                    }
+                    for (const SmallTile& t : small_tiles) {
+                        uint8_t* base = (uint8_t*)expert_slab + (size_t)t.slot * (size_t)sb;
+                        void* xt = (uint8_t*)xin + (size_t)t.row * (size_t)K * 2;
+                        void* yt = (uint8_t*)yout + (size_t)t.row * (size_t)N * 2;
+                        rt.launch(t.rows <= 16 ? k_.fp8_linear_small : k_.fp8_linear,
+                                  (uint32_t)((N + 7) / 8), (uint32_t)t.rows, 1u, 128u, 1u, 1u,
+                                  xt, base + woff, base + soff, yt, t.rows, N, K, 0);
+                    }
+                };
+                fp8_project(pre_q8, pre_gp, (long)slab_off_g_w, (long)slab_off_g_aux, I, H);
+                fp8_project(pre_q8, pre_up, (long)slab_off_u_w, (long)slab_off_u_aux, I, H);
+
+                const int brow0 = segs[s0].first - block0;
+                const int brow1 = segs[s1 - 1].last - block0;
+                const int brows = brow1 - brow0;
+                uint8_t* gp_b = (uint8_t*)pre_gp + (size_t)brow0 * (size_t)I * 2;
+                uint8_t* up_b = (uint8_t*)pre_up + (size_t)brow0 * (size_t)I * 2;
+                // Keep the activation in the EXL3-dead pre_a_g scratch: restrict-qualified elementwise
+                // kernels must never alias their input, and the gathered-x rows still live in pre_q8.
+                swiglu(gp_b, up_b, (uint8_t*)pre_a_g + (size_t)brow0 * (size_t)I * 2, brows, I);
+
+                fp8_project(pre_a_g, pre_wq, (long)slab_off_d_w, (long)slab_off_d_aux, H, I);
+                for (size_t si = s0; si < s1; ++si) {
+                    const int row0 = segs[si].first - block0;
+                    const int rows = segs[si].last - segs[si].first;
+                    rt.launch(k_.moe_accum_pair_rows, (uint32_t)((H + 255) / 256), (uint32_t)rows, 1u,
+                              256u, 1u, 1u, moe_acc, pre_wq,
+                              (uint8_t*)pre_tok + (size_t)block0 * 4,
+                              (uint8_t*)pre_pw + (size_t)block0 * 4,
+                              row0, rows, H);
+                }
+                s0 = s1;
+            }
+        }
+
+        if (ep_layer()) {
+            ep_allreduce_routed(moe_acc, x4, out, M);
+        } else {
+            rt.launch(k_.moe_finish_shared, (uint32_t)((M * H + 255) / 256), 1u, 1u,
+                      256u, 1u, 1u, moe_acc, x4, out, M * H);
+        }
+        return true;
+    }
+
     void sparse_mlp(int layer, const LayerW& lw, const void* x, void* out, int M) {
         const int topk = cfg.experts_per_token;
         const int P = M * topk;
@@ -4284,6 +4944,26 @@ struct Glm5NextModel::Impl {
         reset_bcs_events_after_sync();
         for (int p = 0; p < P; ++p) {
             need(ids_p[p] >= 0 && ids_p[p] < E, "router id outside expert range");
+        }
+        if (hot_profile_ && layer >= lb && layer < le && M <= kSmallRows) {
+            if (!ep_layer()) {
+                for (int m = 0; m < M; ++m) hot_profile_->record(layer - lb, ids_p + (size_t)m * topk, topk);
+            } else {
+                std::vector<int> owned((size_t)topk);
+                for (int m = 0; m < M; ++m) {
+                    int n = 0;
+                    for (int k = 0; k < topk; ++k) {
+                        const int e = ids_p[(size_t)m * topk + (size_t)k];
+                        if (dsv41_ep_owns(e, ep_rank_, ep_size_)) owned[(size_t)n++] = e;
+                    }
+                    if (n > 0) hot_profile_->record(layer - lb, owned.data(), n);
+                }
+            }
+            hot_profile_dirty_ = true;
+            if (++hot_profile_records_ >= 4096u) {
+                hot_profile_records_ = 0;
+                save_hot_profile();
+            }
         }
 
         const bool can_batched = exl3 && M <= kSmallRows && P <= batched_p_cap_ && moe_a_g != nullptr &&
@@ -4438,6 +5118,23 @@ struct Glm5NextModel::Impl {
                                                  cfg.swiglu_limit, h_cpu_acc_);
                     cpu_guard.p = cpu_cold_pool_.get();
                 }
+
+#ifdef DSV41_HAVE_LINUX_IO_URING
+                struct PreColdGuard {
+                    Glm5NextModel::Impl* self = nullptr;
+                    ~PreColdGuard() { if (self) self->clear_pre_cold_noexcept(); }
+                } pre_cold_guard{this};
+                if (!moe_miss_.empty() && (gpu_repack_ok || !exl3)) {
+                    std::vector<int> cold_now;
+                    cold_now.reserve(moe_miss_.size());
+                    for (int e : moe_miss_) {
+                        const uint64_t key = expert_key(layer, e, E);
+                        if (host_slot_map.find(key) == host_slot_map.end()) cold_now.push_back(e);
+                        if (cold_now.size() >= (size_t)std::max(1, stage_cap_slots)) break;
+                    }
+                    (void)submit_pre_cold_experts(layer, cold_now);
+                }
+#endif
 
                 moe_ordered_.clear();
                 moe_ordered_.insert(moe_ordered_.end(), moe_hit_.begin(), moe_hit_.end());
@@ -4624,7 +5321,8 @@ struct Glm5NextModel::Impl {
 
         if (M > kSmallRows) {
             prof_begin(M);
-            const bool grouped_ok = sparse_mlp_grouped(layer, x, out, M, ids_p, w_p);
+            const bool grouped_ok = exl3 ? sparse_mlp_grouped(layer, x, out, M, ids_p, w_p)
+                                     : sparse_mlp_grouped_fp8(layer, x, out, M, ids_p, w_p);
             prof_end(kPhMoeGrouped, M);
             if (grouped_ok) return;
             // The Compact arena overlays the per-expert staging/accumulator scratch with projection scratch that
@@ -4957,11 +5655,15 @@ struct Glm5NextModel::Impl {
 
         // MLA algebraic latent attention. qback turns per-head 256-dim q_nope into a 512-dim latent-space
         // query using the k half of kv_b; the sparse kernel then treats latent rows as both K and V exactly.
-        // For M = 1..kMaxVerify, slicing into 8-row XMX launches routes M=1 serial and M=2..16 verify through
-        // the exact same M <= 8 DPAS path so every row is 100% M-invariant (ndiff = 0).
+        // With VNNI-prepacked kv_b, M = 1..16 run in a single launch (dual 8-row accumulators for M = 9..16)
+        // cutting verify kv_b reads 2x while preserving bit-exact M-invariance (ndiff = 0).
+        const bool use_vnni = lw.sparse.kv_b_vnni && k_.mla_qback_vnni != nullptr && k_.mla_vproj_vnni != nullptr;
         const Glm5MlaXmxDispatchPlan mla_plan = glm5_plan_mla_xmx(
             M, mla_xmx_min_m_, kMaxVerify, mla_xmx_enable_,
-            k_.mla_qback_xmx != nullptr && k_.mla_vproj_xmx != nullptr);
+            use_vnni || (k_.mla_qback_xmx != nullptr && k_.mla_vproj_xmx != nullptr),
+            use_vnni);
+        const ze_kernel_handle_t k_qback_xmx = use_vnni ? k_.mla_qback_vnni : k_.mla_qback_xmx;
+        const ze_kernel_handle_t k_vproj_xmx = use_vnni ? k_.mla_vproj_vnni : k_.mla_vproj_xmx;
         prof_begin(M);
         if (mla_plan.use_xmx && mla_plan.sliced) {
             for (int si = 0; si < mla_plan.n_slices; ++si) {
@@ -4969,11 +5671,11 @@ struct Glm5NextModel::Impl {
                 const int m_sub = mla_plan.slices[si].m_sub;
                 const void* q_sl = static_cast<const uint8_t*>(big1) + (size_t)m_off * (size_t)Hh * 256u * 2u;
                 void* o_sl = static_cast<uint8_t*>(big3) + (size_t)m_off * (size_t)Hh * 512u * 2u;
-                rt.launch(k_.mla_qback_xmx, 4u, (uint32_t)Hh, 1u,
+                rt.launch(k_qback_xmx, 4u, (uint32_t)Hh, 1u,
                           128u, 1u, 1u, q_sl, lw.sparse.kv_b, o_sl, m_sub, Hh);
             }
         } else if (mla_plan.use_xmx) {
-            rt.launch(k_.mla_qback_xmx, (uint32_t)(((M + 31) / 32) * 4), (uint32_t)Hh, 1u,
+            rt.launch(k_qback_xmx, (uint32_t)(((M + 31) / 32) * 4), (uint32_t)Hh, 1u,
                       128u, 1u, 1u, big1, lw.sparse.kv_b, big3, M, Hh);
         } else {
             rt.launch(M <= 16 ? k_.mla_qback_small : k_.mla_qback,
@@ -5011,11 +5713,11 @@ struct Glm5NextModel::Impl {
                 const int m_sub = mla_plan.slices[si].m_sub;
                 const void* lat_sl = static_cast<const uint8_t*>(big1) + (size_t)m_off * (size_t)Hh * 512u * 2u;
                 void* o_sl = static_cast<uint8_t*>(big2) + (size_t)m_off * (size_t)Hh * 256u * 2u;
-                rt.launch(k_.mla_vproj_xmx, 2u, (uint32_t)Hh, 1u,
+                rt.launch(k_vproj_xmx, 2u, (uint32_t)Hh, 1u,
                           128u, 1u, 1u, lat_sl, lw.sparse.kv_b, o_sl, m_sub, Hh);
             }
         } else if (mla_plan.use_xmx) {
-            rt.launch(k_.mla_vproj_xmx, (uint32_t)(((M + 31) / 32) * 2), (uint32_t)Hh, 1u,
+            rt.launch(k_vproj_xmx, (uint32_t)(((M + 31) / 32) * 2), (uint32_t)Hh, 1u,
                       128u, 1u, 1u, big1, lw.sparse.kv_b, big2, M, Hh);
         } else {
             rt.launch(M <= 16 ? k_.mla_vproj_small : k_.mla_vproj,
@@ -6117,19 +6819,30 @@ struct Glm5NextModel::Impl {
         if (lb == 0) {
             if (embed_host_) {
                 const size_t row_b = (size_t)cfg.hidden * 2u;
-                auto* eh = static_cast<uint8_t*>(h_embed_stage_);
+                const bool pipe_embed = (h_embed_stage_[1] != nullptr && embed_ev_[0] != nullptr && embed_ev_[1] != nullptr);
                 for (int r0 = 0; r0 < M; r0 += kEmbedHostStrip) {
                     const int nr = std::min(kEmbedHostStrip, M - r0);
+                    const int lane = pipe_embed ? (embed_lane_++ & 1) : 0;
+                    if (pipe_embed && embed_ev_armed_[lane]) {
+                        rt.event_host_sync(embed_ev_[lane]);
+                        rt.event_host_reset(embed_ev_[lane]);
+                        embed_ev_armed_[lane] = false;
+                    }
+                    auto* eh = static_cast<uint8_t*>(h_embed_stage_[lane]);
                     for (int i = 0; i < nr; ++i) {
                         const int tok = tokens[(size_t)(r0 + i)];
                         need(tok >= 0 && tok < cfg.vocab, "token id outside vocabulary");
                         std::memcpy(eh + (size_t)i * row_b, embed_tv_->data + (size_t)tok * row_b, row_b);
                     }
                     rt.h2d(d_embed_stage_, eh, (size_t)nr * row_b);
+                    if (pipe_embed) {
+                        rt.ccs_barrier_signal(embed_ev_[lane]);
+                        embed_ev_armed_[lane] = true;
+                    }
                     uint8_t* dst_hc = static_cast<uint8_t*>(x_hc) + (size_t)r0 * kHc * row_b;
                     rt.launch(k_.embed_expand, (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)nr, 1u, 256u, 1u, 1u,
                               d_embed_seq_ids_, d_embed_stage_, dst_hc, cfg.hidden);
-                    if (r0 + nr < M) rt.sync();
+                    if (!pipe_embed && r0 + nr < M) rt.sync();
                 }
             } else {
                 auto* ih = static_cast<int32_t*>(ids_host);
@@ -6429,6 +7142,10 @@ Glm5NextModel::Glm5NextModel(L0Runtime& rt, const std::string& model_dir, const 
 
 Glm5NextModel::~Glm5NextModel() { impl_.reset(); }
 
+void Glm5NextModel::save_hot_profile() {
+    if (impl_) impl_->save_hot_profile();
+}
+
 namespace {
 std::vector<Glm5TensorInfo> read_tensor_infos(const std::string& dir) {
     SafetensorsStore st;
@@ -6585,8 +7302,10 @@ std::string Glm5NextModel::tier_stats() const {
 }
 
 std::string Glm5NextModel::prefill_features() const {
-    return std::string("kda=") + (impl_->kda_chunk_enable_ ? "chunkwise" : "serial") +
-           " mhc=" + (impl_->hc_xmx_enable_ ? "xmx" : "scalar");
+    std::string out = std::string("kda=") + (impl_->kda_chunk_enable_ ? "chunkwise" : "serial") +
+                      " mhc=" + (impl_->hc_xmx_enable_ ? "xmx" : "scalar");
+    if (!impl_->exl3) out += std::string(" fp8moe=") + (impl_->grouped_prefill_ok_ ? "grouped" : "per-expert");
+    return out;
 }
 
 // Persistent two-rank worker pool for --ep 2: one reusable std::thread per rank, so a decode/verify step or prefill
@@ -6750,6 +7469,7 @@ Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextP
             mo.ep_size = 2;
             mo.ep_rank = r;
             mo.ep_peer = &ep_peer_;
+            if (!mo.moe_hot_profile.empty()) mo.moe_hot_profile += ".ep" + std::to_string(r);
             mo.expert_host_bytes = glm5_ep2_host_budget_for_rank(host_total, r, rank0_has_mtp);
             mo.host_tier_disabled = opt.host_tier_disabled || opt.model.host_tier_disabled;
             if (r == 1) {
@@ -6787,6 +7507,7 @@ Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextP
                 }
             }
             mo.host_tier_disabled = opt.host_tier_disabled || opt.model.host_tier_disabled;
+            if (pp > 1 && !mo.moe_hot_profile.empty()) mo.moe_hot_profile += ".s" + std::to_string(stage);
             mo.layer_begin = stage == 0 ? 0 : pp2_split;
             mo.layer_end = stage + 1 == pp ? cfg.layers : pp2_split;
             if (pp == 1) { mo.layer_begin = 0; mo.layer_end = cfg.layers; }
@@ -6921,6 +7642,10 @@ Glm5NextPipeline::~Glm5NextPipeline() {
     if (link_free_ev_) zeEventDestroy(link_free_ev_);
     if (link_pool_) zeEventPoolDestroy(link_pool_);
     while (!runtimes_.empty()) runtimes_.pop_back();   // runtimes_[0] owns the shared context
+}
+
+void Glm5NextPipeline::save_hot_profile() {
+    for (auto& st : stages_) st->save_hot_profile();
 }
 
 const Glm5NextConfig& Glm5NextPipeline::config() const { return stages_.front()->config(); }

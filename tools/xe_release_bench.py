@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import http.client
 import json
 import math
@@ -197,6 +198,9 @@ def parse_cli_metrics(output: str) -> Dict[str, Any]:
         dec_line = output[m_dec.start(): len(output) if line_end < 0 else line_end]
         spec = re.search(r"drafted=(\d+)\s+accepted=(\d+)\s+accept_rate=([0-9.]+)%", dec_line)
         if spec:
+            label = re.search(r"\[(mtp|dflash)2?(?:-[a-z0-9]+)?-K\d+: $", dec_line[:spec.start()])
+            if label:
+                res["drafter"] = label.group(1)
             res["spec_drafted"] = int(spec.group(1))
             res["spec_accepted"] = int(spec.group(2))
             res["accept_rate_pct"] = float(spec.group(3))
@@ -208,6 +212,7 @@ def parse_cli_metrics(output: str) -> Dict[str, Any]:
                 next_line,
             )
             if spec_df2:
+                res["drafter"] = "dflash"
                 res["spec_drafted"] = int(spec_df2.group(1))
                 res["spec_accepted"] = int(spec_df2.group(2))
                 res["accept_rate_pct"] = float(spec_df2.group(3))
@@ -546,6 +551,76 @@ def stream_chat_request(
     return out
 
 
+def extract_printed_token_ids(output: str) -> Optional[List[int]]:
+    """Strictly parse the numeric `[tokens]` row emitted by CLI `--print-tokens`.
+
+    Returns None when the row is absent or malformed; an empty list is a valid zero-token row.
+    """
+    m = re.search(r"(?m)^\[tokens\]([^\n]*)", output)
+    if not m:
+        return None
+    parts = m.group(1).strip().split()
+    if not all(re.fullmatch(r"-?[0-9]+", x) for x in parts):
+        return None
+    return [int(x) for x in parts]
+
+
+def token_ndiff(a: List[int], b: List[int]) -> int:
+    """Token-level edit count used by greedy serial/speculative parity receipts."""
+    return sum(1 for x, y in zip(a, b) if x != y) + abs(len(a) - len(b))
+
+
+def token_sha256(tokens: List[int]) -> str:
+    return hashlib.sha256((" ".join(str(x) for x in tokens)).encode("utf-8")).hexdigest()
+
+
+def greedy_parity(serial: dict, arms: Dict[str, dict], repeats: int) -> dict:
+    """Keep agreement of surviving rows distinct from proof of speculative execution."""
+    if not arms:
+        return {"status": "skipped", "skipped_reason": "no speculative arm requested"}
+    result = {"status": "unverified", "requested_repeats": repeats, "comparisons": [],
+              "token_rows_complete": True}
+    refs = serial.get("_token_ids_runs") or []
+    ref = refs[0] if refs else []
+    incomplete = []
+    repeat_ndiff = 0
+    for mode, scenario in {"serial": serial, **arms}.items():
+        rows = scenario.get("_token_ids_runs") or []
+        counts = scenario.get("gen_tokens_runs") or []
+        drafts = scenario.get("spec_drafted_runs") or []
+        rows_complete = (len(rows) == len(counts) == repeats
+                         and all(row and len(row) == n + 1 for row, n in zip(rows, counts)))
+        result["token_rows_complete"] &= rows_complete
+        valid_drafts = all(n == 0 for n in drafts) if mode == "serial" else all(n > 0 for n in drafts)
+        if (scenario.get("status") != "ok" or scenario.get("failed_runs") or not rows_complete
+                or scenario.get("repeats") != repeats or len(drafts) != repeats or not valid_drafts):
+            incomplete.append(mode)
+        if not rows or not rows[0]:
+            continue
+        repeat_ndiff = max(repeat_ndiff, max(token_ndiff(rows[0], row) for row in rows))
+        if mode != "serial" and ref:
+            result["comparisons"].append({
+                "scenario": "S2_mtp_sampled" if mode == "mtp" else "S3_dflash_sampled",
+                "mode": mode, "ndiff": token_ndiff(ref, rows[0]), "token_count": len(rows[0]),
+                "sha256_match": token_sha256(ref) == token_sha256(rows[0]),
+            })
+    result["evidence_complete"] = not incomplete
+    result["repeat_ndiff"] = repeat_ndiff
+    if ref:
+        result.update(token_count=len(ref), serial_sha256=token_sha256(ref))
+    if result["comparisons"] or repeat_ndiff:
+        result["ndiff"] = max([repeat_ndiff] + [c["ndiff"] for c in result["comparisons"]])
+    if incomplete:
+        result["unverified_modes"] = ", ".join(incomplete)
+    if result.get("ndiff"):
+        result.update(status="error", error="greedy token mismatch across modes or repeats")
+    elif incomplete:
+        result["error"] = "incomplete repeats, token rows or draft evidence: " + ", ".join(incomplete)
+    else:
+        result["status"] = "ok"
+    return result
+
+
 def run_cli_scenario(
     bin_path: str,
     base_args: List[str],
@@ -561,6 +636,7 @@ def run_cli_scenario(
     if extra_env:
         env.update(extra_env)
     runs: List[Dict[str, Any]] = []
+    token_runs: List[Optional[List[int]]] = []
     for rep in range(repeats):
         cmd = [
             bin_path,
@@ -582,6 +658,7 @@ def run_cli_scenario(
         dt = time.perf_counter() - t0
         combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
         m = parse_cli_metrics(combined)
+        token_runs.append(extract_printed_token_ids(combined))
         m["returncode"] = proc.returncode
         m["wall_s"] = round(dt, 2)
         if proc.returncode != 0:
@@ -609,7 +686,19 @@ def run_cli_scenario(
         "prompt_tokens": ref.get("prompt_tokens", 0),
         "gen_tokens": ref.get("gen_tokens", 0),
     }
-    out["spec_drafted_runs"] = [int(r.get("spec_drafted") or 0) for r in ok_runs]
+    expected = "dflash" if "--dflash" in extra_args else "mtp" if "--mtp-k" in extra_args else None
+    out["spec_drafted_runs"] = [int(r.get("spec_drafted") or 0)
+                                if not expected or r.get("drafter") == expected else 0 for r in ok_runs]
+    out["gen_tokens_runs"] = [r["gen_tokens"] for r in ok_runs]
+    ok_run_ids = {id(r) for r in ok_runs}
+    ok_token_runs = [tok for r, tok in zip(runs, token_runs) if id(r) in ok_run_ids]
+    if ok_token_runs and all(x is not None for x in ok_token_runs):
+        typed_runs = [x or [] for x in ok_token_runs]
+        first = typed_runs[0]
+        out["output_token_count"] = len(first)
+        out["output_token_sha256"] = token_sha256(first)
+        out["output_repeat_ndiff"] = max((token_ndiff(first, x) for x in typed_runs), default=0)
+        out["_token_ids_runs"] = typed_runs
     failed = [r for r in runs if r not in ok_runs]
     if failed:
         out["failed_runs"] = len(failed)
@@ -1079,10 +1168,10 @@ def mtp_scenario_result(s2: Dict[str, Any], explicit_weights: bool = False) -> D
             and "requires native MTP weights" in str(s2.get("error", ""))):
         # xe-serve found no MTP tensors although config.json declares a head (e.g. no shard index to check).
         return {"status": "unsupported", "note": "checkpoint has no native MTP weights; pass --mtp-weights"}
-    if s2.get("status") != "ok" or (drafted and min(drafted) > 0):
+    if s2.get("status") != "ok" or (drafted and min(drafted) > 0 and not s2.get("failed_runs")):
         return s2
     out: Dict[str, Any] = {"status": "error", "spec_drafted_runs": drafted,
-                           "error": "MTP run reported no drafted tokens in at least one repeat (MTP head not active?)"}
+                           "error": "MTP repeat failed or reported no drafted tokens"}
     if "failed_runs" in s2:
         out["failed_runs"] = s2["failed_runs"]
         out["run_error"] = s2.get("error", "")
@@ -1286,6 +1375,12 @@ def build_base_args(args: argparse.Namespace) -> List[str]:
         base += ["--vram-cap", str(args.vram_cap)]
     if args.moe_cache_slots:
         base += ["--moe-cache-slots", args.moe_cache_slots]
+    ngram_residency = str(getattr(args, "ngram_residency", "") or "").strip()
+    if ngram_residency:
+        base += ["--ngram-residency", ngram_residency]
+    kv_quant = str(getattr(args, "kv_quant", "") or "").strip()
+    if kv_quant:
+        base += ["--kv-quant", kv_quant]
     # --greedy in --extra-args selects the sampling mode (see cmd_run); it is not forwarded as a base flag.
     base += [arg for arg in (args.extra_args or "").split() if arg != "--greedy"]
     return base
@@ -1308,11 +1403,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     is_glm53 = model_type.startswith(("glm5_next", "glm53"))
     is_nemochonk = model_type.startswith(("nemochonk", "mistral5", "mistral_large5"))
     is_muse_glimmer = model_type.startswith("muse_glimmer")
+    # Engines with a GDN S_state and the opt-in BF16 storage (XE_GDN_SSTATE): Qwen4 and the Qwen3.5/3.8 hybrids.
+    gdn_sstate_family = is_qwen4 or bool(model_info.get("is_qwen3_hybrid"))
     extra_tokens = (args.extra_args or "").split()
     extra_flags = {t.split("=", 1)[0] for t in extra_tokens}  # "--tp=2" is the flag "--tp"
     mtp_weights = getattr(args, "mtp_weights", "") or ""
     engram_dirs = list(getattr(args, "engram_dir", None) or [])
     moe_host_gb = str(getattr(args, "moe_host_gb", "") or "").strip()
+    ngram_residency = str(getattr(args, "ngram_residency", "") or "").strip()
+    kv_quant = str(getattr(args, "kv_quant", "") or "").strip()
     dspark = getattr(args, "dspark", None)
     yoco_keep = str(getattr(args, "yoco_prefill_keep", "") or "").strip()
     moe_hot_profile = str(getattr(args, "moe_hot_profile", "") or "").strip()
@@ -1385,6 +1484,22 @@ def cmd_run(args: argparse.Namespace) -> int:
         else:
             print("ERROR: --dspark is DeepSeek-V4.1 or Inkling-2 only", file=sys.stderr)
             return 2
+    qwen4_ep_type = model_type in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text")
+    if ep > 1:
+        if not (is_dsv41 or is_glm53 or is_nemochonk or qwen4_ep_type):
+            print("ERROR: --ep 2 is DeepSeek-V4.1, GLM-5.3, NemoChonk, or Qwen4 MoE/qwen4_exp only", file=sys.stderr)
+            return 2
+        if qwen4_ep_type:
+            if args.moe_cache_slots not in ("", "off", "0"):
+                print("ERROR: Qwen4 --ep 2 cannot combine with --moe-cache-slots", file=sys.stderr)
+                return 2
+            if args.dflash:
+                print("ERROR: Qwen4 --ep 2 cannot combine with --dflash", file=sys.stderr)
+                return 2
+            ep_clash = sorted(extra_flags & {"--loop", "--loop-adapter", "--lora", "--solospec"})
+            if ep_clash:
+                print(f"ERROR: Qwen4 --ep 2 cannot combine with {ep_clash[0]}", file=sys.stderr)
+                return 2
     if moe_host_gb:
         if not (is_qwen4 or auto_pipeline_family):
             print("ERROR: --moe-host-gb is Qwen4 / DeepSeek-V4.1 / GLM-5.3 / NemoChonk only", file=sys.stderr)
@@ -1403,6 +1518,16 @@ def cmd_run(args: argparse.Namespace) -> int:
     if moe_hot_profile and not (is_qwen4 or is_dsv41 or is_nemochonk):
         print("ERROR: --moe-hot-profile is Qwen4 / DeepSeek-V4.1 / NemoChonk only", file=sys.stderr)
         return 2
+    if ngram_residency:
+        if not is_qwen4:
+            print("ERROR: --ngram-residency is Qwen4/qwen4_exp only", file=sys.stderr)
+            return 2
+        if ngram_residency not in ("auto", "ram", "nvme", "mmap"):
+            print("ERROR: --ngram-residency must be auto, ram, nvme, or mmap", file=sys.stderr)
+            return 2
+    if kv_quant and "--kv-quant" in extra_flags:
+        print("ERROR: pass --kv-quant either as the tool option or in --extra-args, not both", file=sys.stderr)
+        return 2
     glm53_mtp = is_glm53 and (int(model_info.get("native_mtp_layers") or 0) > 0 or bool(mtp_weights))
     nemochonk_mtp = is_nemochonk and int(model_info.get("native_mtp_layers") or 0) > 0
     mtp_capable = args.mtp_k > 0 and ((not pipeline and (is_qwen4 or qwen3_mtp)) or glm53_mtp or nemochonk_mtp)
@@ -1418,7 +1543,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     # scenarios that cannot take them (--mtp-weights with --no-mtp), or hide a VRAM-cap simulation.
     clash = sorted(extra_flags & {"--tp", "--ep", "--devices", "--device", "--pp", "--pp-split", "--model",
                                   "--vram-cap", "--mtp-weights", "--engram-dir", "--moe-host-gb", "--dspark",
-                                  "--yoco-prefill-keep", "--moe-hot-profile"})
+                                  "--yoco-prefill-keep", "--moe-hot-profile", "--ngram-residency"})
     if clash:
         print(f"ERROR: --extra-args must not set {clash[0]}; use the tool's own options", file=sys.stderr)
         return 2
@@ -1453,7 +1578,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     sampling = "greedy" if "--greedy" in extra_tokens else args.sampling
     if sampling == "greedy":
         temp, top_p, top_k = 0.0, 1.0, 0
-        sampling_args = ["--greedy"]
+        sampling_args = ["--greedy", "--print-tokens"]
     else:
         temp, top_p, top_k = args.temp, args.top_p, args.top_k
         sampling_args = [
@@ -1482,7 +1607,17 @@ def cmd_run(args: argparse.Namespace) -> int:
                          else topology[topology.index("--device") + 1] if "--device" in topology else "auto")
 
     max_seq = args.max_seq
-    repeats = 1 if args.profile == "quick" else 2
+    repeats_override = getattr(args, "repeats", None)
+    if repeats_override is not None:
+        try:
+            repeats_override = int(repeats_override)
+        except (TypeError, ValueError):
+            print("ERROR: --repeats must be an integer in 1..5", file=sys.stderr)
+            return 2
+        if not 1 <= repeats_override <= 5:
+            print("ERROR: --repeats must be an integer in 1..5", file=sys.stderr)
+            return 2
+    repeats = repeats_override if repeats_override is not None else (1 if args.profile == "quick" else 2)
     max_toks = 160 if args.profile == "quick" else 256
     long_toks = 4096 if args.profile == "quick" else (8192 if args.profile == "standard" else 16384)
 
@@ -1494,6 +1629,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"Model: {model_info['model_name']} ({model_info['model_type']}) | Caps: {caps}", flush=True)
 
     scenarios: Dict[str, Any] = {}
+    parity_arms = {}
+    if (mtp_k_explicit and args.mtp_k > 0) or mtp_weights:
+        parity_arms["mtp"] = {}
     gpu_vram_gib = 0.0
     weights_gib = 0.0
     gpu_name = "unknown"
@@ -1602,6 +1740,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 repeats=repeats,
             )
             # Every measured repeat must have drafted, or the medians would mix MTP and non-MTP runs.
+            parity_arms["mtp"] = s2
             s2 = mtp_scenario_result(s2, explicit_weights=bool(mtp_weights))
             scenarios["S2_mtp_sampled"] = s2
             print(f"     -> dec={s2.get('decode_tps_median')} tok/s | avg_tok/step={s2.get('avg_tok_per_step')} "
@@ -1619,6 +1758,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             sampling_args,
             repeats=repeats,
         )
+        parity_arms["dflash"] = s3
+        if s3.get("status") == "ok" and (s3.get("failed_runs") or s3.get("repeats") != repeats
+                                         or min(s3.get("spec_drafted_runs", []), default=0) <= 0):
+            s3 = {"status": "error", "error": "DFlash repeat failed or reported no drafted tokens",
+                  "failed_runs": s3.get("failed_runs", 0), "spec_drafted_runs": s3.get("spec_drafted_runs", [])}
         scenarios["S3_dflash_sampled"] = s3
         print(f"     -> dec={s3.get('decode_tps_median')} tok/s | avg_tok/step={s3.get('avg_tok_per_step')}", flush=True)
     elif mtp_weights:
@@ -1646,10 +1790,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         scenarios["S4a_long_int8_kv"] = s4_i8
         print(f"      -> pre={s4_i8.get('prefill_tps_median')} tok/s | dec={s4_i8.get('decode_tps_median')} tok/s | VRAM={s4_i8.get('vram_allocated_gib')} GiB", flush=True)
 
-    if is_qwen4 and caps["k8v4"] and (tp > 1 or pipeline):
-        scenarios["S4b_long_k8v4_1m"] = {"status": "unsupported",
-                                          "note": "--kv-quant k8v4 requires " + ("--pp 1" if pipeline else "--tp 1")}
-    elif is_qwen4 and caps["k8v4"] and "--kv-quant" in extra_flags:
+    if is_qwen4 and caps["k8v4"] and "--kv-quant" in extra_flags:
         scenarios["S4b_long_k8v4_1m"] = {
             "status": "skipped",
             "skipped_reason": "--kv-quant already specified in --extra-args; skipping fixed k8v4 scenario",
@@ -1676,7 +1817,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     elif is_qwen4:
         scenarios["S4b_long_k8v4_1m"] = {"status": "unsupported", "note": "requires xe-serve v0.14.0+ (--kv-quant k8v4)"}
 
-    if is_qwen4 and caps["gdn_sstate_bf16"]:
+    if gdn_sstate_family and caps["gdn_sstate_bf16"]:
         print(f"[S4c] Long-context ({long_toks} tok) opt-in BF16 GDN S_state (2x less state VRAM)...", flush=True)
         s4_bf16s = run_cli_scenario(
             bin_path,
@@ -1690,13 +1831,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         scenarios["S4c_long_gdn_bf16_sstate"] = s4_bf16s
         print(f"      -> pre={s4_bf16s.get('prefill_tps_median')} tok/s | dec={s4_bf16s.get('decode_tps_median')} tok/s | VRAM={s4_bf16s.get('vram_allocated_gib')} GiB", flush=True)
-    elif is_qwen4:
+    elif gdn_sstate_family:
         scenarios["S4c_long_gdn_bf16_sstate"] = {"status": "unsupported", "note": "requires xe-serve v0.14.0+ (XE_GDN_SSTATE=bf16)"}
 
     # S5..S7: Concurrent serve, layer-sliced TBT, and prefix cache (standard / monster)
     if args.profile in ("standard", "monster"):
         serve_c = 8 if gpu_vram_gib >= 20.0 else 4
-        if not multi_slot:
+        if ep > 1 and qwen4_ep_type:
+            scenarios["S5a_serve_plain_concurrent"] = {
+                "status": "unsupported",
+                "note": "Qwen4 --ep 2 supports --max-concurrent 1 only",
+            }
+        elif not multi_slot:
             scenarios["S5a_serve_plain_concurrent"] = {
                 "status": "unsupported",
                 "note": (f"--max-concurrent > 1 is supported on Qwen4 and single-GPU Llama/Qwen3/Inkling-2 dense batching only "
@@ -1855,6 +2001,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             "modes": sweep_modes,
         }
 
+    if sampling == "greedy":
+        scenarios["S0_greedy_speculative_parity"] = greedy_parity(
+            scenarios.get("S1_serial_sampled", {}), parity_arms, repeats)
+
+    for sc in scenarios.values():
+        if isinstance(sc, dict):
+            sc.pop("_token_ids_runs", None)
+
     vram_summary = {}
     if is_qwen4 and not pipeline and tp == 1 and gpu_vram_gib > 0 and weights_gib > 0:
         vram_summary = estimate_qwen4_vram_capacity(
@@ -1907,6 +2061,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             "ctx_sweep": sweep_depths,
             "engram_dir_count": len(engram_dirs),
             "moe_host_gb": moe_host_gb,
+            "ngram_residency": ngram_residency,
+            "kv_quant": kv_quant,
+            "repeats": repeats,
             "dspark": dspark,
             "yoco_prefill_keep": yoco_keep,
             "moe_hot_profile": bool(moe_hot_profile),
@@ -2425,8 +2582,8 @@ def sanitize_receipt_for_public(receipt: Dict[str, Any]) -> Dict[str, Any]:
     clean["binary"] = fields(receipt.get("binary") or {}, "version")
     clean["model"] = fields(receipt.get("model") or {}, "model_name model_type", "weights_gib max_position_embeddings")
     raw_cfg = receipt.get("config") or {}
-    clean["config"] = fields(raw_cfg, "profile sampling moe_cache_slots moe_host_gb yoco_prefill_keep",
-                             "temp top_p top_k seed max_seq dflash vram_cap mtp_weights dspark engram_dir_count moe_hot_profile")
+    clean["config"] = fields(raw_cfg, "profile sampling moe_cache_slots moe_host_gb ngram_residency kv_quant yoco_prefill_keep",
+                             "temp top_p top_k seed max_seq repeats dflash vram_cap mtp_weights dspark engram_dir_count moe_hot_profile")
     clean["config"].update(public_topology(raw_cfg))
     if type(raw_cfg.get("mtp_k")) is int and raw_cfg["mtp_k"] >= 0:
         clean["config"]["mtp_k"] = raw_cfg["mtp_k"]
@@ -2464,6 +2621,21 @@ def sanitize_receipt_for_public(receipt: Dict[str, Any]) -> Dict[str, Any]:
                 "slice_layers decode_tps tbt_p50_ms tbt_p95_ms tbt_p99_ms tbt_max_ms interfering_prompt_tokens "
                 "interfering_ttft_ms cached_tokens cold_ttft_ms warm_ttft_ms ttft_speedup_x")))
         clean["scenarios"][name] = result
+    parity = (receipt.get("scenarios") or {}).get("S0_greedy_speculative_parity")
+    if isinstance(parity, dict) and parity.get("status") in ("ok", "error", "skipped", "unverified"):
+        row = {"status": parity["status"], **fields(parity, "skipped_reason serial_sha256 unverified_modes",
+                                                   "ndiff repeat_ndiff token_count token_rows_complete "
+                                                   "evidence_complete requested_repeats")}
+        if row["status"] == "ok" and parity.get("evidence_complete") is not True:
+            row["status"] = "unverified"
+        comparisons = []
+        for comp in parity.get("comparisons") if isinstance(parity.get("comparisons"), list) else []:
+            if isinstance(comp, dict):
+                comparisons.append(fields(comp, "scenario mode", "ndiff token_count sha256_match"))
+        if comparisons:
+            row["comparisons"] = comparisons
+        clean["scenarios"]["S0_greedy_speculative_parity"] = row
+
     sweep = (receipt.get("scenarios") or {}).get("S8_ctx_sweep")
     if isinstance(sweep, dict) and sweep.get("status") in ("ok", "partial", "error"):
         result = {"status": sweep["status"]}
@@ -2545,6 +2717,22 @@ def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
             )
 
     if not sampled_receipt(pub):
+        parity = sc.get("S0_greedy_speculative_parity") or {}
+        if parity:
+            lines += ["", "### Greedy Speculative Parity", ""]
+            if parity.get("status") == "ok":
+                lines.append(f"Serial/speculative token parity: **ndiff = {parity.get('ndiff', 0)}** "
+                             f"over `{parity.get('token_count', '?')}` tokens.")
+                for comp in parity.get("comparisons") or []:
+                    lines.append(f"- `{comp.get('scenario', '?')}`: ndiff `{comp.get('ndiff', '?')}`, "
+                                 f"tokens `{comp.get('token_count', '?')}`")
+            else:
+                lines.append(f"Serial/speculative token parity: `{parity.get('status')}`")
+                if parity.get("ndiff"):
+                    lines.append(f"Greedy token mismatch: **ndiff = {parity['ndiff']}** "
+                                 f"(within repeats: {parity.get('repeat_ndiff', 0)}).")
+                if parity.get("unverified_modes"):
+                    lines.append(f"Missing repeat, token or draft evidence: {parity['unverified_modes']}.")
         lines += ["", f"Throughput omitted. Reporting speed requires {SAMPLING_REQUIREMENTS}.", ""]
         return "\n".join(lines)
     lines += [
@@ -2710,6 +2898,14 @@ def main() -> int:
         p.add_argument("--dflash-k", type=int, default=7)
         p.add_argument("--engram-dir", action="append", default=[], help="DeepSeek-V4.1 Engram directory (repeatable)")
         p.add_argument("--moe-host-gb", default="", help="Host RAM MoE tier budget: auto, off, or positive GiB")
+        p.add_argument("--ngram-residency", choices=["auto", "ram", "nvme", "mmap"], default="",
+                       help="Qwen4 PLE ngram table residency forwarded to xe-serve (default: engine auto)")
+        p.add_argument("--kv-quant",
+                       choices=["bf16", "int8", "int4", "manifold_2b", "manifold_s4d2b", "manifold_3b",
+                                "manifold_4b", "manifold_5b", "k8v4"],
+                       default="", help="KV cache layout forwarded to xe-serve for scenarios without a fixed KV layout")
+        p.add_argument("--repeats", type=int, default=None,
+                       help="CLI repetitions per sampled scenario (1..5; use 3 for n=3 median receipts)")
         p.add_argument("--dspark", type=int, default=None, help="DeepSeek-V4.1 (0..15) or Inkling-2 (0..7) DSpark draft tokens")
         p.add_argument("--yoco-prefill-keep", default="", help="DeepSeek-V4.1 YOCO prefill keep (auto or non-negative integer)")
         p.add_argument("--moe-hot-profile", default="", help="Hot-expert profile path for Qwen4 / DeepSeek-V4.1 / NemoChonk")

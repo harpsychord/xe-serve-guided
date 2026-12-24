@@ -53,23 +53,25 @@ struct Qwen4VisionConfig {
 };
 
 // Where the ViT weights live between two images.
-enum class VisionWeightResidency { Device, HostRam, Auto };
+enum class VisionWeightResidency { Device, HostRam, Cpu, Auto };
 
 inline const char* vision_residency_name(VisionWeightResidency r) {
     switch (r) {
     case VisionWeightResidency::Device: return "vram";
     case VisionWeightResidency::HostRam: return "ram";
+    case VisionWeightResidency::Cpu: return "cpu";
     case VisionWeightResidency::Auto: return "auto";
     }
     return "?";
 }
 
-// Accepts exactly "auto", "vram" or "ram". Empty, padded, other-case and unknown values fail closed.
+// Accepts exactly "auto", "vram", "ram" or "cpu". Empty, padded, other-case and unknown values fail closed.
 inline VisionWeightResidency parse_vision_residency(const std::string& text, const std::string& source) {
     if (text == "auto") return VisionWeightResidency::Auto;
     if (text == "vram") return VisionWeightResidency::Device;
     if (text == "ram") return VisionWeightResidency::HostRam;
-    throw std::runtime_error(source + " must be auto, vram or ram (got '" + text + "')");
+    if (text == "cpu") return VisionWeightResidency::Cpu;
+    throw std::runtime_error(source + " must be auto, vram, ram or cpu (got '" + text + "')");
 }
 
 // What resolve_vision_residency() needs to know about the command line and the checkpoint.
@@ -344,7 +346,7 @@ inline uint64_t vision_transient_vram_bytes(const Qwen4VisionConfig& cfg) {
 // VRAM auto-sizers leave free for the vision encoder. `vram` keeps the historical fixed 1 GiB (851.8 MiB of weights
 // plus scratch); `ram` only needs the transient of one encode.
 inline uint64_t vision_vram_reserve_bytes(const Qwen4VisionConfig& cfg, VisionWeightResidency residency) {
-    if (residency == VisionWeightResidency::Auto) return 0; // lazy: nothing is resident or reserved before the first image
+    if (residency == VisionWeightResidency::Auto || residency == VisionWeightResidency::Cpu) return 0;
     return residency == VisionWeightResidency::Device ? (1ULL << 30) : vision_transient_vram_bytes(cfg);
 }
 

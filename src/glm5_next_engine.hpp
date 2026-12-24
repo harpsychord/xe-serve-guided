@@ -27,6 +27,8 @@ struct Glm5NextOptions {
     int expert_vram_slots = 0;         // 0 = auto-size fixed VRAM slab to fill free VRAM; >0 = explicit slot cap
     uint64_t expert_host_bytes = 16ULL << 30; // warm host tier; 0 disables it
     bool host_tier_disabled = false;
+    // Optional --moe-hot-profile XEH1 file: persistent hot-expert counts used to seed the LFU residency tiers.
+    std::string moe_hot_profile;
     int io_threads = 4;
     int layer_begin = 0;
     int layer_end = -1;                 // half-open stage range; -1 = num_hidden_layers
@@ -142,6 +144,8 @@ public:
     void restore_prefix_snapshot(const StagePrefixSnap& snap);
     void rollback(int keep_pos);
     void reset();
+    // Persist the XEH1 hot-expert profile when --moe-hot-profile is active (no-op otherwise).
+    void save_hot_profile();
     // Layer-45 drafter (last stage only; every call is a no-op / false elsewhere).
     bool has_mtp() const;
     // A new sequence of n_prompt tokens is about to prefill: start capturing the backbone hidden states.
@@ -254,6 +258,7 @@ public:
                                     int& out_acc, int& out_bonus);
     void rollback(int keep_pos);
     void reset();
+    void save_hot_profile();
     const Glm5NextConfig& config() const;
     int max_seq_len() const;
     int num_stages() const { return (int)stages_.size(); }

@@ -120,6 +120,90 @@ int main() {
         assert(!contains_arg(plan.applied_args, "--moe-cpu-cold"));
     }
 
+    // 6. Qwen3.8-Flash-Next 180B flows through the same policy: EP on homogeneous 2x B70,
+    //    with explicit user topology still taking precedence.
+    {
+        Topology t;
+        t.gpu.count = 2;
+        t.gpu.vram_bytes = 32ULL << 30;
+        t.mem.total = 64ULL << 30;
+        ModelProfile m;
+        m.model_type = "qwen4_exp";
+        m.format = ModelFormat::Exl3Mul1;
+        m.moe = true;
+        m.expert_offload = true;
+        m.weights_bytes = 44ULL << 30;
+        m.routed_expert_bytes = 37906317312ULL;
+        m.ngram_sidecar_bytes = 19840121896ULL;
+        m.embedded_mtp = true;
+        const Decision cold = resolve_cpu_cold(CpuColdRequest::Off, t, m);
+        const Recommendation rec = recommend(t, m, cold);
+        const AutoPlan plan = plan_from_recommendation(rec, {"xe-serve", "run", "--model", "/models/q38"});
+        assert(plan.profile == "qwen38-flashnext-180b-2gpu-ep");
+        assert(contains_pair(plan.applied_args, "--ep", "2"));
+        assert(contains_pair(plan.applied_args, "--devices", "all"));
+        assert(contains_pair(plan.applied_args, "--ngram-residency", "nvme"));
+        assert(contains_pair(plan.applied_args, "--kv-quant", "k8v4"));
+        assert(contains_pair(plan.applied_args, "--mtp-k", "2"));
+        const AutoPlan override_plan = plan_from_recommendation(
+            rec, {"xe-serve", "run", "--model", "/models/q38", "--pp", "auto"});
+        assert(!contains_arg(override_plan.applied_args, "--ep"));
+        assert(!contains_arg(override_plan.applied_args, "--devices"));
+        const AutoPlan no_mtp_plan = plan_from_recommendation(
+            rec, {"xe-serve", "run", "--model", "/models/q38", "--no-mtp"});
+        assert(!contains_arg(no_mtp_plan.applied_args, "--mtp-k"));
+    }
+
+    // 7. Lunar Lake (lnl_m) and Panther Lake (ptl) UMA laptop profiles in run --auto
+    {
+        ModelProfile m;
+        m.model_type = "qwen4_moe";
+        m.moe = true;
+        m.expert_offload = true;
+
+        Topology lnl16;
+        lnl16.gpu.count = 1;
+        lnl16.gpu.arch = "lnl_m";
+        lnl16.mem.total = 16ULL << 30;
+        const auto r16 = recommend(lnl16, m, resolve_cpu_cold(CpuColdRequest::Off, lnl16, m));
+        const auto p16 = plan_from_recommendation(r16, {"xe-serve", "run", "--model", "/models/qwen4"});
+        assert(p16.profile == "lnl-m-16gb");
+        assert(contains_pair(p16.applied_args, "--moe-host-gb", "2"));
+        assert(contains_pair(p16.applied_args, "--ngram-residency", "nvme"));
+        assert(contains_pair(p16.applied_args, "--prefill-chunk", "512"));
+        assert(!contains_arg(p16.applied_args, "--moe-cpu-cold"));
+
+        Topology lnl32;
+        lnl32.gpu.count = 1;
+        lnl32.gpu.arch = "lnl_m";
+        lnl32.mem.total = 32ULL << 30;
+        const auto r32 = recommend(lnl32, m, resolve_cpu_cold(CpuColdRequest::Off, lnl32, m));
+        const auto p32 = plan_from_recommendation(r32, {"xe-serve", "run", "--model", "/models/qwen4"});
+        assert(p32.profile == "lnl-m-32gb");
+        assert(contains_pair(p32.applied_args, "--ngram-residency", "nvme"));
+        assert(contains_pair(p32.applied_args, "--mtp-k", "2"));
+
+        Topology ptl32;
+        ptl32.gpu.count = 1;
+        ptl32.gpu.arch = "ptl";
+        ptl32.mem.total = 32ULL << 30;
+        const auto rp32 = recommend(ptl32, m, resolve_cpu_cold(CpuColdRequest::Off, ptl32, m));
+        const auto pp32 = plan_from_recommendation(rp32, {"xe-serve", "run", "--model", "/models/qwen4"});
+        assert(pp32.profile == "ptl-32gb");
+        assert(contains_pair(pp32.applied_args, "--prefill-chunk", "8"));
+        assert(contains_pair(pp32.applied_args, "--ngram-residency", "nvme"));
+
+        Topology ptl64;
+        ptl64.gpu.count = 1;
+        ptl64.gpu.arch = "ptl";
+        ptl64.mem.total = 64ULL << 30;
+        const auto rp64 = recommend(ptl64, m, resolve_cpu_cold(CpuColdRequest::Off, ptl64, m));
+        const auto pp64 = plan_from_recommendation(rp64, {"xe-serve", "run", "--model", "/models/qwen4"});
+        assert(pp64.profile == "ptl-64gb");
+        assert(contains_pair(pp64.applied_args, "--prefill-chunk", "8"));
+        assert(contains_pair(pp64.applied_args, "--max-seq", "262144"));
+    }
+
     std::printf("test_auto_profile_cpu: ALL PASS\n");
     return 0;
 }

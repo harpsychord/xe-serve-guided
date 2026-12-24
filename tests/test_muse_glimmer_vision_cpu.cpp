@@ -469,6 +469,51 @@ static void test_reference_dequant_and_pixel_shuffle() {
     std::printf("[PASS] reference int4_affine / int8_symmetric dequant & 2x2 pixel_shuffle\n");
 }
 
+static void test_cache_key_prompt() {
+    using xe2::muse_vision::cache_key_prompt;
+    constexpr int P = 7;  // <|patch|>
+    // text(3) + image A(4 patches) + text(2) + image B(3 patches) + text(1)
+    const std::vector<int> prompt = {11, 12, 13, P, P, P, P, 21, 22, P, P, P, 31};
+    const std::vector<std::pair<int, int>> spans = {{3, 4}, {9, 3}};
+    const uint64_t hA = 0x0123456789abcdefULL, hB = 0xfedcba9876543210ULL, hC = 0x0123456789abcdeeULL;
+
+    const auto k1 = cache_key_prompt(prompt, spans, {hA, hB});
+    const auto k2 = cache_key_prompt(prompt, spans, {hA, hB});
+    assert(k1 == k2);  // deterministic
+    assert(k1.size() == prompt.size());
+    // Text IDs kept, image IDs negative.
+    for (int i : {0, 1, 2, 7, 8, 12}) assert(k1[(size_t)i] == prompt[(size_t)i]);
+    for (int i : {3, 4, 5, 6, 9, 10, 11}) assert(k1[(size_t)i] < 0);
+    // Patch index is part of the key.
+    assert(k1[3] != k1[4] && k1[4] != k1[5] && k1[5] != k1[6]);
+
+    // A different image diverges at its first patch.
+    const auto k3 = cache_key_prompt(prompt, spans, {hC, hB});
+    size_t lcp = 0;
+    while (lcp < k1.size() && k1[lcp] == k3[lcp]) ++lcp;
+    assert(lcp == 3);
+    // Changing the second image keeps the first reusable.
+    const auto k4 = cache_key_prompt(prompt, spans, {hA, hC});
+    lcp = 0;
+    while (lcp < k1.size() && k1[lcp] == k4[lcp]) ++lcp;
+    assert(lcp == 9);
+    // Swapped images give a different key.
+    assert(cache_key_prompt(prompt, spans, {hB, hA}) != k1);
+
+    // No images: key == prompt.
+    assert(cache_key_prompt({1, 2, 3}, {}, {}) == std::vector<int>({1, 2, 3}));
+
+    // Fail closed on bad inputs.
+    bool threw = false;
+    try { (void)cache_key_prompt(prompt, spans, {hA}); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+    threw = false;
+    try { (void)cache_key_prompt(prompt, {{11, 4}}, {hA}); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+
+    std::printf("[PASS] image-keyed prefix-cache identity (cache_key_prompt)\n");
+}
+
 } // namespace
 
 int main() {
@@ -480,6 +525,7 @@ int main() {
     test_window_index();
     test_vision_rope_cos_sin();
     test_reference_dequant_and_pixel_shuffle();
+    test_cache_key_prompt();
     std::printf("ALL MUSE GLIMMER VISION CPU TESTS PASSED!\n");
     return 0;
 }

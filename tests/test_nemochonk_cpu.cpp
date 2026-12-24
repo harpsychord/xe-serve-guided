@@ -3,6 +3,7 @@
 
 #include "nemochonk_config.hpp"
 #include "nemochonk_cpu_cold.hpp"
+#include "nemochonk_memory.hpp"
 
 #include <algorithm>
 #include <array>
@@ -311,6 +312,28 @@ void test_mxfp4_and_fp8_kv_roundtrip() {
     assert(max_rel < 0.08f);
 }
 
+void test_indexer_batch_rows() {
+    using xe2::nc_indexer_batch_rows;
+    assert(nc_indexer_batch_rows(0, 524288, 65536, 64, false) == 1);
+    assert(nc_indexer_batch_rows(-1, 524288, 65536, 64, true) == 1);
+    auto step = [](int seq, int rows = 2048) { return nc_indexer_batch_rows(32, 524288, seq, rows, false); };
+    assert(step(0) == 32 && step(32768, 32) == 32);
+    assert(step(65536) == 256 && step(65537) == 128);
+    assert(step(131072) == 128 && step(131073) == 64);
+    assert(step(262144) == 64 && step(262145) == 32);
+    assert(step(524288) == 32 && step(32768, 96) == 64);
+    assert(step(32768, 48) == 32 && step(32768, 257) == 32);
+    assert(nc_indexer_batch_rows(32, 524288, 32768, 2048, true) == 32);
+    assert(nc_indexer_batch_rows(33, 524288, 32768, 2048, false) == 33);
+    assert(nc_indexer_batch_rows(64, 131072, 4096, 2048, false) == 64);
+    assert(nc_indexer_batch_rows(32, 1048576, 262144, 2048, false) == 128);
+    for (int seq = 1; seq <= 524288; seq += 97) {
+        const int rows = step(seq);
+        assert(rows >= 32 && rows <= 256 && rows % 32 == 0);
+        assert(int64_t{rows} * seq <= 32LL * 524288);
+    }
+}
+
 void test_router_score_vs_logit_bias() {
     constexpr int E = 512, K = 10;
     std::mt19937 rng(99);
@@ -501,6 +524,7 @@ int main() {
     test_gdp_householder3_vs_expanded_gdn();
     test_wide_residual_and_clamped_relu2();
     test_mxfp4_and_fp8_kv_roundtrip();
+    test_indexer_batch_rows();
     test_router_score_vs_logit_bias();
     test_cpu_cold_mxfp4_parity();
     std::puts("test_nemochonk_cpu: ALL PASSED");

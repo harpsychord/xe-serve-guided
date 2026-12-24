@@ -71,11 +71,15 @@ jobs:
         with:
           context: .
           push: true
+          pull: true
+          platforms: linux/amd64
           tags: ${{ steps.docker_meta.outputs.tags }}
           labels: ${{ steps.docker_meta.outputs.labels }}
           build-args: |
+            BUILD_KERNELS=pack
             XE_SERVE_VERSION=${{ steps.meta_vars.outputs.version }}
             KERNEL_PACK_VERSION=${{ steps.meta_vars.outputs.kernel_pack_version }}
             KERNELS_SHA256=${{ steps.meta_vars.outputs.kernels_sha256 }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            SOURCE_REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=xe-serve-runtime
+          cache-to: type=gha,mode=max,scope=xe-serve-runtime,ignore-error=true

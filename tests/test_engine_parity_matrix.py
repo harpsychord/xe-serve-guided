@@ -110,6 +110,18 @@ ENGINES = {
         "sessions": ("run_nemotron_h_dflash_session", "run_llama_session"),
         "tok_family": "nemotron_h",
     },
+    "lfm3": {
+        "tus": ("src/lfm3_model.cpp",),
+        "files": (
+            "src/lfm3_model.cpp",
+            "src/lfm3_model.hpp",
+            "src/lfm3_config.hpp",
+            "src/lfm3_dflash2.cpp",
+            "src/lfm3_dflash2.hpp",
+        ),
+        "sessions": ("run_lfm3_session",),
+        "tok_family": "lfm3",
+    },
     "llama": {
         "tus": ("src/llama_model.cpp",),
         "files": (
@@ -124,6 +136,7 @@ ENGINES = {
         "files": (
             "src/inkling2_model.cpp",
             "src/inkling2_model.hpp",
+            "src/inkling2_prefix_cache.hpp",
             "src/inkling2_dspark.cpp",
         ),
         "sessions": ("run_inkling2_session", "run_inkling2_dspark_session"),
@@ -144,8 +157,9 @@ CONTRACTS = (
 # Explicit, documented waivers for capabilities not yet implemented on specific engines.
 # Stale waivers (where the capability now passes) fail the gate so this map only shrinks.
 WAIVERS = {
-    ("inkling2", "prefix_cache"): (
-        "Inkling-2 looped recurrent stack-state prefix caching is not yet wired."
+    ("lfm3", "exl3_loader_or_native_mxfp4"): (
+        "LFM3 is an official BF16-only checkpoint family; quantization is explicitly unsupported "
+        "and the strict config/weight loader refuses quantized variants fail-closed."
     ),
     ("inkling2", "tool_calling"): (
         "Tokenizer::supports_tool_calling() explicitly refuses inkling2/inkling2_loop "
@@ -270,7 +284,7 @@ def main() -> int:
             "prefix_cache": bool(
                 re.search(
                     r"\b(?:Q4PrefixCache|DsLineageCache|Glm5LineageCache|NcLineageCache|NemotronHCache|LineagePrefixCache|"
-                    r"SimpleLivePrefixState|prefix_cache|t2_cache_|Gemma4PrefixCache|capture_kv_snapshot)\b",
+                    r"SimpleLivePrefixState|prefix_cache|t2_cache_|Gemma4PrefixCache|capture_kv_snapshot|capture_slot_prefix)\b",
                     eng_blob + "\n" + sess_blob,
                 )
             ),

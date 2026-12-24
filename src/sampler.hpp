@@ -357,21 +357,7 @@ class Sampler {
         for (auto& kv : active_) kv.second *= inv_sum;
     }
 
-    bool reject_sample_active(int draft_tok, const int* q_ids, const float* q_probs, int n_q,
-                              int& replacement_tok) {
-        double p_d = 0.0;
-        for (const auto& kv : active_) {
-            if (kv.first == draft_tok) { p_d = kv.second; break; }
-        }
-        double q_d = 0.0;
-        for (int j = 0; j < n_q; ++j) {
-            if (q_ids[j] == draft_tok) { q_d = q_probs[j]; break; }
-        }
-        std::uniform_real_distribution<double> uni(0.0, 1.0);
-        double u = uni(rng_);
-        if (q_d > 0.0 && u * q_d < p_d) {
-            return true;
-        }
+    double subtract_draft(const int* q_ids, const float* q_probs, int n_q, double scale) {
         // Residual distribution: r(t) = max(0, p(t) - q(t))
         // When n_q > 16, scatter q_probs into reusable q_dense_ for O(N + n_q) instead of O(N * n_q).
         double r_tot = 0.0;
@@ -385,7 +371,7 @@ class Sampler {
             }
             for (auto& kv : active_) {
                 const double qv = (kv.first >= 0) ? (double)q_dense_[(size_t)kv.first] : 0.0;
-                const double rv = (double)kv.second - qv;
+                const double rv = (double)kv.second - qv * scale;
                 kv.second = (rv > 0.0) ? (float)rv : 0.0f;
                 r_tot += kv.second;
             }
@@ -398,15 +384,47 @@ class Sampler {
                 for (int j = 0; j < n_q; ++j) {
                     if (q_ids[j] == kv.first) { qv = q_probs[j]; break; }
                 }
-                double rv = (double)kv.second - qv;
+                double rv = (double)kv.second - qv * scale;
                 kv.second = (rv > 0.0) ? (float)rv : 0.0f;
                 r_tot += kv.second;
             }
         }
-        if (r_tot <= 1e-12) {
-            // Degenerate FP rounding boundary (p == q): accept/emit draft_tok
-            replacement_tok = draft_tok;
+        return r_tot;
+    }
+
+    bool reject_sample_active(int draft_tok, const int* q_ids, const float* q_probs, int n_q,
+                              int& replacement_tok, const auto& build_target) {
+        build_target();
+        double p_d = 0.0;
+        for (const auto& kv : active_) {
+            if (kv.first == draft_tok) { p_d = kv.second; break; }
+        }
+        double q_d = 0.0;
+        for (int j = 0; j < n_q; ++j) {
+            if (q_ids[j] == draft_tok) { q_d = q_probs[j]; break; }
+        }
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        double u = uni(rng_);
+        if (q_d > 0.0 && u * q_d < p_d) {
             return true;
+        }
+        double r_tot = subtract_draft(q_ids, q_probs, n_q, 1.0);
+        if (r_tot <= 1e-12) {
+            // FP32 weights can round to [1, epsilon]. A rejected draft
+            // can even be absent from the target (e.g. a hard veto).
+            // Match the masses used for drawing, in double, before
+            // subtracting. A tiny positive residual is still sampleable.
+            build_target();
+            double p_sum = 0.0, q_sum = 0.0;
+            for (const auto& kv : active_) p_sum += kv.second;
+            for (int j = 0; j < n_q; ++j) q_sum += q_probs[j];
+            r_tot = subtract_draft(q_ids, q_probs, n_q, q_sum > 0.0 ? p_sum / q_sum : 1.0);
+            if (!(r_tot > 0.0)) {
+                // Even double can lose a tiny tail. Stay on target support.
+                build_target();
+                replacement_tok = draw_from_active();
+                return false;
+            }
         }
         double r = uni(rng_) * r_tot;
         double acc = 0.0;
@@ -492,6 +510,39 @@ public:
                !p.reports_logprobs() && p.suppressed_token_id < 0;
     }
     bool sample_nucleus_from_topk(const GpuTop64Mass& g, int V, const SamplingParams& p, int& out_token) {
+        if (!build_nucleus_from_topk(g, V, p)) return false;
+        out_token = record(draw_from_active(), p);
+        return true;
+    }
+    // Same certified distribution, for lossless speculative rounds. s1 == nullptr: one shard (V0 = vocabulary), else the
+    // two --tp 2 shards. Both return false without an RNG draw when the row is not certified; the caller then runs
+    // sample_with_probs / verify_draft_token_dist on the full row, which these reproduce bit for bit.
+    bool sample_nucleus_with_probs(const GpuTop64Mass& s0, int V0, const GpuTop64Mass* s1, int V1, const SamplingParams& p,
+                                   std::vector<int>& out_ids, std::vector<float>& out_probs, int& out_token) {
+        if (!(s1 ? build_nucleus_from_tp2_topk(s0, V0, *s1, V1, p) : build_nucleus_from_topk(s0, V0, p))) return false;
+        out_ids.clear(); out_probs.clear();
+        for (const auto& kv : active_) { out_ids.push_back(kv.first); out_probs.push_back(kv.second); }
+        out_token = draw_from_active();
+        return true;
+    }
+    bool verify_draft_nucleus(const GpuTop64Mass& s0, int V0, const GpuTop64Mass* s1, int V1, const SamplingParams& p,
+                              int draft_tok, const int* q_ids, const float* q_probs, int n_q, bool& accepted,
+                              int& replacement_tok) {
+        auto build_target = [&] {
+            return s1 ? build_nucleus_from_tp2_topk(s0, V0, *s1, V1, p) : build_nucleus_from_topk(s0, V0, p);
+        };
+        if (!build_target()) return false;
+        bool already_built = true;
+        accepted = reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok, [&] {
+            if (already_built) { already_built = false; return; }
+            (void)build_target();
+        });
+        record(accepted ? draft_tok : replacement_tok, p);
+        return true;
+    }
+
+private:
+    bool build_nucleus_from_topk(const GpuTop64Mass& g, int V, const SamplingParams& p) {
         if (!nucleus_from_topk_ok(p)) throw std::logic_error("sample_nucleus_from_topk: unsupported sampling settings");
         const float inv_t = 1.0f / p.temperature;
         if (!std::isfinite(inv_t) || g.row_has_nan || !(g.mass > 0.0f) || !std::isfinite(g.mass)) return false;
@@ -516,32 +567,129 @@ public:
             const double kept = keep_nucleus(p.top_p);
             const float inv_sum = (kept > 0.0) ? static_cast<float>(1.0 / kept) : 1.0f;
             for (auto& kv : active_) kv.second *= inv_sum;
-            out_token = record(draw_from_active(), p);
             return true;
         }
-        for (int i = 0; i < GpuTop64Mass::K; ++i) {
-            if (g.val[i] > cutoff) active_.emplace_back(g.idx[i], std::exp((g.val[i] - mx) * inv_t));
+        const double err = logit_mass_rel_bound(V);
+        const double mass = (double)g.mass;
+        return finish_nucleus_from_bounds(g.val, g.idx, mx, inv_t, cutoff, mass * (1.0 - err), mass * (1.0 + err), p);
+    }
+
+public:
+    // Two-shard (--tp 2) certified top-p draw (top_k == 0, min_p == 0). Each shard provides its sorted top-64
+    // (idx already offset to global vocab ids) and its local float softmax mass relative to its own finite max
+    // over V0 / V1 logits (kMassWorkGroups work-groups). Returns false (0 RNG draws) whenever the full-row draw
+    // cannot be proven identical.
+    bool sample_nucleus_from_tp2_topk(const GpuTop64Mass& s0, int V0, const GpuTop64Mass& s1, int V1,
+                                      const SamplingParams& p, int& out_token) {
+        if (!build_nucleus_from_tp2_topk(s0, V0, s1, V1, p)) return false;
+        out_token = record(draw_from_active(), p);
+        return true;
+    }
+
+private:
+    bool build_nucleus_from_tp2_topk(const GpuTop64Mass& s0, int V0, const GpuTop64Mass& s1, int V1, const SamplingParams& p) {
+        if (!nucleus_from_topk_ok(p)) throw std::logic_error("sample_nucleus_from_tp2_topk: unsupported sampling settings");
+        if (p.min_p > 0.0f) return false;
+        const float inv_t = 1.0f / p.temperature;
+        if (!std::isfinite(inv_t) || s0.row_has_nan || s1.row_has_nan || V0 < 1 || V1 < 1) return false;
+        constexpr int K = GpuTop64Mass::K;
+        for (int i = 0; i < K; ++i) {
+            if ((std::isnan(s0.val[i]) || (std::isinf(s0.val[i]) && s0.val[i] > 0.0f)) ||
+                (std::isnan(s1.val[i]) || (std::isinf(s1.val[i]) && s1.val[i] > 0.0f))) return false;
         }
+        const bool f0 = std::isfinite(s0.val[0]);
+        const bool f1 = std::isfinite(s1.val[0]);
+        if (!f0 && !f1) return false;
+        const float mx = (f0 && f1) ? std::max(s0.val[0], s1.val[0]) : (f0 ? s0.val[0] : s1.val[0]);
+        const float cutoff = mx - 30.0f * p.temperature;
+
+        float mval[K];
+        int midx[K];
+        int i0 = 0, i1 = 0;
+        for (int out_i = 0; out_i < K; ++out_i) {
+            const bool has0 = (i0 < K) && std::isfinite(s0.val[i0]);
+            const bool has1 = (i1 < K) && std::isfinite(s1.val[i1]);
+            if (!has0 && !has1) {
+                mval[out_i] = -std::numeric_limits<float>::infinity();
+                midx[out_i] = 0;
+                continue;
+            }
+            bool take0 = has0 && !has1;
+            if (has0 && has1) {
+                take0 = (s0.val[i0] != s1.val[i1]) ? (s0.val[i0] > s1.val[i1]) : (s0.idx[i0] < s1.idx[i1]);
+            }
+            if (take0) { mval[out_i] = s0.val[i0]; midx[out_i] = s0.idx[i0]; ++i0; }
+            else       { mval[out_i] = s1.val[i1]; midx[out_i] = s1.idx[i1]; ++i1; }
+        }
+
+        const bool complete_support = !std::isfinite(mval[K - 1]);
+        if (complete_support) {
+            active_.clear();
+            for (int i = 0; i < K; ++i) {
+                const float v = mval[i];
+                if (!std::isfinite(v)) break;
+                if (v > cutoff) active_.emplace_back(midx[i], std::exp((v - mx) * inv_t));
+            }
+            if (active_.empty()) return false;
+            const double kept = keep_nucleus(p.top_p);
+            const float inv_sum = (kept > 0.0) ? static_cast<float>(1.0 / kept) : 1.0f;
+            for (auto& kv : active_) kv.second *= inv_sum;
+            return true;
+        }
+
+        double mass_lo = 0.0, mass_hi = 0.0;
+        const GpuTop64Mass* shards[2] = {&s0, &s1};
+        const int vs[2] = {V0, V1};
+        const bool fin[2] = {f0, f1};
+        constexpr double u = 0x1p-24;
+        for (int s = 0; s < 2; ++s) {
+            if (!fin[s]) continue;
+            const GpuTop64Mass& sh = *shards[s];
+            if (!(sh.mass > 0.0f) || !std::isfinite(sh.mass)) return false;
+            const double err_s = logit_mass_rel_bound(vs[s], GpuTop64Mass::kMassWorkGroups);
+            if (sh.val[0] == mx) {
+                mass_lo += (double)sh.mass * (1.0 - err_s);
+                mass_hi += (double)sh.mass * (1.0 + err_s);
+            } else if (sh.val[0] > cutoff) {
+                const double arg_shift = ((double)sh.val[0] - (double)mx) * (double)inv_t;
+                const double arg_err = u * (61.0 + 2.0 * (std::fabs((double)mx) + 30.0 * (double)p.temperature) * (double)inv_t) + 1e-14;
+                if (!(arg_err < 1e-2)) return false;
+                const double shift_lo = std::exp(arg_shift - arg_err);
+                const double shift_hi = std::exp(arg_shift + arg_err);
+                mass_lo += std::max(0.0, (double)sh.mass * (1.0 - err_s) * shift_lo - (double)vs[s] * 1e-13);
+                mass_hi += (double)sh.mass * (1.0 + err_s) * shift_hi;
+            }
+        }
+        if (!(mass_lo > 0.0) || !std::isfinite(mass_hi)) return false;
+        return finish_nucleus_from_bounds(mval, midx, mx, inv_t, cutoff, mass_lo, mass_hi, p);
+    }
+
+    bool finish_nucleus_from_bounds(const float* top_val, const int* top_idx, float mx, float inv_t, float cutoff,
+                                    double mass_lo, double mass_hi, const SamplingParams& p) {
+        active_.clear();
+        for (int i = 0; i < GpuTop64Mass::K; ++i) {
+            if (top_val[i] > cutoff) active_.emplace_back(top_idx[i], std::exp((top_val[i] - mx) * inv_t));
+        }
+        if (active_.empty()) return false;
         std::sort(active_.begin(), active_.end(), [](const auto& a, const auto& b) {
             return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
         });
-        const double err = logit_mass_rel_bound(V);
-        const double mass = (double)g.mass;
-        const double thresh_lo = (double)p.top_p * (mass * (1.0 - err));
-        const double thresh_hi = (double)p.top_p * (mass * (1.0 + err));
+        const double thresh_lo = (double)p.top_p * mass_lo;
+        const double thresh_hi = (double)p.top_p * mass_hi;
         double cum = 0.0;
         size_t keep = 0;
         while (keep < active_.size() && cum < thresh_lo) cum += active_[keep++].second;
         if (cum < thresh_hi) return false;  // past the 64 values, or the cut depends on the rounding of the mass
-        const float last = g.val[GpuTop64Mass::K - 1];
+        const float last = top_val[GpuTop64Mass::K - 1];
         const float w_out = last > cutoff ? std::exp((last - mx) * inv_t) : 0.0f;
         if (!(active_[keep - 1].second > w_out)) return false;  // a token past the 64 could enter the prefix
         active_.resize(keep);
         const float inv_sum = (float)(1.0 / cum);
         for (auto& kv : active_) kv.second *= inv_sum;
-        out_token = record(draw_from_active(), p);
         return true;
     }
+
+public:
 
     // Exact lossless Target-Sample Matching against a point-mass draft candidate:
     //   Draw sampled ~ p_target(logits).
@@ -604,8 +752,7 @@ public:
     // (draft tokens are committed only if accepted during verify_draft_token_dist).
     int sample_with_probs(const float* logits, int V, const SamplingParams& p,
                           std::vector<int>& out_ids, std::vector<float>& out_probs) {
-        out_ids.clear();
-        out_probs.clear();
+        out_ids.clear(); out_probs.clear();
         const float* filtered = V > 0 ? adjusted(logits, V, p) : logits;
         if (p.temperature <= 0.0f || V <= 0) {
             int tok = 0;
@@ -613,17 +760,12 @@ public:
             for (int i = 0; i < V; ++i) {
                 if (std::isfinite(filtered[i]) && filtered[i] > bv) { bv = filtered[i]; tok = i; }
             }
-            out_ids.push_back(tok);
-            out_probs.push_back(1.0f);
+            out_ids.push_back(tok); out_probs.push_back(1.0f);
             return tok;
         }
         build_dist(filtered, V, p);
-        out_ids.reserve(active_.size());
-        out_probs.reserve(active_.size());
-        for (const auto& kv : active_) {
-            out_ids.push_back(kv.first);
-            out_probs.push_back(kv.second);
-        }
+        out_ids.reserve(active_.size()); out_probs.reserve(active_.size());
+        for (const auto& kv : active_) { out_ids.push_back(kv.first); out_probs.push_back(kv.second); }
         return draw_from_active();
     }
 
@@ -634,8 +776,9 @@ public:
                                  const int* q_ids, const float* q_probs, int n_q,
                                  const SamplingParams& p, int& replacement_tok) {
         if (p.temperature <= 0.0f) return verify_draft_token(logits, V, draft_tok, p, replacement_tok);
-        build_dist(adjusted(logits, V, p), V, p);
-        const bool accepted = reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok);
+        const bool accepted = reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok, [&] {
+            build_dist(adjusted(logits, V, p), V, p);
+        });
         record(accepted ? draft_tok : replacement_tok, p);
         return accepted;
     }
@@ -649,8 +792,9 @@ public:
             replacement_tok = g;
             return false;
         }
-        build_dist_from_topk(vals, idxs, K, p);
-        return reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok);
+        return reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok, [&] {
+            build_dist_from_topk(vals, idxs, K, p);
+        });
     }
 
     // Sample a token from a small candidate score vector (e.g. 16 DFlash-2 candidates) and
