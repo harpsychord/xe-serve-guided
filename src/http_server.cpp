@@ -2550,9 +2550,9 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             }
             // ADR-009: when a guidance set is loaded and the client did not request a JSON
             // response_format, constrain the reply to open with the guidance header line.
-            // Tool-capable requests are left alone: a tool-call reply is exempt (its header
-            // is checked post-hoc by record_guidance_verdict, which skips tool calls).
-            if (!greq.structured && !p.tools_enabled && xe2::GuidanceState::is_loaded()) {
+            // Tool-capable requests also get the header: the constraint releases after the
+            // header completes, so tool calls proceed normally afterward.
+            if (!greq.structured && xe2::GuidanceState::is_loaded()) {
                 std::call_once(vocab_cache->once, [&] {
                     vocab_cache->vocab = xe2::build_structured_vocabulary(tok);
                 });
