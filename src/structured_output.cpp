@@ -1625,6 +1625,11 @@ struct StructuredOutput::HeaderState {
     bool tool_body_dead = false;
     std::string tool_close;
     bool tool_call_done = false;
+    // Latches true the moment the opening delimiter begins, and never resets. Unlike
+    // tool_match (which returns to -1 once the delimiter completes) and tool_body (empty until
+    // the first body byte), this distinguishes "no call ever started" from "delimiter done,"
+    // so EOS may be admitted only before any call has begun.
+    bool tool_call_started = false;
     // First EOS id seen by the mask paths, cached so the done-state can force a clean stop
     // even when a particular prepare_gpu_bitmask() overload is called without an EOS set.
     int cached_eos_id = -1;
@@ -1669,6 +1674,7 @@ struct StructuredOutput::HeaderState {
     void note_accepted_bytes(std::string_view bytes) {
         if (!header_no_prose_active(*this)) return;
         if (tool_match >= 0) {
+            tool_call_started = true; // the opening delimiter is being emitted
             // Still matching the opening delimiter.
             if (bytes == tool_open) { tool_match = -1; return; }
             for (unsigned char c : bytes) {
@@ -1945,7 +1951,7 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
             }
             // Let the model decline to call a tool: while no call is in progress and none has
             // completed, EOS stays admissible so it can simply stop after the header.
-            const bool may_decline = h.tool_match < 0 && h.tool_body.empty() && !h.tool_call_done;
+            const bool may_decline = !h.tool_call_started && !h.tool_call_done;
             for (int id : eos) if (id >= 0 && id < size) logits[id] = blocked;
             if (may_decline) {
                 for (int id : eos) if (id >= 0 && id < size) logits[id] = 0.0f;
@@ -2136,7 +2142,7 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
                     h.gpu_base[id >> 5] |= 1u << (id & 31);
             // Let the model decline to call a tool: while no call is in progress and none has
             // completed, EOS stays admissible so it can simply stop after the header.
-            if (!h.tool_call_done && h.tool_match < 0 && h.tool_body.empty()) {
+            if (!h.tool_call_started && !h.tool_call_done) {
                 for (int id : eos) if (id >= 0 && id < V) h.gpu_base[id >> 5] |= 1u << (id & 31);
             }
         } else {
@@ -2156,7 +2162,7 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
         //   - no call is in progress and none has completed: the model may decline to call a
         //     tool and simply stop after the header.
         const bool may_stop_with_eos = no_prose_post &&
-            (h.tool_call_done || (h.tool_match < 0 && h.tool_body.empty()));
+            (h.tool_call_done || !h.tool_call_started);
         if (!may_stop_with_eos) {
             for (int id : eos) if (id >= 0 && id < V) h.gpu_words[id >> 5] &= ~(1u << (id & 31));
         }
