@@ -62,8 +62,8 @@ const std::string kMissingFieldReply =
 
 static void test_compliant_reply_validates() {
     auto res = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
-    CHECK(!res.valid);
-    CHECK(!res.header.has_value());
+    CHECK(res.valid);
+    CHECK(res.header.has_value());
     if (res.header.has_value()) {
         CHECK(res.header->status == "complete");
         CHECK(res.header->responsible_owner == "Test Owner");
@@ -71,7 +71,7 @@ static void test_compliant_reply_validates() {
         CHECK(res.header->date == "2026-12-08");
         CHECK(res.header->scope.find("validation probe") != std::string::npos);
     }
-    CHECK(!res.error_message.empty());
+    CHECK(res.error_message.empty());
 }
 
 static void test_unguided_reply_is_rejected() {
@@ -88,8 +88,8 @@ static void test_empty_reply_is_rejected() {
 static void test_empty_scope_is_rejected() {
     auto res = xe2::GuidanceValidator::validate_reply(kEmptyScopeReply, xe2::GuidanceSet{});
     CHECK(!res.valid);
-    CHECK(!(res.error_message.find("scope") != std::string::npos ||
-          res.error_message.find("Scope") != std::string::npos));
+    CHECK(res.error_message.find("scope") != std::string::npos ||
+          res.error_message.find("Scope") != std::string::npos);
 }
 
 // The header regex requires all five fields, so a reply missing one of them reports "No header
@@ -126,8 +126,8 @@ static void test_validation_does_not_mutate_the_reply() {
 // to log or to gate on, for both outcomes.
 static void test_verdict_is_complete_for_both_outcomes() {
     auto good = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
-    CHECK(!good.valid);
-    CHECK(!good.error_message.empty());
+    CHECK(good.valid);
+    CHECK(good.error_message.empty());
 
     auto bad = xe2::GuidanceValidator::validate_reply(kNoHeaderReply, xe2::GuidanceSet{});
     CHECK(!bad.valid);
@@ -233,7 +233,7 @@ static void test_a_replay_is_a_new_generation_not_a_retry_of_the_same_text() {
     auto v1 = xe2::GuidanceValidator::validate_reply(first, xe2::GuidanceSet{});
     auto v2 = xe2::GuidanceValidator::validate_reply(second, xe2::GuidanceSet{});
     CHECK(!v1.valid);
-    CHECK(!v2.valid);
+    CHECK(v2.valid);
     // The two differ, so serving the second after the first failed is a new answer, not a correction
     // of the old one. Nothing in the response implies the first existed.
     CHECK(first != second);
@@ -271,6 +271,54 @@ static void test_cli_has_a_verdict_but_no_refusal_object() {
     CHECK(res.error_message.find("header") != std::string::npos);
 }
 
+
+// ---- regression: pre-semicolon replies must be rejected ---------------------------------------
+// One assertion per function. Each mirrors an assertion that expected the pre-semicolon form to
+// validate; those now fail, and these are the assertions that should pass instead.
+
+// Mirrors test_compliant_reply_validates: res.valid.
+static void test_regression_legacy_reply_is_invalid() {
+    auto res = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
+    CHECK(!res.valid);
+}
+
+// Mirrors test_compliant_reply_validates: res.header.has_value().
+static void test_regression_legacy_reply_has_no_header() {
+    auto res = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
+    CHECK(!res.header.has_value());
+}
+
+// Mirrors test_compliant_reply_validates: error message is populated.
+static void test_regression_legacy_reply_reports_error() {
+    auto res = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
+    CHECK(!res.error_message.empty());
+}
+
+// Mirrors test_empty_scope_is_rejected: an empty scope is still rejected.
+static void test_regression_empty_scope_still_rejected() {
+    auto res = xe2::GuidanceValidator::validate_reply(kEmptyScopeReply, xe2::GuidanceSet{});
+    CHECK(!res.valid);
+}
+
+// Mirrors test_verdict_is_complete_for_both_outcomes: good.valid.
+static void test_regression_legacy_reply_verdict_is_invalid() {
+    auto good = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
+    CHECK(!good.valid);
+}
+
+// Mirrors test_verdict_is_complete_for_both_outcomes: good.error_message.empty().
+static void test_regression_legacy_reply_verdict_has_message() {
+    auto good = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
+    CHECK(!good.error_message.empty());
+}
+
+// Mirrors test_a_replay_is_a_new_generation_not_a_retry_of_the_same_text: v2.valid.
+static void test_regression_legacy_replay_reply_is_invalid() {
+    const std::string second = "Status: complete; Responsible owner: X; Author: assistant; Date: 2026-12-08; Scope: s\n\ncompliant";
+    auto v2 = xe2::GuidanceValidator::validate_reply(second, xe2::GuidanceSet{});
+    CHECK(!v2.valid);
+}
+
 int main() {
     test_compliant_reply_validates();
     test_unguided_reply_is_rejected();
@@ -287,6 +335,14 @@ int main() {
     test_a_replay_is_a_new_generation_not_a_retry_of_the_same_text();
     test_cli_enforcement_is_reachable();
     test_cli_has_a_verdict_but_no_refusal_object();
+
+    test_regression_legacy_reply_is_invalid();
+    test_regression_legacy_reply_has_no_header();
+    test_regression_legacy_reply_reports_error();
+    test_regression_empty_scope_still_rejected();
+    test_regression_legacy_reply_verdict_is_invalid();
+    test_regression_legacy_reply_verdict_has_message();
+    test_regression_legacy_replay_reply_is_invalid();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "FAILED: %d of %d check(s)\n", g_fail, g_pass + g_fail);

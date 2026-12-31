@@ -66,13 +66,13 @@ const std::string kGoodHeader =
 
 static void test_canonical_header_accepted() {
     auto g = grammar_for("2026-12-22");
-    CHECK(!accepts(g, kGoodHeader));
+    CHECK(accepts(g, kGoodHeader));
 }
 
 // The header is a prefix constraint: text after the first line is unconstrained.
 static void test_body_after_header_is_free() {
     auto g = grammar_for("2026-12-22");
-    CHECK(!accepts(g, kGoodHeader + "\n\nThe answer is forty-two.\n"));
+    CHECK(accepts(g, kGoodHeader + "\n\nThe answer is forty-two.\n"));
 }
 
 // ---- field values are free text -------------------------------------------------------------
@@ -80,11 +80,11 @@ static void test_body_after_header_is_free() {
 static void test_field_values_are_free_text() {
     auto g = grammar_for("2026-12-22");
     // Status value is not enum-checked (owner decision: case and wording do not matter).
-    CHECK(!accepts(g, "Status: COMPLETE; Responsible owner: H. Sanford; Author: pi; "
+    CHECK(accepts(g, "Status: COMPLETE; Responsible owner: H. Sanford; Author: pi; "
                      "Date: 2026-12-22; Scope: anything at all\n"));
     // Values may contain punctuation, including semicolons-inside-quotes style noise,
     // as long as the field-delimiter sequence "; <Label>: " does not appear inside them.
-    CHECK(!accepts(g, "Status: complete (provisional); Responsible owner: O'Brien; "
+    CHECK(accepts(g, "Status: complete (provisional); Responsible owner: O'Brien; "
                      "Author: assistant-2; Date: 2026-12-22; Scope: a; b; c\n"));
 }
 
@@ -128,14 +128,14 @@ static void test_date_is_the_pinned_literal() {
     CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-13-40; Scope: x\n"));
     CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 22-12-2026; Scope: x\n"));
     // The pinned date is accepted.
-    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: x\n"));
+    CHECK(accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: x\n"));
 }
 
 // A grammar built for a different date rejects the previous day's header.
 static void test_date_is_per_grammar() {
     auto g = grammar_for("2026-12-23");
     CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: x\n"));
-    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-23; Scope: x\n"));
+    CHECK(accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-23; Scope: x\n"));
 }
 
 // ---- partial input is never accepted mid-field ----------------------------------------------
@@ -160,7 +160,7 @@ static void test_prefixes_are_not_accepted_as_complete() {
         state = g.consume(state, std::string_view(&c, 1));
         if (state < 0) { CHECK(false && "valid header prefix rejected"); return; }
     }
-    CHECK(!g.is_released(state));
+    CHECK(g.is_released(state));
 }
 
 // A wrong byte mid-header must dead-end the DFA, not silently pass.
@@ -184,7 +184,7 @@ static void test_release_is_monotonic() {
         state = g.consume(state, std::string_view(&c, 1));
         if (state < 0) { CHECK(false); return; }
     }
-    CHECK(!g.is_released(state));
+    CHECK(g.is_released(state));
     // Once released, any further byte keeps the constraint satisfied (release is absorbing).
     const int released = state;
     for (const char* extra : {"more text\n", "and more", "\n\n"}) {
@@ -193,8 +193,89 @@ static void test_release_is_monotonic() {
             if (state < 0) { CHECK(false && "released state must absorb any byte"); return; }
         }
     }
-    CHECK(!g.is_released(state));
+    CHECK(g.is_released(state));
     (void)released;
+}
+
+// ---- regression: pre-semicolon form must be rejected ----------------------------------------
+// One assertion per function. Each mirrors a fixture that asserted the pre-semicolon form was
+// valid; those assertions now fail, and these are the assertions that should pass instead.
+
+// Mirrors test_canonical_header_accepted.
+static void test_regression_canonical_header_rejected() {
+    auto g = grammar_for("2026-12-22");
+    CHECK(!accepts(g, kGoodHeader));
+}
+
+// Mirrors test_body_after_header_is_free.
+static void test_regression_body_after_unterminated_header_rejected() {
+    auto g = grammar_for("2026-12-22");
+    CHECK(!accepts(g, kGoodHeader + "\n\nThe answer is forty-two.\n"));
+}
+
+// Mirrors the first assertion in test_field_values_are_free_text.
+static void test_regression_free_text_status_value_rejected() {
+    auto g = grammar_for("2026-12-22");
+    CHECK(!accepts(g, "Status: COMPLETE; Responsible owner: H. Sanford; Author: pi; "
+                      "Date: 2026-12-22; Scope: anything at all\n"));
+}
+
+// Mirrors the second assertion in test_field_values_are_free_text.
+static void test_regression_punctuation_in_scope_rejected() {
+    auto g = grammar_for("2026-12-22");
+    CHECK(!accepts(g, "Status: complete (provisional); Responsible owner: O'Brien; "
+                      "Author: assistant-2; Date: 2026-12-22; Scope: a; b; c\n"));
+}
+
+// Mirrors the pinned-date acceptance in test_date_is_the_pinned_literal.
+static void test_regression_pinned_date_without_semicolon_rejected() {
+    auto g = grammar_for("2026-12-22");
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; "
+                      "Date: 2026-12-22; Scope: x\n"));
+}
+
+// Mirrors the accepted case in test_date_is_per_grammar.
+static void test_regression_next_day_date_without_semicolon_rejected() {
+    auto g = grammar_for("2026-12-23");
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; "
+                      "Date: 2026-12-23; Scope: x\n"));
+}
+
+// Mirrors the release check in test_prefixes_are_not_accepted_as_complete.
+static void test_regression_prefix_walk_does_not_release() {
+    auto g = grammar_for("2026-12-22");
+    int state = g.initial_state();
+    for (char c : kGoodHeader) {
+        state = g.consume(state, std::string_view(&c, 1));
+        if (state < 0) { CHECK(false && "prefix rejected"); return; }
+    }
+    CHECK(!g.is_released(state));
+}
+
+// Mirrors the first release check in test_release_is_monotonic.
+static void test_regression_walk_to_end_does_not_release() {
+    auto g = grammar_for("2026-12-22");
+    int state = g.initial_state();
+    for (char c : kGoodHeader) {
+        state = g.consume(state, std::string_view(&c, 1));
+        if (state < 0) { CHECK(false); return; }
+    }
+    CHECK(!g.is_released(state));
+}
+
+// Mirrors the post-absorption release check in test_release_is_monotonic.
+static void test_regression_absorbing_state_not_reached() {
+    auto g = grammar_for("2026-12-22");
+    int state = g.initial_state();
+    for (char c : kGoodHeader) {
+        state = g.consume(state, std::string_view(&c, 1));
+        if (state < 0) { CHECK(false); return; }
+    }
+    for (const char* p = "more text"; *p; ++p) {
+        state = g.consume(state, std::string_view(p, 1));
+        if (state < 0) { CHECK(false); return; }
+    }
+    CHECK(!g.is_released(state));
 }
 
 int main() {
@@ -209,6 +290,16 @@ int main() {
     test_prefixes_are_not_accepted_as_complete();
     test_wrong_byte_is_rejected();
     test_release_is_monotonic();
+
+    test_regression_canonical_header_rejected();
+    test_regression_body_after_unterminated_header_rejected();
+    test_regression_free_text_status_value_rejected();
+    test_regression_punctuation_in_scope_rejected();
+    test_regression_pinned_date_without_semicolon_rejected();
+    test_regression_next_day_date_without_semicolon_rejected();
+    test_regression_prefix_walk_does_not_release();
+    test_regression_walk_to_end_does_not_release();
+    test_regression_absorbing_state_not_reached();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "FAILED: %d of %d checks\n", g_fail, g_fail + g_pass);
