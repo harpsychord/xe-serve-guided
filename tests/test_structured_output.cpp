@@ -168,7 +168,7 @@ int main() {
     {
         // A header the constraint must force. Field values are free text; the date is pinned.
         const std::string header_text =
-            "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: s\n";
+            "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: s;\n";
         // Build a character-level tokenizer fixture whose vocabulary is exactly the header's
         // alphabet, so the header can be spelled one token per character.
         std::string chars;
@@ -222,15 +222,143 @@ int main() {
             const int id = htok.token_to_id(std::string(1, header_text[i]));
             assert(id >= 0);
             header.accept(id);
-            const bool last = (i + 1 == header_text.size());
-            (void)last;
-            assert(!header.complete());
+            // The header is only complete once the trailing newline of the well-formed
+            // "... Scope: s;\n" line has been consumed.
+            assert(header.complete() == (i + 1 == header_text.size()));
         }
-        assert(!header.complete());
+        assert(header.complete());
         // Released: mask() is a no-op, so a sentinel value must survive untouched.
         std::ranges::fill(logits, 1.0f);
         header.mask(logits.data(), (int)logits.size(), {});
         for (float v : logits) assert(v == 1.0f);
+    }
+
+    // ---- ADR-012 (--no-prose): after release, only a literal tool call may follow --------
+    // Same character-level fixture, but the tool-call opening delimiter is added to the
+    // vocabulary as an ordinary (non-special) token so the gate can be exercised without a
+    // real model tokenizer. The delimiter here is "<TC>"; the gate is delimiter-agnostic.
+    {
+        const std::string header_text =
+            "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: s;\n";
+        const std::string tool_delim = "<TC>";
+        std::string chars;
+        for (char c : header_text) if (chars.find(c) == std::string::npos) chars.push_back(c);
+        for (char c : tool_delim) if (chars.find(c) == std::string::npos) chars.push_back(c);
+        std::ostringstream vocab_json;
+        vocab_json << '{';
+        for (size_t i = 0; i < chars.size(); ++i) {
+            if (i) vocab_json << ',';
+            const char c = chars[i];
+            vocab_json << '"';
+            if (c == '"') vocab_json << "\\\"";
+            else if (c == '\\') vocab_json << "\\\\";
+            else if (c == '\n') vocab_json << "\\n";
+            else vocab_json << c;
+            vocab_json << '"' << ':' << i;
+        }
+        vocab_json << '}';
+        const auto dir = std::filesystem::temp_directory_path() /
+                         ("xe-noprose-" + std::to_string(getpid()));
+        std::filesystem::create_directories(dir);
+        {
+            std::ofstream f(dir / "tokenizer.json");
+            f << R"({"model":{"type":"BPE","vocab":)" << vocab_json.str()
+              << R"(,"merges":[]},"added_tokens":[]})";
+        }
+        Tokenizer htok;
+        assert(htok.load(dir.string()));
+        std::filesystem::remove_all(dir);
+        const auto hvocab = build_structured_vocabulary(htok);
+
+        StructuredConstraintSpec header_spec;
+        header_spec.mode = StructuredConstraintSpec::Mode::HeaderPrefix;
+        header_spec.header_date = "2026-12-22";
+        header_spec.no_prose_tool_open = tool_delim;
+        StructuredOutput header(header_spec, htok, hvocab, false);
+
+        // Drive the header to completion.
+        for (char c : header_text) {
+            const int id = htok.token_to_id(std::string(1, c));
+            assert(id >= 0);
+            header.accept(id);
+        }
+        assert(header.complete());
+
+        // Post-release: a prose character must be blocked; the tool-delimiter's first byte
+        // ('<') must be allowed.
+        std::vector<float> logits(htok.vocab_size(), 0.0f);
+        header.mask(logits.data(), (int)logits.size(), {});
+        const int id_space = htok.token_to_id(" ");
+        if (id_space >= 0) assert(!std::isfinite(logits[id_space])); // prose blocked
+        const int id_lt = htok.token_to_id("<");
+        assert(id_lt >= 0 && std::isfinite(logits[id_lt]));          // delimiter start allowed
+
+        // Emit the full delimiter one char at a time; each must be accepted.
+        for (char c : tool_delim) {
+            const int id = htok.token_to_id(std::string(1, c));
+            assert(id >= 0);
+            header.accept(id);
+        }
+        // Delimiter complete: the call body is unconstrained, so any char passes now.
+        std::ranges::fill(logits, 1.0f);
+        header.mask(logits.data(), (int)logits.size(), {});
+        for (float v : logits) assert(v == 1.0f);
+    }
+
+    // --no-prose fail-closed: an empty tool_open with the constraint active must reject
+    // everything post-release rather than silently allowing prose.
+    {
+        const std::string header_text =
+            "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: s;\n";
+        std::string chars;
+        for (char c : header_text) if (chars.find(c) == std::string::npos) chars.push_back(c);
+        std::ostringstream vocab_json;
+        vocab_json << '{';
+        for (size_t i = 0; i < chars.size(); ++i) {
+            if (i) vocab_json << ',';
+            const char c = chars[i];
+            vocab_json << '"';
+            if (c == '"') vocab_json << "\\\"";
+            else if (c == '\\') vocab_json << "\\\\";
+            else if (c == '\n') vocab_json << "\\n";
+            else vocab_json << c;
+            vocab_json << '"' << ':' << i;
+        }
+        vocab_json << '}';
+        const auto dir = std::filesystem::temp_directory_path() /
+                         ("xe-noprose-fail-" + std::to_string(getpid()));
+        std::filesystem::create_directories(dir);
+        {
+            std::ofstream f(dir / "tokenizer.json");
+            f << R"({"model":{"type":"BPE","vocab":)" << vocab_json.str()
+              << R"(,"merges":[]},"added_tokens":[]})";
+        }
+        Tokenizer htok;
+        assert(htok.load(dir.string()));
+        std::filesystem::remove_all(dir);
+        const auto hvocab = build_structured_vocabulary(htok);
+
+        StructuredConstraintSpec header_spec;
+        header_spec.mode = StructuredConstraintSpec::Mode::HeaderPrefix;
+        header_spec.header_date = "2026-12-22";
+        header_spec.no_prose_tool_open = ""; // fail-closed: no delimiter configured
+        StructuredOutput header(header_spec, htok, hvocab, false);
+
+        for (char c : header_text) {
+            const int id = htok.token_to_id(std::string(1, c));
+            assert(id >= 0);
+            header.accept(id);
+        }
+        assert(header.complete());
+        // Post-release with no delimiter: every token must be blocked (fail closed).
+        std::vector<float> logits(htok.vocab_size(), 0.0f);
+        bool threw = false;
+        try {
+            header.mask(logits.data(), (int)logits.size(), {});
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        assert(threw); // no admissible token -> fail closed
     }
 
     for (const char* invalid : {R"({"pattern":"x"})", R"({"$ref":"https://example.test/x"})",

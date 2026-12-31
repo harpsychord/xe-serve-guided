@@ -251,6 +251,7 @@ Per-request HTTP overrides (OpenAI Chat, Completions, Responses, and Anthropic M
 | `--header-timeout <s>`, `--keep-alive-timeout <s>`, `--request-timeout <s>` | `60`, `60`, `300` | HTTP read budgets (headers, idle keep-alive reuse, full body upload); streams are unbounded |
 | `--pd-role <none\|prefill\|decode>`, `--pd-bind <host:port>`, `--pd-prefill-peer <host:port>`, `--pd-min-tokens <N>`, `--pd-key-env <ENV>` | `none`, `host:port+1`, unset, `512`, `XE_PD_KEY` | Single-GPU Qwen4 (`--max-concurrent 1`) live disaggregated Prefill -> Decode (`P4DX v1`) transport bridge: `prefill` serves `POST /v1/internal/pd_prefill` streaming CRC32C + SHA-256 verified KV/GDN/PLE frames; `decode` delegates text prompts `>= --pd-min-tokens` to `--pd-prefill-peer` authenticated via `X-Xe-PD-Key` (`$XE_PD_KEY`) |
 | `--update-check` / `--no-update-check` | on | Cached release notice |
+| `--no-prose` | off | With a guidance set loaded: after the reply header, only a literal tool call may follow. Prose, narration, and reasoning-as-text are rejected at decode time (ADR-012). Fail-closed: a model family with no literal tool-call opener (e.g. MuseAtem) errors instead of degrading. |
 
 ### Stop sequences and token probabilities
 

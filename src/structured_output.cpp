@@ -1506,7 +1506,7 @@ StructuredConstraintSpec parse_response_format(const JsonVal& body) {
     if (type == "text") return {};
     if (type == "json_object") {
         static const auto kJsonObjectGrammar = std::make_shared<const JsonGrammar>(JsonVal{}, true);
-        return {StructuredConstraintSpec::Mode::JsonObject, kJsonObjectGrammar, std::string{}};
+        return {StructuredConstraintSpec::Mode::JsonObject, kJsonObjectGrammar, std::string{}, std::nullopt};
     }
     if (type != "json_schema") throw std::invalid_argument("unsupported response_format.type " + type);
     if (!format.has("json_schema")) bad_schema("missing json_schema field");
@@ -1515,7 +1515,7 @@ StructuredConstraintSpec parse_response_format(const JsonVal& body) {
         bad_schema("name must be a non-empty string");
     if (wrapper.has("strict") && wrapper.at("strict").type != JsonVal::Bool) bad_schema("strict must be boolean");
     if (!wrapper.has("schema")) bad_schema("missing schema");
-    return {StructuredConstraintSpec::Mode::JsonSchema, cached_schema_grammar(wrapper.at("schema")), std::string{}};
+    return {StructuredConstraintSpec::Mode::JsonSchema, cached_schema_grammar(wrapper.at("schema")), std::string{}, std::nullopt};
 }
 
 StructuredGrammarStats grammar_cache_stats(const StructuredConstraintSpec& spec) {
@@ -1543,15 +1543,82 @@ struct StructuredOutput::HeaderState {
     int gpu_base_vocab = -1;
     bool gpu_done = false;
     std::string gpu_joined;
+    // ADR-012 (--no-prose): once the header releases, only a literal tool call may follow.
+    // `tool_open` is the family's literal tool-call opening delimiter. `tool_open_configured`
+    // distinguishes "--no-prose not requested" (false → post-header unconstrained) from
+    // "requested but no literal opener exists" (true + empty → fail closed). `tool_match` is
+    // the KMP prefix-match length into `tool_open` reached by the bytes emitted since release;
+    // -1 means the match completed and any later bytes are prose.
+    std::string tool_open;
+    int tool_match = 0;
+    bool tool_open_configured = false;
 
     HeaderState(std::shared_ptr<const HeaderGrammar> g, const Tokenizer& t,
-                std::shared_ptr<const StructuredVocabulary> v, bool think, std::string_view end, int start)
+                std::shared_ptr<const StructuredVocabulary> v, bool think, std::string_view end, int start,
+                std::optional<std::string> tool_open = std::nullopt)
         : grammar(std::move(g)), state(grammar->initial_state()), tok(t),
           vocabulary(v ? std::move(v) : build_structured_vocabulary(t)),
           thinking(think), thinking_start(start), delimiter(end),
           gpu_base((vocabulary->raw_tokens.size() + 31) / 32),
-          gpu_words((vocabulary->raw_tokens.size() + 31) / 32) {}
+          gpu_words((vocabulary->raw_tokens.size() + 31) / 32),
+          tool_open(tool_open.value_or("")), tool_match(0),
+          tool_open_configured(tool_open.has_value()) {}
+
+    // ADR-012: post-release token gate. Returns false when the token may not be emitted after
+    // the header released under --no-prose. `released` is the caller's pre-accept released
+    // flag; while the header is still being written this returns true unconditionally.
+    bool post_header_allows(int token, bool released) const {
+        if (!header_no_prose_active(*this) || !released) return true;
+        if (tool_open.empty()) return false; // configured but no literal opener: fail closed
+        if (tool_match < 0) return true; // opening delimiter seen: the call body is unconstrained
+        // The token must continue the *remaining* delimiter, not the whole delimiter: after
+        // '<' is consumed (tool_match=1), the next token must be a prefix of "TC>", not "<TC>".
+        return token_is_tool_open_prefix(tok, token,
+                                         std::string_view(tool_open).substr(tool_match));
+    }
+
+    // Advance the tool-call prefix tracker with the bytes a just-accepted token contributed.
+    // Only called for tokens that passed post_header_allows().
+    void note_accepted_bytes(std::string_view bytes) {
+        if (!header_no_prose_active(*this) || tool_match < 0) return;
+        // A token that *is* the whole delimiter completes it in one step (special tokens like
+        // "<|tool_call>" arrive as a single token, never byte-split).
+        if (bytes == tool_open) { tool_match = -1; return; }
+        for (unsigned char c : bytes) {
+            if (tool_match < 0) return; // delimiter already completed by an earlier byte
+            if (c == (unsigned char)tool_open[tool_match]) {
+                if (++tool_match == (int)tool_open.size()) { tool_match = -1; return; }
+                continue;
+            }
+            // Mismatch mid-delimiter: the only viable restart is the delimiter's first byte.
+            if (c == (unsigned char)tool_open[0]) { tool_match = 1; continue; }
+            tool_match = 0;
+            return;
+        }
+    }
 };
+
+// ADR-012 (--no-prose): once the header releases, only a literal tool call may follow. The
+// tool-call opening delimiter is a special token, which the structured vocabulary trie skips,
+// so the gate works on token ids resolved through the tokenizer rather than the trie.
+bool StructuredOutput::header_no_prose_active(const HeaderState& h) {
+    return h.tool_open_configured;
+}
+
+// True when token `id`'s raw bytes are a prefix of the tool-call opening delimiter, or the
+// delimiter itself. Two cases matter:
+//   - byte-prefix: the token's bytes are a strict prefix of the delimiter (multi-token
+//     delimiters like "<tool_call>" split across tokens);
+//   - whole delimiter: the token *is* the delimiter (special tokens like "<|tool_call>" are
+//     single tokens; the trie never sees them, so this is the common case).
+// Special tokens decode verbatim, so this sees delimiters the trie cannot represent.
+bool StructuredOutput::token_is_tool_open_prefix(const Tokenizer& tok, int id, std::string_view open) {
+    const std::string bytes = tok.decode_token_raw(id, false);
+    if (bytes.empty()) return false;
+    if (bytes == open) return true;
+    if (bytes.size() > open.size()) return false;
+    return open.compare(0, bytes.size(), bytes) == 0;
+}
 
 // Mark every token whose bytes keep the header DFA alive from `state`. Shared by mask() and
 // prepare_gpu_bitmask() so the CPU and GPU paths cannot drift. DFS over the token trie carries
@@ -1584,9 +1651,12 @@ StructuredOutput::StructuredOutput(const StructuredConstraintSpec& spec, const T
     if (spec.mode == StructuredConstraintSpec::Mode::HeaderPrefix) {
         // ADR-009: constrain the reply to open with the guidance header line instead of a
         // JSON grammar. The JSON machinery below is bypassed entirely.
+        // ADR-012 (--no-prose): after the header releases, only a literal tool call may
+        // follow. An empty tool_open with no_prose requested fails closed at the first
+        // post-header token (the caller supplies the family's delimiter via the spec).
         header_ = std::make_unique<HeaderState>(
             std::make_shared<const HeaderGrammar>(HeaderGrammar::for_date(spec.header_date)), tokenizer,
-            std::move(vocab), thinking, thinking_end, thinking_start);
+            std::move(vocab), thinking, thinking_end, thinking_start, spec.no_prose_tool_open);
         return;
     }
     state_ = std::make_unique<State>(spec.grammar, tokenizer, std::move(vocab), thinking, thinking_end,
@@ -1738,7 +1808,27 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
                 throw std::runtime_error("no valid token can continue the structured response");
             return;
         }
-        if (h.grammar->is_released(h.state)) return; // header complete: everything is allowed
+        if (h.grammar->is_released(h.state)) {
+            // ADR-012 (--no-prose): after release, only a literal tool call may follow.
+            // The tool-call delimiters are special tokens and never enter the trie, so the
+            // gate is token-level: keep only tokens whose bytes prefix the family's opening
+            // delimiter. Once the delimiter has been seen (tool_match < 0) the call body is
+            // unconstrained and everything is allowed.
+            if (!header_no_prose_active(h)) return; // header complete, no constraint: allow all
+            if (h.tool_match < 0) return;           // delimiter seen: call body unconstrained
+            bool any = false;
+            for (int i = 0; i < size; ++i) {
+                if (h.post_header_allows(i, true) && std::isfinite(logits[i])) {
+                    any = true;
+                } else {
+                    logits[i] = blocked;
+                }
+            }
+            for (int id : eos) if (id >= 0 && id < size) logits[id] = blocked;
+            if (!any)
+                throw std::runtime_error("no valid token can continue the structured response");
+            return;
+        }
         // Keep only tokens whose bytes keep the DFA alive (see header_allowed_tokens).
         const auto& vocab = *h.vocabulary;
         std::vector<uint8_t> allowed;
@@ -1874,7 +1964,9 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
 GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(int suppressed) {
     if (header_) {
         const auto& h = *header_;
-        if (h.thinking || h.grammar->is_released(h.state))
+        // ADR-012: under --no-prose a released header must NOT pass through; the post-header
+        // window still needs a real mask (only tool-call-opening tokens are admissible).
+        if (h.thinking || (h.grammar->is_released(h.state) && !header_no_prose_active(h)))
             return {GrammarGpuMaskView::Kind::Passthrough, -1, suppressed};
         return prepare_gpu_bitmask(std::set<int>{}, suppressed, 0);
     }
@@ -1888,18 +1980,36 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
         auto& h = *header_;
         const int V = vocab_size > 0 ? vocab_size : (int)h.vocabulary->raw_tokens.size();
         const size_t words = (static_cast<size_t>(V) + 31) / 32;
-        if (h.thinking || h.grammar->is_released(h.state))
+        // ADR-012 (--no-prose): after release, the allowed set is the tool-call opening
+        // delimiter's tokens (special tokens, absent from the trie) until the delimiter
+        // completes, after which everything is allowed. Build that set directly instead of
+        // the trie-derived header_allowed_tokens().
+        const bool no_prose_post = header_no_prose_active(h) && h.grammar->is_released(h.state);
+        if ((h.thinking || h.grammar->is_released(h.state)) && !no_prose_post)
             return {Kind::Passthrough, -1, suppressed, nullptr, 0, V};
-        // Build the allowed set into the persistent gpu_base, then copy to gpu_words (the
-        // returned view points at gpu_words, mirroring the JSON path's lifetime contract).
-        std::vector<uint8_t> allowed;
-        header_allowed_tokens(*h.grammar, *h.vocabulary, h.state, allowed);
         h.gpu_base.assign(words, 0);
-        for (int id = 0; id < V && id < (int)allowed.size(); ++id) {
-            if (allowed[id]) h.gpu_base[id >> 5] |= 1u << (id & 31);
+        if (no_prose_post && h.tool_match < 0) {
+            // Delimiter complete: the call body is unconstrained.
+            h.gpu_base.assign(words, ~0u);
+        } else if (no_prose_post) {
+            // Only tokens whose bytes continue the *remaining* delimiter (tool_match bytes
+            // already consumed). Mirrors post_header_allows() on the CPU path.
+            const std::string_view remaining{(std::string_view(h.tool_open)).substr(h.tool_match)};
+            for (int id = 0; id < V; ++id)
+                if (token_is_tool_open_prefix(h.tok, id, remaining))
+                    h.gpu_base[id >> 5] |= 1u << (id & 31);
+        } else {
+            // Build the allowed set into the persistent gpu_base, then copy to gpu_words (the
+            // returned view points at gpu_words, mirroring the JSON path's lifetime contract).
+            std::vector<uint8_t> allowed;
+            header_allowed_tokens(*h.grammar, *h.vocabulary, h.state, allowed);
+            for (int id = 0; id < V && id < (int)allowed.size(); ++id) {
+                if (allowed[id]) h.gpu_base[id >> 5] |= 1u << (id & 31);
+            }
         }
         h.gpu_words = h.gpu_base;
         // EOS before the header completes would end the reply without it; suppress it here.
+        // Under --no-prose post-release, EOS would also end the reply mid-tool-call: suppress.
         for (int id : eos) if (id >= 0 && id < V) h.gpu_words[id >> 5] &= ~(1u << (id & 31));
         if (suppressed >= 0 && suppressed < V) h.gpu_words[suppressed >> 5] &= ~(1u << (suppressed & 31));
         int count = 0, found = -1;
@@ -2072,10 +2182,28 @@ void StructuredOutput::accept(int token) {
             h.thinking = false;
         }
         if (bytes.empty()) return;
+        // ADR-012 (--no-prose): once the header has released, only a literal tool call may
+        // follow. The mask paths normally prevent this; the gate here is the fail-closed
+        // backstop for any path that reaches accept() without going through mask().
+        const bool released = h.grammar->is_released(h.state);
+        if (released && header_no_prose_active(h) && !h.post_header_allows(token, true)) {
+            throw std::runtime_error("token is not a valid structured response continuation");
+        }
+        if (released) {
+            // Post-header: the header DFA is exhausted (its released state is absorbing but
+            // consume() still rejects foreign bytes), so tool-call bytes bypass it entirely.
+            // Track the tool-call prefix for the gate; the text is kept for observability.
+            h.text += bytes;
+            if (header_no_prose_active(h)) h.note_accepted_bytes(bytes);
+            return;
+        }
         const int next = h.grammar->consume(h.state, bytes);
         if (next < 0) throw std::runtime_error("token is not a valid structured response continuation");
         h.state = next;
         h.text += bytes;
+        // Advance the tool-call prefix tracker only once the token is accepted.
+        if (header_no_prose_active(h) && h.grammar->is_released(h.state))
+            h.note_accepted_bytes(bytes);
         return;
     }
     auto& s = *state_;

@@ -191,14 +191,18 @@ public:
     // bit-exact parity invariant requires the served bytes to be what the decoder produced.
     static void set_enforce(bool on) { enforce_ = on; }
     static void set_strict(bool on) { strict_ = on; }
+    static void set_no_prose(bool on) { no_prose_ = on; }
     static bool enforce_enabled() { return enforce_; }
     static bool strict_enabled() { return strict_; }
+    // ADR-012: after the guidance header releases, only a literal tool call may follow.
+    static bool no_prose_enabled() { return no_prose_; }
 
 private:
     static std::optional<GuidanceSet> active_set_;
     static std::string injection_string_;
     static bool enforce_;
     static bool strict_;
+    static bool no_prose_;
 };
 
 }  // namespace xe2

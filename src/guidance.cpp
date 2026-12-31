@@ -21,6 +21,7 @@ std::optional<GuidanceSet> GuidanceState::active_set_ = std::nullopt;
 std::string GuidanceState::injection_string_ = "";
 bool GuidanceState::enforce_ = false;
 bool GuidanceState::strict_ = false;
+bool GuidanceState::no_prose_ = false;
 
 std::optional<GuidanceSet> GuidanceLoader::load(const fs::path& guidance_dir) {
     if (!fs::exists(guidance_dir) || !fs::is_directory(guidance_dir)) {

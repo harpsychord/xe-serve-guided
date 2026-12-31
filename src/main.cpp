@@ -10194,6 +10194,9 @@ static void print_usage() {
         "  --guidance-serve-on-violation  Serve a non-compliant reply and mark it, rather than\n"
         "                               withholding it. The reply reaches the user with the\n"
         "                               violation recorded beside it.\n"
+        "  --no-prose                  With a guidance set loaded: after the reply header, only a\n"
+        "                               literal tool call may follow. Prose, narration, and\n"
+        "                               reasoning-as-text are rejected at decode time (ADR-012).\n"
         "\n"
         "Note: guidance that requires the model to apply a check to itself can make some families\n"
         "degrade under --no-think. Measured on Gemma-4 12B dense: a rule set carrying recursive\n"
@@ -10751,6 +10754,8 @@ static int run_main(int argc, char** original_argv) {
     std::string guidance_version;
     bool enforce_guidance = false;
     bool strict_guidance = false;
+    // ADR-012: after the guidance header releases, allow only a literal tool call (no prose).
+    bool no_prose = false;
     // Serve a non-compliant reply anyway and mark it, rather than withholding it. The reply
     // reaches the user with the violation recorded, so the flag is a quality signal instead of
     // a switch that eats answers.
@@ -11083,6 +11088,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--guidance-version") guidance_version = next_val(a, i);
         else if (a == "--enforce-guidance") enforce_guidance = true;
         else if (a == "--strict-guidance") strict_guidance = true;
+        else if (a == "--no-prose") no_prose = true;
         else if (a == "--guidance-serve-on-violation") guidance_serve_on_violation = true;
         else if (a == "--greedy") force_greedy = true;
         else if (a == "--print-tokens") print_token_ids = true;
@@ -11405,8 +11411,12 @@ static int run_main(int argc, char** original_argv) {
         // false, so a deployment that does not pass the flags is unaffected.
         xe2::GuidanceState::set_enforce(enforce_guidance);
         xe2::GuidanceState::set_strict(strict_guidance);
+        xe2::GuidanceState::set_no_prose(no_prose);
         if (enforce_guidance) {
             std::printf("[guidance] Validation enforcement enabled\n");
+        }
+        if (no_prose) {
+            std::printf("[guidance] --no-prose: post-header replies are constrained to tool calls only\n");
         }
         if (strict_guidance) {
             std::printf("[guidance] Strict guidance validation enabled\n");

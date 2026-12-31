@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -44,6 +45,11 @@ struct StructuredConstraintSpec {
     std::shared_ptr<const JsonGrammar> grammar;
     // HeaderPrefix only: the UTC date (YYYY-MM-DD) the reply header's Date field is pinned to.
     std::string header_date;
+    // HeaderPrefix only (ADR-012): after the header releases, only a literal tool call may
+    // follow. nullopt = --no-prose not requested (post-header is unconstrained). A present
+    // value is the family's literal tool-call opening delimiter; an empty string means the
+    // family has no literal opener, which fails closed at the first post-header token.
+    std::optional<std::string> no_prose_tool_open;
 };
 
 struct StructuredGrammarStats {
@@ -124,6 +130,10 @@ public:
 private:
     struct State;
     struct HeaderState;
+    // ADR-012 (--no-prose) helpers. Defined in structured_output.cpp; declared here because
+    // they reference the private HeaderState.
+    static bool header_no_prose_active(const HeaderState& h);
+    static bool token_is_tool_open_prefix(const Tokenizer& tok, int id, std::string_view open);
     std::unique_ptr<State> state_;
     // Non-null only for the ADR-009 reply-header constraint. When set, the JSON grammar
     // machinery is bypassed entirely and the reply is constrained to open with the guidance

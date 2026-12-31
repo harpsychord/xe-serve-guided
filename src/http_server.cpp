@@ -8,6 +8,7 @@
 #include "qwen4_vision.hpp"
 #include "anthropic_api.hpp"
 #include "gemma_tool_format.hpp"
+#include "tool_call_format.hpp"
 #include "http_connection.hpp"
 #include "http_metrics.hpp"
 #include "http_observability.hpp"
@@ -2559,6 +2560,13 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                 xe2::StructuredConstraintSpec header_spec;
                 header_spec.mode = xe2::StructuredConstraintSpec::Mode::HeaderPrefix;
                 header_spec.header_date = xe2::GuidanceInjector::current_utc_date();
+                // ADR-012 (--no-prose): after the header releases, only a literal tool call may
+                // follow. The family's literal opening delimiter is the allow-list; an empty
+                // delimiter (e.g. MuseAtem, which has no single literal opener) fails closed.
+                if (xe2::GuidanceState::no_prose_enabled()) {
+                    header_spec.no_prose_tool_open = std::string(
+                        xe2::tool_call_open_delimiter(cfg.model_family, tok));
+                }
                 greq.structured = std::make_shared<xe2::StructuredOutput>(
                     header_spec, tok, vocab_cache->vocab, starts_in_thinking, rsplit.end_tag(), thinking_start);
             }
