@@ -299,10 +299,17 @@ int main() {
             assert(id >= 0);
             header.accept(id);
         }
-        // Delimiter complete: the call body is unconstrained, so any char passes now.
+        // Delimiter complete: the body is now constrained to a well-formed call. Prose must
+        // be blocked; the start of a well-formed body (JSON '{' or XML '<') must be allowed.
         std::ranges::fill(logits, 1.0f);
         header.mask(logits.data(), (int)logits.size(), {});
-        for (float v : logits) assert(v == 1.0f);
+        const int id_lbrace = htok.token_to_id("{");
+        const int id_langle = htok.token_to_id("<");
+        if (id_lbrace >= 0) assert(std::isfinite(logits[id_lbrace]));   // JSON body start
+        if (id_langle >= 0) assert(std::isfinite(logits[id_langle]));   // XML body start
+        // Prose (space, letters) must be blocked.
+        const int id_space2 = htok.token_to_id(" ");
+        if (id_space2 >= 0) assert(!std::isfinite(logits[id_space2]));
     }
 
     // --no-prose fail-closed: an empty tool_open with the constraint active must reject

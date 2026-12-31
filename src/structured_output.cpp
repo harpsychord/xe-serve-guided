@@ -1529,6 +1529,56 @@ std::shared_ptr<const StructuredVocabulary> build_structured_vocabulary(const To
 // ADR-009 reply-header constraint state (ADR-009). Held instead of the JSON `State` when a
 // request is constrained to open with the guidance header line. The DFA state *is* the partial
 // match, so byte-at-a-time feeding works; `released` latches once the header line is complete.
+static bool body_allows(const std::string& buf) {
+    // A call body must start immediately with '{' (JSON) or '<' (XML). Leading whitespace
+    // is not a valid call start; whitespace is only meaningful between completed calls.
+    if (buf.empty()) return true;
+    char c0 = buf[0];
+    if (c0 != 0x7B && c0 != 0x3C) return false; // must start with { or <
+
+    // JSON body: an object with a string name.
+    if (buf[0] == 0x7B) {
+        JsonVal jv;
+        if (JsonParser::try_parse_strict(buf, jv, true, JsonParser::Order::Arguments)) {
+            return jv.type == JsonVal::Object && jv.has("name") &&
+                   jv.at("name").type == JsonVal::String;
+        }
+        // Not (yet) complete JSON: viable only if it can still grow into {name: ...}.
+        size_t i = 0;
+        auto skip_ws = [&]() { while (i < buf.size() && (buf[i]==0x20||buf[i]==0x09||buf[i]==0x0A||buf[i]==0x0D)) ++i; };
+        skip_ws();
+        if (i >= buf.size() || buf[i] != 0x7B) return false;
+        ++i; skip_ws();
+        if (i >= buf.size()) return true;
+        if (buf[i] != 0x22) return false;
+        ++i;
+        std::string key;
+        while (i < buf.size() && buf[i] != 0x22 && buf[i] != 0x5C) { key += buf[i++]; }
+        if (key.size() > 4) return false;
+        if (!std::string_view("name").starts_with(key)) return false;
+        if (i < buf.size() && buf[i] == 0x22 && key != "name") return false;
+        return true;
+    }
+
+    // XML body: function tag ... close tag.
+    static constexpr std::string_view fn_open = "<function=";
+    if (buf.starts_with(fn_open)) {
+        if (buf.find("</function>") != std::string::npos) return true;
+        for (size_t p = buf.find("<", fn_open.size()); p != std::string::npos; p = buf.find("<", p + 1)) {
+            std::string_view rest{buf.data() + p, buf.size() - p};
+            if (rest.starts_with("<parameter=") || rest.starts_with("</parameter>") ||
+                rest.starts_with("</function>")) continue;
+            return false;
+        }
+        return true;
+    }
+    // Not JSON and not yet the function tag: viable only as a proper prefix of it.
+    for (size_t k = 0; k < buf.size() && k < fn_open.size(); ++k) {
+        if (buf[k] != fn_open[k]) return false;
+    }
+    return true;
+}
+
 struct StructuredOutput::HeaderState {
     std::shared_ptr<const HeaderGrammar> grammar;
     int state = 0;
@@ -1543,15 +1593,20 @@ struct StructuredOutput::HeaderState {
     int gpu_base_vocab = -1;
     bool gpu_done = false;
     std::string gpu_joined;
-    // ADR-012 (--no-prose): once the header releases, only a literal tool call may follow.
+    // ADR-012 (--no-prose): once the header releases, only a well-formed tool call may follow.
     // `tool_open` is the family's literal tool-call opening delimiter. `tool_open_configured`
     // distinguishes "--no-prose not requested" (false → post-header unconstrained) from
     // "requested but no literal opener exists" (true + empty → fail closed). `tool_match` is
     // the KMP prefix-match length into `tool_open` reached by the bytes emitted since release;
-    // -1 means the match completed and any later bytes are prose.
+    // -1 means the opening delimiter completed and the call body has begun.
     std::string tool_open;
     int tool_match = 0;
     bool tool_open_configured = false;
+    // Tool-call body tracking (only meaningful once tool_match < 0). `body` accumulates the
+    // call body between the opening delimiter and the close delimiter; `tool_body_dead` latches
+    // true once the body can no longer complete a well-formed call (fail closed).
+    std::string tool_body;
+    bool tool_body_dead = false;
 
     HeaderState(std::shared_ptr<const HeaderGrammar> g, const Tokenizer& t,
                 std::shared_ptr<const StructuredVocabulary> v, bool think, std::string_view end, int start,
@@ -1570,31 +1625,43 @@ struct StructuredOutput::HeaderState {
     bool post_header_allows(int token, bool released) const {
         if (!header_no_prose_active(*this) || !released) return true;
         if (tool_open.empty()) return false; // configured but no literal opener: fail closed
-        if (tool_match < 0) return true; // opening delimiter seen: the call body is unconstrained
-        // The token must continue the *remaining* delimiter, not the whole delimiter: after
-        // '<' is consumed (tool_match=1), the next token must be a prefix of "TC>", not "<TC>".
-        return token_is_tool_open_prefix(tok, token,
-                                         std::string_view(tool_open).substr(tool_match));
+        if (tool_match >= 0) {
+            // Still matching the opening delimiter: the token must continue the *remaining*
+            // delimiter, not the whole delimiter. After '<' is consumed (tool_match=1), the
+            // next token must be a prefix of "TC>", not "<TC>".
+            return token_is_tool_open_prefix(tok, token,
+                                             std::string_view(tool_open).substr(tool_match));
+        }
+        if (tool_body_dead) return false; // body already failed to be well-formed
+        // Body phase: the token's bytes must keep the accumulated body a viable prefix of a
+        // well-formed call (or complete it). body_allows() is the single source of truth.
+        const std::string bytes = tok.decode_token_raw(token, false);
+        if (bytes.empty()) return false;
+        return body_allows(tool_body + bytes);
     }
 
-    // Advance the tool-call prefix tracker with the bytes a just-accepted token contributed.
+    // Advance the tool-call tracker with the bytes a just-accepted token contributed.
     // Only called for tokens that passed post_header_allows().
     void note_accepted_bytes(std::string_view bytes) {
-        if (!header_no_prose_active(*this) || tool_match < 0) return;
-        // A token that *is* the whole delimiter completes it in one step (special tokens like
-        // "<|tool_call>" arrive as a single token, never byte-split).
-        if (bytes == tool_open) { tool_match = -1; return; }
-        for (unsigned char c : bytes) {
-            if (tool_match < 0) return; // delimiter already completed by an earlier byte
-            if (c == (unsigned char)tool_open[tool_match]) {
-                if (++tool_match == (int)tool_open.size()) { tool_match = -1; return; }
-                continue;
+        if (!header_no_prose_active(*this)) return;
+        if (tool_match >= 0) {
+            // Still matching the opening delimiter.
+            if (bytes == tool_open) { tool_match = -1; return; }
+            for (unsigned char c : bytes) {
+                if (tool_match < 0) return;
+                if (c == (unsigned char)tool_open[tool_match]) {
+                    if (++tool_match == (int)tool_open.size()) { tool_match = -1; return; }
+                    continue;
+                }
+                if (c == (unsigned char)tool_open[0]) { tool_match = 1; continue; }
+                tool_match = 0;
+                return;
             }
-            // Mismatch mid-delimiter: the only viable restart is the delimiter's first byte.
-            if (c == (unsigned char)tool_open[0]) { tool_match = 1; continue; }
-            tool_match = 0;
             return;
         }
+        // Body phase: accumulate. body_allows() already vetted these bytes in post_header_allows.
+        tool_body.append(bytes);
+        if (!body_allows(tool_body)) tool_body_dead = true;
     }
 };
 
@@ -1612,6 +1679,12 @@ bool StructuredOutput::header_no_prose_active(const HeaderState& h) {
 //   - whole delimiter: the token *is* the delimiter (special tokens like "<|tool_call>" are
 //     single tokens; the trie never sees them, so this is the common case).
 // Special tokens decode verbatim, so this sees delimiters the trie cannot represent.
+// ADR-012: is buf a viable prefix of a well-formed Qwen tool-call body? Two shapes,
+// mirroring parse_tool_call_body in http_server.cpp: an XML form (function tag,
+// parameter tags, close tag) or a JSON form ({name, arguments}). Returns true iff buf
+// can still be extended to a well-formed body (or already is one). Single source of
+// truth for the body gate: post_header_allows() calls it per candidate token;
+// note_accepted_bytes() latches tool_body_dead when it returns false.
 bool StructuredOutput::token_is_tool_open_prefix(const Tokenizer& tok, int id, std::string_view open) {
     const std::string bytes = tok.decode_token_raw(id, false);
     if (bytes.empty()) return false;
@@ -1809,13 +1882,11 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
             return;
         }
         if (h.grammar->is_released(h.state)) {
-            // ADR-012 (--no-prose): after release, only a literal tool call may follow.
+            // ADR-012 (--no-prose): after release, only a well-formed tool call may follow.
             // The tool-call delimiters are special tokens and never enter the trie, so the
-            // gate is token-level: keep only tokens whose bytes prefix the family's opening
-            // delimiter. Once the delimiter has been seen (tool_match < 0) the call body is
-            // unconstrained and everything is allowed.
+            // gate is token-level: post_header_allows() admits a token only while its bytes
+            // keep the opening-delimiter prefix or the call body a viable well-formed call.
             if (!header_no_prose_active(h)) return; // header complete, no constraint: allow all
-            if (h.tool_match < 0) return;           // delimiter seen: call body unconstrained
             bool any = false;
             for (int i = 0; i < size; ++i) {
                 if (h.post_header_allows(i, true) && std::isfinite(logits[i])) {
@@ -1980,23 +2051,17 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
         auto& h = *header_;
         const int V = vocab_size > 0 ? vocab_size : (int)h.vocabulary->raw_tokens.size();
         const size_t words = (static_cast<size_t>(V) + 31) / 32;
-        // ADR-012 (--no-prose): after release, the allowed set is the tool-call opening
-        // delimiter's tokens (special tokens, absent from the trie) until the delimiter
-        // completes, after which everything is allowed. Build that set directly instead of
-        // the trie-derived header_allowed_tokens().
+        // ADR-012 (--no-prose): after release, only a well-formed tool call may follow. The
+        // allowed set is built per-token via post_header_allows(), the same gate the CPU mask
+        // path uses, so the two cannot drift: opening-delimiter prefixes first, then body
+        // bytes that keep the call well-formed.
         const bool no_prose_post = header_no_prose_active(h) && h.grammar->is_released(h.state);
         if ((h.thinking || h.grammar->is_released(h.state)) && !no_prose_post)
             return {Kind::Passthrough, -1, suppressed, nullptr, 0, V};
         h.gpu_base.assign(words, 0);
-        if (no_prose_post && h.tool_match < 0) {
-            // Delimiter complete: the call body is unconstrained.
-            h.gpu_base.assign(words, ~0u);
-        } else if (no_prose_post) {
-            // Only tokens whose bytes continue the *remaining* delimiter (tool_match bytes
-            // already consumed). Mirrors post_header_allows() on the CPU path.
-            const std::string_view remaining{(std::string_view(h.tool_open)).substr(h.tool_match)};
+        if (no_prose_post) {
             for (int id = 0; id < V; ++id)
-                if (token_is_tool_open_prefix(h.tok, id, remaining))
+                if (h.post_header_allows(id, true))
                     h.gpu_base[id >> 5] |= 1u << (id & 31);
         } else {
             // Build the allowed set into the persistent gpu_base, then copy to gpu_words (the
