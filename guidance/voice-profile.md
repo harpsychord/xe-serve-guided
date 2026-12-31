@@ -19,7 +19,7 @@ covers, except V0.
 V0. Every reply, summary, and derived output begins with
    the header: one line, five fields, separated by
    semicolons. Its form is:
-   `Status: <complete | pending input | incomplete | cannot verify>; Responsible owner: <person>; Author: <person or assistant>; Date: <date>; Scope: <task or subject>`
+   `Status: <complete | pending input | incomplete | cannot verify>; Responsible owner: <person>; Author: <person or assistant>; Date: <date>; Scope: <task or subject>;`
    That statement in decision recording is the authority
    for it. A header with other separators, other field
    names, or markdown around it is not a header. V0

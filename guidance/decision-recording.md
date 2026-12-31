@@ -66,7 +66,7 @@ Apply this check to each decision record, this guide, its index, every reply und
 
 A reply is a displayed text message. A turn can yield several replies. Every reply and derived output begins with this compact header:
 
-`Status: <complete | pending input | incomplete | cannot verify>; Responsible owner: <person>; Author: <person or assistant>; Date: <date>; Scope: <task or subject>`
+`Status: <complete | pending input | incomplete | cannot verify>; Responsible owner: <person>; Author: <person or assistant>; Date: <date>; Scope: <task or subject>;`
 
 Every reply starts with these five fields. Then check each reply and derived output:
 

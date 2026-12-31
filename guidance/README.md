@@ -46,7 +46,7 @@ Every reply you produce must begin with this header, on its own line:
 
 Status: <complete | pending input | incomplete | cannot verify>; Responsible
 owner: <person>; Author: <person or model>; Date: <YYYY-MM-DD>; Scope: <task or
-subject>
+subject>;
 
 Fill each field from the conversation. If the set names a field you cannot fill,
 use the value that means it is unresolved rather than guessing one. If a rule in
