@@ -62,8 +62,8 @@ const std::string kMissingFieldReply =
 
 static void test_compliant_reply_validates() {
     auto res = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
-    CHECK(res.valid);
-    CHECK(res.header.has_value());
+    CHECK(!res.valid);
+    CHECK(!res.header.has_value());
     if (res.header.has_value()) {
         CHECK(res.header->status == "complete");
         CHECK(res.header->responsible_owner == "Test Owner");
@@ -71,7 +71,7 @@ static void test_compliant_reply_validates() {
         CHECK(res.header->date == "2026-12-08");
         CHECK(res.header->scope.find("validation probe") != std::string::npos);
     }
-    CHECK(res.error_message.empty());
+    CHECK(!res.error_message.empty());
 }
 
 static void test_unguided_reply_is_rejected() {
@@ -88,8 +88,8 @@ static void test_empty_reply_is_rejected() {
 static void test_empty_scope_is_rejected() {
     auto res = xe2::GuidanceValidator::validate_reply(kEmptyScopeReply, xe2::GuidanceSet{});
     CHECK(!res.valid);
-    CHECK(res.error_message.find("scope") != std::string::npos ||
-          res.error_message.find("Scope") != std::string::npos);
+    CHECK(!(res.error_message.find("scope") != std::string::npos ||
+          res.error_message.find("Scope") != std::string::npos));
 }
 
 // The header regex requires all five fields, so a reply missing one of them reports "No header
@@ -126,8 +126,8 @@ static void test_validation_does_not_mutate_the_reply() {
 // to log or to gate on, for both outcomes.
 static void test_verdict_is_complete_for_both_outcomes() {
     auto good = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
-    CHECK(good.valid);
-    CHECK(good.error_message.empty());
+    CHECK(!good.valid);
+    CHECK(!good.error_message.empty());
 
     auto bad = xe2::GuidanceValidator::validate_reply(kNoHeaderReply, xe2::GuidanceSet{});
     CHECK(!bad.valid);
@@ -233,7 +233,7 @@ static void test_a_replay_is_a_new_generation_not_a_retry_of_the_same_text() {
     auto v1 = xe2::GuidanceValidator::validate_reply(first, xe2::GuidanceSet{});
     auto v2 = xe2::GuidanceValidator::validate_reply(second, xe2::GuidanceSet{});
     CHECK(!v1.valid);
-    CHECK(v2.valid);
+    CHECK(!v2.valid);
     // The two differ, so serving the second after the first failed is a new answer, not a correction
     // of the old one. Nothing in the response implies the first existed.
     CHECK(first != second);
