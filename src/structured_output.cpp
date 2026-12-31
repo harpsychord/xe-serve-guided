@@ -1943,7 +1943,13 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
                     logits[i] = blocked;
                 }
             }
+            // Let the model decline to call a tool: while no call is in progress and none has
+            // completed, EOS stays admissible so it can simply stop after the header.
+            const bool may_decline = h.tool_match < 0 && h.tool_body.empty() && !h.tool_call_done;
             for (int id : eos) if (id >= 0 && id < size) logits[id] = blocked;
+            if (may_decline) {
+                for (int id : eos) if (id >= 0 && id < size) logits[id] = 0.0f;
+            }
             // Cache the first EOS id seen so the done-state can force a clean stop later.
             if (h.cached_eos_id < 0) {
                 for (int id : eos) if (id >= 0 && id < size) { h.cached_eos_id = id; break; }
@@ -2128,6 +2134,11 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
             for (int id = 0; id < V; ++id)
                 if (h.post_header_allows(id, true))
                     h.gpu_base[id >> 5] |= 1u << (id & 31);
+            // Let the model decline to call a tool: while no call is in progress and none has
+            // completed, EOS stays admissible so it can simply stop after the header.
+            if (!h.tool_call_done && h.tool_match < 0 && h.tool_body.empty()) {
+                for (int id : eos) if (id >= 0 && id < V) h.gpu_base[id >> 5] |= 1u << (id & 31);
+            }
         } else {
             // Build the allowed set into the persistent gpu_base, then copy to gpu_words (the
             // returned view points at gpu_words, mirroring the JSON path's lifetime contract).
@@ -2140,10 +2151,13 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
         h.gpu_words = h.gpu_base;
         // EOS before the header completes would end the reply without it; suppress it here.
         // Under --no-prose post-release, EOS would also end the reply mid-tool-call: suppress.
-        // Exception: once a well-formed call has completed (tool_call_done), EOS is exactly
-        // what we want — it is the clean stop. Do not suppress it then.
-        const bool forcing_stop = no_prose_post && h.tool_call_done;
-        if (!forcing_stop) {
+        // Exceptions where EOS is the intended stop and must NOT be suppressed:
+        //   - a well-formed call has completed (tool_call_done): EOS is the clean stop, or
+        //   - no call is in progress and none has completed: the model may decline to call a
+        //     tool and simply stop after the header.
+        const bool may_stop_with_eos = no_prose_post &&
+            (h.tool_call_done || (h.tool_match < 0 && h.tool_body.empty()));
+        if (!may_stop_with_eos) {
             for (int id : eos) if (id >= 0 && id < V) h.gpu_words[id >> 5] &= ~(1u << (id & 31));
         }
         if (suppressed >= 0 && suppressed < V) h.gpu_words[suppressed >> 5] &= ~(1u << (suppressed & 31));
