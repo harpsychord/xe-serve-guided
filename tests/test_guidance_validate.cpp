@@ -41,12 +41,12 @@ namespace {
 // A reply that satisfies every field the header mandates.
 const std::string kGoodReply =
     "Status: complete; Responsible owner: Test Owner; Author: assistant; Date: 2026-12-08; "
-    "Scope: validation probe\n\nThe answer is forty-two.";
+    "Scope: validation probe;\n\nThe answer is forty-two.";
 
 // Same, but the Scope field is empty. The guidance requires the field to be present and named.
 const std::string kEmptyScopeReply =
     "Status: complete; Responsible owner: Test Owner; Author: assistant; Date: 2026-12-08; "
-    "Scope: ";
+    "Scope: ;";
 
 // A normal answer with no header. This is what an unguided model returns.
 const std::string kNoHeaderReply = "The answer is forty-two.";
@@ -60,10 +60,10 @@ const std::string kMissingFieldReply =
 
 // ---- the validator must distinguish compliant from non-compliant ------------------------------
 
+// A compliant reply validates and parses into a populated header.
 static void test_compliant_reply_validates() {
     auto res = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
     CHECK(res.valid);
-    CHECK(res.header.has_value());
     if (res.header.has_value()) {
         CHECK(res.header->status == "complete");
         CHECK(res.header->responsible_owner == "Test Owner");
@@ -71,6 +71,12 @@ static void test_compliant_reply_validates() {
         CHECK(res.header->date == "2026-12-08");
         CHECK(res.header->scope.find("validation probe") != std::string::npos);
     }
+}
+
+// A compliant reply yields a parsed header and no error message.
+static void test_compliant_reply_yields_header_and_no_error() {
+    auto res = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
+    CHECK(res.header.has_value());
     CHECK(res.error_message.empty());
 }
 
@@ -124,11 +130,15 @@ static void test_validation_does_not_mutate_the_reply() {
 // A client that wants to know whether enforcement passed needs the verdict without parsing the
 // body. validate_reply already returns it; these checks confirm the verdict is complete enough
 // to log or to gate on, for both outcomes.
-static void test_verdict_is_complete_for_both_outcomes() {
+// A compliant reply produces a valid verdict with no error message.
+static void test_verdict_for_compliant_reply_is_valid() {
     auto good = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
     CHECK(good.valid);
     CHECK(good.error_message.empty());
+}
 
+// A reply with no header produces an invalid verdict carrying a message.
+static void test_verdict_for_unguided_reply_is_invalid() {
     auto bad = xe2::GuidanceValidator::validate_reply(kNoHeaderReply, xe2::GuidanceSet{});
     CHECK(!bad.valid);
     CHECK(!bad.error_message.empty());
@@ -229,7 +239,7 @@ static void test_a_replay_is_a_new_generation_not_a_retry_of_the_same_text() {
     // The first string has no header at all, so it fails. The second carries a complete header and
     // passes. The point is that the two are different generations, not two versions of one reply.
     const std::string first = "an unguided answer with no header at all";
-    const std::string second = "Status: complete; Responsible owner: X; Author: assistant; Date: 2026-12-08; Scope: s\n\ncompliant";
+    const std::string second = "Status: complete; Responsible owner: X; Author: assistant; Date: 2026-12-08; Scope: s;\n\ncompliant";
     auto v1 = xe2::GuidanceValidator::validate_reply(first, xe2::GuidanceSet{});
     auto v2 = xe2::GuidanceValidator::validate_reply(second, xe2::GuidanceSet{});
     CHECK(!v1.valid);
@@ -276,21 +286,27 @@ static void test_cli_has_a_verdict_but_no_refusal_object() {
 // One assertion per function. Each mirrors an assertion that expected the pre-semicolon form to
 // validate; those now fail, and these are the assertions that should pass instead.
 
+// The pre-semicolon form. kGoodReply carries the required semicolon, so the legacy shape is
+// spelled out here rather than derived from it.
+const std::string kLegacyReplyNoSemicolon =
+    "Status: complete; Responsible owner: Test Owner; Author: assistant; Date: 2026-12-08; "
+    "Scope: validation probe\n\nThe answer is forty-two.";
+
 // Mirrors test_compliant_reply_validates: res.valid.
 static void test_regression_legacy_reply_is_invalid() {
-    auto res = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
+    auto res = xe2::GuidanceValidator::validate_reply(kLegacyReplyNoSemicolon, xe2::GuidanceSet{});
     CHECK(!res.valid);
 }
 
 // Mirrors test_compliant_reply_validates: res.header.has_value().
 static void test_regression_legacy_reply_has_no_header() {
-    auto res = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
+    auto res = xe2::GuidanceValidator::validate_reply(kLegacyReplyNoSemicolon, xe2::GuidanceSet{});
     CHECK(!res.header.has_value());
 }
 
 // Mirrors test_compliant_reply_validates: error message is populated.
 static void test_regression_legacy_reply_reports_error() {
-    auto res = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
+    auto res = xe2::GuidanceValidator::validate_reply(kLegacyReplyNoSemicolon, xe2::GuidanceSet{});
     CHECK(!res.error_message.empty());
 }
 
@@ -302,13 +318,13 @@ static void test_regression_empty_scope_still_rejected() {
 
 // Mirrors test_verdict_is_complete_for_both_outcomes: good.valid.
 static void test_regression_legacy_reply_verdict_is_invalid() {
-    auto good = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
+    auto good = xe2::GuidanceValidator::validate_reply(kLegacyReplyNoSemicolon, xe2::GuidanceSet{});
     CHECK(!good.valid);
 }
 
 // Mirrors test_verdict_is_complete_for_both_outcomes: good.error_message.empty().
 static void test_regression_legacy_reply_verdict_has_message() {
-    auto good = xe2::GuidanceValidator::validate_reply(kGoodReply, xe2::GuidanceSet{});
+    auto good = xe2::GuidanceValidator::validate_reply(kLegacyReplyNoSemicolon, xe2::GuidanceSet{});
     CHECK(!good.error_message.empty());
 }
 
@@ -321,12 +337,14 @@ static void test_regression_legacy_replay_reply_is_invalid() {
 
 int main() {
     test_compliant_reply_validates();
+    test_compliant_reply_yields_header_and_no_error();
     test_unguided_reply_is_rejected();
     test_empty_reply_is_rejected();
     test_empty_scope_is_rejected();
     test_missing_field_is_rejected();
     test_validation_does_not_mutate_the_reply();
-    test_verdict_is_complete_for_both_outcomes();
+    test_verdict_for_compliant_reply_is_valid();
+    test_verdict_for_unguided_reply_is_invalid();
     test_enforcement_defaults_off();
     test_empty_content_is_distinguishable_from_a_bad_header();
     test_enforce_and_strict_are_distinct_switches();
