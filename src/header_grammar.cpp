@@ -35,7 +35,8 @@ HeaderGrammar HeaderGrammar::for_date(const std::string& utc_date) {
         {Seg::Free, "; Date: "},              // author value
         {Seg::Literal, utc_date},             // date (pinned literal)
         {Seg::Literal, "; Scope: "},
-        {Seg::Free, "\n"},                    // scope value, up to end of line
+        {Seg::Free, ";"},                     // scope value, terminated by semicolon
+        {Seg::Literal, "\n"},
     };
 
     // Build backwards from the released state so every segment knows its successor.

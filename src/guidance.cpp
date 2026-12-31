@@ -284,7 +284,7 @@ std::string GuidanceInjector::format_for_injection(const GuidanceSet& guidance_s
     ss << "compact header carrying five fields:\n\n";
     ss << "Status: <complete | pending input | incomplete | cannot verify>; ";
     ss << "Responsible owner: <person>; Author: <person or assistant>; ";
-    ss << "Date: <date>; Scope: <task or subject>\n\n";
+    ss << "Date: <date>; Scope: <task or subject>;\n\n";
     ss << "This header is mandatory across the board, not just on consequential items.";
 
     return ss.str();
@@ -313,7 +313,7 @@ std::string GuidanceInjector::date_directive() {
 ReplyHeader GuidanceValidator::parse_header(const std::string& reply) {
     ReplyHeader header;
 
-    std::regex header_re(R"(Status: (.*?); Responsible owner: (.*?); Author: (.*?); Date: (.*?); Scope: (.*))");
+    std::regex header_re(R"(Status: (.*?); Responsible owner: (.*?); Author: (.*?); Date: (.*?); Scope: (.*?);)");
     std::smatch match;
 
     if (std::regex_search(reply, match, header_re)) {
@@ -401,12 +401,12 @@ ValidationResult GuidanceValidator::validate_reply(const std::string& reply, con
 }
 
 bool GuidanceValidator::has_valid_header_format(const std::string& reply) {
-    std::regex header_re(R"(Status: .*?; Responsible owner: .*?; Author: .*?; Date: .*?; Scope: .*)");
+    std::regex header_re(R"(Status: .*?; Responsible owner: .*?; Author: .*?; Date: .*?; Scope: .*;)");
     return std::regex_search(reply, header_re);
 }
 
 std::optional<std::string> GuidanceValidator::extract_header(const std::string& reply) {
-    std::regex header_re(R"(Status: (.*?); Responsible owner: (.*?); Author: (.*?); Date: (.*?); Scope: (.*))");
+    std::regex header_re(R"(Status: (.*?); Responsible owner: (.*?); Author: (.*?); Date: (.*?); Scope: (.*?);)");
     std::smatch match;
 
     if (std::regex_search(reply, match, header_re)) {
