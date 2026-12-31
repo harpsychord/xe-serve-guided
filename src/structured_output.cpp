@@ -1917,6 +1917,16 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
             // gate is token-level: post_header_allows() admits a token only while its bytes
             // keep the opening-delimiter prefix or the call body a viable well-formed call.
             if (!header_no_prose_active(h)) return; // header complete, no constraint: allow all
+            // A well-formed call has completed: allow only EOS so generation stops cleanly
+            // instead of running to max_tokens with every token blocked.
+            if (h.tool_call_done) {
+                for (int i = 0; i < size; ++i) logits[i] = blocked;
+                bool any_eos = false;
+                for (int id : eos) if (id >= 0 && id < size) { logits[id] = 0.0f; any_eos = true; }
+                if (!any_eos)
+                    throw std::runtime_error("no-prose: tool call complete but no EOS token available");
+                return;
+            }
             bool any = false;
             for (int i = 0; i < size; ++i) {
                 if (h.post_header_allows(i, true) && std::isfinite(logits[i])) {
@@ -2089,7 +2099,11 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
         if ((h.thinking || h.grammar->is_released(h.state)) && !no_prose_post)
             return {Kind::Passthrough, -1, suppressed, nullptr, 0, V};
         h.gpu_base.assign(words, 0);
-        if (no_prose_post) {
+        if (no_prose_post && h.tool_call_done) {
+            // A well-formed call completed: allow only EOS so generation stops cleanly
+            // instead of running to max_tokens with every token blocked.
+            for (int id : eos) if (id >= 0 && id < V) h.gpu_base[id >> 5] |= 1u << (id & 31);
+        } else if (no_prose_post) {
             for (int id = 0; id < V; ++id)
                 if (h.post_header_allows(id, true))
                     h.gpu_base[id >> 5] |= 1u << (id & 31);
