@@ -65,4 +65,32 @@ inline std::string_view tool_call_open_delimiter(const std::string& model_family
     return tool_call_open_delimiter(fmt);
 }
 
+
+// The literal bytes that close a tool call for a model family, mirroring the open
+// delimiter. Returns empty when the family has no single literal closer (MuseAtem), in
+// which case the decode-time constraint cannot express a well-formed call end and the
+// caller must fail closed.
+inline std::string_view tool_call_close_delimiter(ToolCallFormat fmt) {
+    switch (fmt) {
+        case ToolCallFormat::Qwen: return "</tool_call>";
+        case ToolCallFormat::Gemma: return "<tool_call|>";
+        case ToolCallFormat::GemmaLegacy: return "<call|>";
+        case ToolCallFormat::DeepSeekDsml: return "\xEF\xBD\x9C/DSML\xEF\xBD\x9E";
+        case ToolCallFormat::Glm: return "</tool_call>";
+        case ToolCallFormat::MistralV15: return "[TOOL_CALLS]";
+        case ToolCallFormat::MuseAtem: return {};
+    }
+    return {};
+}
+
+// The literal tool-call closing delimiter for a family, resolving the same gemma4
+// legacy-vs-modern split as tool_call_open_delimiter().
+inline std::string_view tool_call_close_delimiter(const std::string& model_family, const Tokenizer& tok) {
+    ToolCallFormat fmt = tool_call_format_for_family(model_family);
+    if (fmt == ToolCallFormat::Gemma && tok.token_to_id("<|tool_call>") < 0 &&
+        tok.token_to_id("<|call>") >= 0)
+        fmt = ToolCallFormat::GemmaLegacy;
+    return tool_call_close_delimiter(fmt);
+}
+
 } // namespace xe2

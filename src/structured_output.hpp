@@ -50,6 +50,10 @@ struct StructuredConstraintSpec {
     // value is the family's literal tool-call opening delimiter; an empty string means the
     // family has no literal opener, which fails closed at the first post-header token.
     std::optional<std::string> no_prose_tool_open;
+    // HeaderPrefix only (ADR-012): the family's literal tool-call closing delimiter. Used to
+    // recognize the end of a well-formed call so trailing prose after it is rejected. An
+    // empty string means the family has no literal closer (the call cannot be terminated).
+    std::optional<std::string> no_prose_tool_close;
 };
 
 struct StructuredGrammarStats {

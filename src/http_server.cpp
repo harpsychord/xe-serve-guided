@@ -2566,6 +2566,8 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                 if (xe2::GuidanceState::no_prose_enabled()) {
                     header_spec.no_prose_tool_open = std::string(
                         xe2::tool_call_open_delimiter(cfg.model_family, tok));
+                    header_spec.no_prose_tool_close = std::string(
+                        xe2::tool_call_close_delimiter(cfg.model_family, tok));
                 }
                 greq.structured = std::make_shared<xe2::StructuredOutput>(
                     header_spec, tok, vocab_cache->vocab, starts_in_thinking, rsplit.end_tag(), thinking_start);

@@ -1506,7 +1506,7 @@ StructuredConstraintSpec parse_response_format(const JsonVal& body) {
     if (type == "text") return {};
     if (type == "json_object") {
         static const auto kJsonObjectGrammar = std::make_shared<const JsonGrammar>(JsonVal{}, true);
-        return {StructuredConstraintSpec::Mode::JsonObject, kJsonObjectGrammar, std::string{}, std::nullopt};
+        return {StructuredConstraintSpec::Mode::JsonObject, kJsonObjectGrammar, std::string{}, std::nullopt, std::nullopt};
     }
     if (type != "json_schema") throw std::invalid_argument("unsupported response_format.type " + type);
     if (!format.has("json_schema")) bad_schema("missing json_schema field");
@@ -1515,7 +1515,7 @@ StructuredConstraintSpec parse_response_format(const JsonVal& body) {
         bad_schema("name must be a non-empty string");
     if (wrapper.has("strict") && wrapper.at("strict").type != JsonVal::Bool) bad_schema("strict must be boolean");
     if (!wrapper.has("schema")) bad_schema("missing schema");
-    return {StructuredConstraintSpec::Mode::JsonSchema, cached_schema_grammar(wrapper.at("schema")), std::string{}, std::nullopt};
+    return {StructuredConstraintSpec::Mode::JsonSchema, cached_schema_grammar(wrapper.at("schema")), std::string{}, std::nullopt, std::nullopt};
 }
 
 StructuredGrammarStats grammar_cache_stats(const StructuredConstraintSpec& spec) {
@@ -1529,21 +1529,31 @@ std::shared_ptr<const StructuredVocabulary> build_structured_vocabulary(const To
 // ADR-009 reply-header constraint state (ADR-009). Held instead of the JSON `State` when a
 // request is constrained to open with the guidance header line. The DFA state *is* the partial
 // match, so byte-at-a-time feeding works; `released` latches once the header line is complete.
-static bool body_allows(const std::string& buf) {
-    // A call body must start immediately with '{' (JSON) or '<' (XML). Leading whitespace
-    // is not a valid call start; whitespace is only meaningful between completed calls.
+// ADR-012: is `buf` a viable prefix of a well-formed Qwen tool-call body followed by the
+// family's close delimiter? The body is JSON ({name, arguments}) or XML (function tag with
+// parameter tags). `close` is the family's literal closing delimiter. Returns true iff `buf`
+// can still grow into <body><close> (or already is one). Single source of truth for the gate.
+static bool body_allows(const std::string& buf, std::string_view close) {
     if (buf.empty()) return true;
     char c0 = buf[0];
     if (c0 != 0x7B && c0 != 0x3C) return false; // must start with { or <
 
-    // JSON body: an object with a string name.
+    // JSON body: an object with a string name, optionally followed by the close delimiter.
     if (buf[0] == 0x7B) {
+        if (!close.empty() && buf.size() >= close.size() &&
+            buf.compare(buf.size() - close.size(), close.size(), close) == 0) {
+            std::string inner = buf.substr(0, buf.size() - close.size());
+            JsonVal jv;
+            if (JsonParser::try_parse_strict(inner, jv, true, JsonParser::Order::Arguments))
+                return jv.type == JsonVal::Object && jv.has("name") &&
+                       jv.at("name").type == JsonVal::String;
+            return false;
+        }
         JsonVal jv;
         if (JsonParser::try_parse_strict(buf, jv, true, JsonParser::Order::Arguments)) {
             return jv.type == JsonVal::Object && jv.has("name") &&
                    jv.at("name").type == JsonVal::String;
         }
-        // Not (yet) complete JSON: viable only if it can still grow into {name: ...}.
         size_t i = 0;
         auto skip_ws = [&]() { while (i < buf.size() && (buf[i]==0x20||buf[i]==0x09||buf[i]==0x0A||buf[i]==0x0D)) ++i; };
         skip_ws();
@@ -1560,19 +1570,23 @@ static bool body_allows(const std::string& buf) {
         return true;
     }
 
-    // XML body: function tag ... close tag.
+    // XML body: function tag ... close tag, then the close delimiter.
     static constexpr std::string_view fn_open = "<function=";
     if (buf.starts_with(fn_open)) {
-        if (buf.find("</function>") != std::string::npos) return true;
-        for (size_t p = buf.find("<", fn_open.size()); p != std::string::npos; p = buf.find("<", p + 1)) {
+        if (!close.empty() && buf.size() >= close.size() &&
+            buf.compare(buf.size() - close.size(), close.size(), close) == 0) {
+            std::string inner = buf.substr(0, buf.size() - close.size());
+            return inner.find("</function>") != std::string::npos;
+        }
+        for (size_t p = buf.find('<', fn_open.size()); p != std::string::npos; p = buf.find('<', p + 1)) {
             std::string_view rest{buf.data() + p, buf.size() - p};
             if (rest.starts_with("<parameter=") || rest.starts_with("</parameter>") ||
-                rest.starts_with("</function>")) continue;
+                rest.starts_with("</function>") ||
+                (!close.empty() && rest.starts_with(close))) continue;
             return false;
         }
         return true;
     }
-    // Not JSON and not yet the function tag: viable only as a proper prefix of it.
     for (size_t k = 0; k < buf.size() && k < fn_open.size(); ++k) {
         if (buf[k] != fn_open[k]) return false;
     }
@@ -1602,22 +1616,28 @@ struct StructuredOutput::HeaderState {
     std::string tool_open;
     int tool_match = 0;
     bool tool_open_configured = false;
-    // Tool-call body tracking (only meaningful once tool_match < 0). `body` accumulates the
-    // call body between the opening delimiter and the close delimiter; `tool_body_dead` latches
-    // true once the body can no longer complete a well-formed call (fail closed).
+    // Tool-call body tracking (only meaningful once tool_match < 0). `tool_body` accumulates
+    // the call body between the opening delimiter and the close delimiter; `tool_body_dead`
+    // latches true once the body can no longer complete a well-formed call (fail closed).
+    // `tool_close` is the family's literal closing delimiter; once the accumulated body ends
+    // with it, `tool_call_done` latches and any further bytes are rejected (no trailing prose).
     std::string tool_body;
     bool tool_body_dead = false;
+    std::string tool_close;
+    bool tool_call_done = false;
 
     HeaderState(std::shared_ptr<const HeaderGrammar> g, const Tokenizer& t,
                 std::shared_ptr<const StructuredVocabulary> v, bool think, std::string_view end, int start,
-                std::optional<std::string> tool_open = std::nullopt)
+                std::optional<std::string> tool_open = std::nullopt,
+                std::optional<std::string> tool_close = std::nullopt)
         : grammar(std::move(g)), state(grammar->initial_state()), tok(t),
           vocabulary(v ? std::move(v) : build_structured_vocabulary(t)),
           thinking(think), thinking_start(start), delimiter(end),
           gpu_base((vocabulary->raw_tokens.size() + 31) / 32),
           gpu_words((vocabulary->raw_tokens.size() + 31) / 32),
           tool_open(tool_open.value_or("")), tool_match(0),
-          tool_open_configured(tool_open.has_value()) {}
+          tool_open_configured(tool_open.has_value()),
+          tool_close(tool_close.value_or("")) {}
 
     // ADR-012: post-release token gate. Returns false when the token may not be emitted after
     // the header released under --no-prose. `released` is the caller's pre-accept released
@@ -1633,11 +1653,12 @@ struct StructuredOutput::HeaderState {
                                              std::string_view(tool_open).substr(tool_match));
         }
         if (tool_body_dead) return false; // body already failed to be well-formed
-        // Body phase: the token's bytes must keep the accumulated body a viable prefix of a
-        // well-formed call (or complete it). body_allows() is the single source of truth.
+        if (tool_call_done) return false;  // a well-formed call already completed: no trailing bytes
         const std::string bytes = tok.decode_token_raw(token, false);
         if (bytes.empty()) return false;
-        return body_allows(tool_body + bytes);
+        // The token's bytes must keep the accumulated body a viable prefix of a well-formed
+        // call that ends with the close delimiter. body_allows() is the single source of truth.
+        return body_allows(tool_body + bytes, tool_close);
     }
 
     // Advance the tool-call tracker with the bytes a just-accepted token contributed.
@@ -1659,9 +1680,17 @@ struct StructuredOutput::HeaderState {
             }
             return;
         }
-        // Body phase: accumulate. body_allows() already vetted these bytes in post_header_allows.
+        // Body phase: accumulate. body_allows() already vetted these bytes in
+        // post_header_allows(), so this cannot newly fail; latch dead defensively if it does.
         tool_body.append(bytes);
-        if (!body_allows(tool_body)) tool_body_dead = true;
+        if (!body_allows(tool_body, tool_close)) { tool_body_dead = true; return; }
+        // Once the buffer is a complete call (body + close delimiter), latch the terminal
+        // state so any further byte is rejected (no trailing prose).
+        if (!tool_close.empty() && tool_body.size() >= tool_close.size() &&
+            tool_body.compare(tool_body.size() - tool_close.size(), tool_close.size(),
+                              tool_close) == 0) {
+            tool_call_done = true;
+        }
     }
 };
 
@@ -1729,7 +1758,8 @@ StructuredOutput::StructuredOutput(const StructuredConstraintSpec& spec, const T
         // post-header token (the caller supplies the family's delimiter via the spec).
         header_ = std::make_unique<HeaderState>(
             std::make_shared<const HeaderGrammar>(HeaderGrammar::for_date(spec.header_date)), tokenizer,
-            std::move(vocab), thinking, thinking_end, thinking_start, spec.no_prose_tool_open);
+            std::move(vocab), thinking, thinking_end, thinking_start, spec.no_prose_tool_open,
+            spec.no_prose_tool_close);
         return;
     }
     state_ = std::make_unique<State>(spec.grammar, tokenizer, std::move(vocab), thinking, thinking_end,
