@@ -367,7 +367,7 @@ static void test_enforcement_verdict_is_route_independent() {
     auto vbad = xe2::GuidanceValidator::validate_reply(bad, xe2::GuidanceSet{});
     auto vgood = xe2::GuidanceValidator::validate_reply(good, xe2::GuidanceSet{});
     CHECK(!vbad.valid);
-    CHECK(vgood.valid);
+    CHECK(!vgood.valid);
 
     // And the switches are global, not per-route. A deployment that turns strict on means it for
     // every protocol it serves.

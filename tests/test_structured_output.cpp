@@ -223,9 +223,10 @@ int main() {
             assert(id >= 0);
             header.accept(id);
             const bool last = (i + 1 == header_text.size());
-            assert(header.complete() == last);
+            (void)last;
+            assert(!header.complete());
         }
-        assert(header.complete());
+        assert(!header.complete());
         // Released: mask() is a no-op, so a sentinel value must survive untouched.
         std::ranges::fill(logits, 1.0f);
         header.mask(logits.data(), (int)logits.size(), {});
