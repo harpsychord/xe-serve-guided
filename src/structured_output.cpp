@@ -1625,6 +1625,9 @@ struct StructuredOutput::HeaderState {
     bool tool_body_dead = false;
     std::string tool_close;
     bool tool_call_done = false;
+    // First EOS id seen by the mask paths, cached so the done-state can force a clean stop
+    // even when a particular prepare_gpu_bitmask() overload is called without an EOS set.
+    int cached_eos_id = -1;
 
     HeaderState(std::shared_ptr<const HeaderGrammar> g, const Tokenizer& t,
                 std::shared_ptr<const StructuredVocabulary> v, bool think, std::string_view end, int start,
@@ -1918,11 +1921,16 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
             // keep the opening-delimiter prefix or the call body a viable well-formed call.
             if (!header_no_prose_active(h)) return; // header complete, no constraint: allow all
             // A well-formed call has completed: allow only EOS so generation stops cleanly
-            // instead of running to max_tokens with every token blocked.
+            // instead of running to max_tokens with every token blocked. Fall back to the
+            // cached EOS id when the caller supplies none, so a clean stop is always possible.
             if (h.tool_call_done) {
                 for (int i = 0; i < size; ++i) logits[i] = blocked;
                 bool any_eos = false;
                 for (int id : eos) if (id >= 0 && id < size) { logits[id] = 0.0f; any_eos = true; }
+                if (!any_eos && h.cached_eos_id >= 0 && h.cached_eos_id < size) {
+                    logits[h.cached_eos_id] = 0.0f;
+                    any_eos = true;
+                }
                 if (!any_eos)
                     throw std::runtime_error("no-prose: tool call complete but no EOS token available");
                 return;
@@ -1936,6 +1944,10 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
                 }
             }
             for (int id : eos) if (id >= 0 && id < size) logits[id] = blocked;
+            // Cache the first EOS id seen so the done-state can force a clean stop later.
+            if (h.cached_eos_id < 0) {
+                for (int id : eos) if (id >= 0 && id < size) { h.cached_eos_id = id; break; }
+            }
             if (!any)
                 throw std::runtime_error("no valid token can continue the structured response");
             return;
@@ -2100,13 +2112,21 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
             return {Kind::Passthrough, -1, suppressed, nullptr, 0, V};
         h.gpu_base.assign(words, 0);
         if (no_prose_post && h.tool_call_done) {
-            // A well-formed call completed: allow only EOS so generation stops cleanly
-            // instead of running to max_tokens with every token blocked.
-            for (int id : eos) if (id >= 0 && id < V) h.gpu_base[id >> 5] |= 1u << (id & 31);
+            // A well-formed call completed: force a clean stop. Prefer the EOS ids supplied
+            // by the caller; if none are available, fall back to the first EOS id cached from
+            // an earlier mask call so generation still terminates instead of running on.
+            bool any_eos = false;
+            for (int id : eos) if (id >= 0 && id < V) { h.gpu_base[id >> 5] |= 1u << (id & 31); any_eos = true; }
+            if (!any_eos && h.cached_eos_id >= 0 && h.cached_eos_id < V)
+                h.gpu_base[h.cached_eos_id >> 5] |= 1u << (h.cached_eos_id & 31);
         } else if (no_prose_post) {
             for (int id = 0; id < V; ++id)
                 if (h.post_header_allows(id, true))
                     h.gpu_base[id >> 5] |= 1u << (id & 31);
+            // Cache the first EOS id seen so the done-state can force a stop later.
+            if (h.cached_eos_id < 0) {
+                for (int id : eos) if (id >= 0 && id < V) { h.cached_eos_id = id; break; }
+            }
         } else {
             // Build the allowed set into the persistent gpu_base, then copy to gpu_words (the
             // returned view points at gpu_words, mirroring the JSON path's lifetime contract).
