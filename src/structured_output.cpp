@@ -2111,6 +2111,11 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
         if ((h.thinking || h.grammar->is_released(h.state)) && !no_prose_post)
             return {Kind::Passthrough, -1, suppressed, nullptr, 0, V};
         h.gpu_base.assign(words, 0);
+        // Cache the first EOS id seen from the caller so the done-state can force a clean
+        // stop even when a later call arrives without an EOS set.
+        if (h.cached_eos_id < 0) {
+            for (int id : eos) if (id >= 0 && id < V) { h.cached_eos_id = id; break; }
+        }
         if (no_prose_post && h.tool_call_done) {
             // A well-formed call completed: force a clean stop. Prefer the EOS ids supplied
             // by the caller; if none are available, fall back to the first EOS id cached from
@@ -2123,10 +2128,6 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
             for (int id = 0; id < V; ++id)
                 if (h.post_header_allows(id, true))
                     h.gpu_base[id >> 5] |= 1u << (id & 31);
-            // Cache the first EOS id seen so the done-state can force a stop later.
-            if (h.cached_eos_id < 0) {
-                for (int id : eos) if (id >= 0 && id < V) { h.cached_eos_id = id; break; }
-            }
         } else {
             // Build the allowed set into the persistent gpu_base, then copy to gpu_words (the
             // returned view points at gpu_words, mirroring the JSON path's lifetime contract).
@@ -2139,7 +2140,12 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
         h.gpu_words = h.gpu_base;
         // EOS before the header completes would end the reply without it; suppress it here.
         // Under --no-prose post-release, EOS would also end the reply mid-tool-call: suppress.
-        for (int id : eos) if (id >= 0 && id < V) h.gpu_words[id >> 5] &= ~(1u << (id & 31));
+        // Exception: once a well-formed call has completed (tool_call_done), EOS is exactly
+        // what we want — it is the clean stop. Do not suppress it then.
+        const bool forcing_stop = no_prose_post && h.tool_call_done;
+        if (!forcing_stop) {
+            for (int id : eos) if (id >= 0 && id < V) h.gpu_words[id >> 5] &= ~(1u << (id & 31));
+        }
         if (suppressed >= 0 && suppressed < V) h.gpu_words[suppressed >> 5] &= ~(1u << (suppressed & 31));
         int count = 0, found = -1;
         for (size_t w = 0; w < words; ++w) {
