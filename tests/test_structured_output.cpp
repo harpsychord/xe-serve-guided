@@ -307,9 +307,13 @@ int main() {
         const int id_langle = htok.token_to_id("<");
         if (id_lbrace >= 0) assert(std::isfinite(logits[id_lbrace]));   // JSON body start
         if (id_langle >= 0) assert(std::isfinite(logits[id_langle]));   // XML body start
-        // Prose (space, letters) must be blocked.
+        // Prose letters must be blocked. Whitespace is allowed: the model emits
+        // "<tool_call>\n<function=...", so a leading newline/space is a viable prefix of a
+        // well-formed body, not prose. A letter, however, can never grow into a call.
+        const int id_letter = htok.token_to_id("a");
+        if (id_letter >= 0) assert(!std::isfinite(logits[id_letter]));
         const int id_space2 = htok.token_to_id(" ");
-        if (id_space2 >= 0) assert(!std::isfinite(logits[id_space2]));
+        if (id_space2 >= 0) assert(std::isfinite(logits[id_space2])); // whitespace prefix OK
     }
 
     // --no-prose fail-closed: an empty tool_open with the constraint active must reject

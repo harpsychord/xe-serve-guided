@@ -1555,25 +1555,49 @@ static bool body_allows(const std::string& buf, std::string_view close) {
                        jv.at("name").type == JsonVal::String;
             return false;
         }
-        JsonVal jv;
-        if (JsonParser::try_parse_strict(buf, jv, true, JsonParser::Order::Arguments)) {
-            return jv.type == JsonVal::Object && jv.has("name") &&
-                   jv.at("name").type == JsonVal::String;
-        }
-        size_t i = 0;
-        auto skip_ws = [&]() { while (i < buf.size() && (buf[i]==0x20||buf[i]==0x09||buf[i]==0x0A||buf[i]==0x0D)) ++i; };
-        skip_ws();
-        if (i >= buf.size() || buf[i] != 0x7B) return false;
-        ++i; skip_ws();
-        if (i >= buf.size()) return true;
-        if (buf[i] != 0x22) return false;
+        // Walk the object as a prefix: it must be able to grow into
+        // {"name": <string> , ...} . Return false the moment it cannot.
+        size_t i = start;
+        auto ws = [&]() { while (i < buf.size() && (buf[i]==' '||buf[i]=='\t'||buf[i]=='\n'||buf[i]=='\r')) ++i; };
+        ++i;                       // consume the '{'
+        ws();
+        if (i >= buf.size()) return true;            // just '{' so far
+        if (buf[i] != '"') return false;             // first key must be a string
         ++i;
         std::string key;
-        while (i < buf.size() && buf[i] != 0x22 && buf[i] != 0x5C) { key += buf[i++]; }
+        bool key_closed = false;
+        while (i < buf.size()) {
+            char c = buf[i];
+            if (c == '\\') { if (i + 1 >= buf.size()) return true; i += 2; continue; }
+            if (c == '"') { ++i; key_closed = true; break; }
+            key.push_back(c);
+            if (key.size() > 16) return false;       // "name" is 4 chars; longer is dead
+            ++i;
+        }
         if (key.size() > 4) return false;
         if (!std::string_view("name").starts_with(key)) return false;
-        if (i < buf.size() && buf[i] == 0x22 && key != "name") return false;
-        return true;
+        if (!key_closed) return true;                // key string still open: viable
+        if (key != "name") return false;             // a full but wrong key is dead
+        ws();
+        if (i >= buf.size()) return true;            // {"name"  -> viable
+        if (buf[i] != ':') return false;             // must be colon
+        ++i; ws();
+        if (i >= buf.size()) return true;            // {"name":  -> viable
+        if (buf[i] != '"') return false;             // value must be the tool-name string
+        ++i;
+        bool val_closed = false;
+        while (i < buf.size()) {
+            char c = buf[i];
+            if (c == '\\') { if (i + 1 >= buf.size()) return true; i += 2; continue; }
+            if (c == '"') { ++i; val_closed = true; break; }
+            ++i;
+        }
+        if (!val_closed) return true;                // name string still open: viable
+        ws();
+        if (i >= buf.size()) return true;            // complete name value: viable
+        if (buf[i] == '}') return true;              // complete object, no arguments
+        if (buf[i] == ',') return true;              // more keys may follow
+        return false;                                // anything else is dead
     }
 
     // XML body: function tag ... close tag, then the close delimiter.
