@@ -222,6 +222,7 @@ SUITES = [
     cpp("test_logit_bias_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
     cpp("test_thinking_budget_families_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
     cpp("test_tool_call_arg_order_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
+    cpp("test_repeated_tool_call_opener_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
     cpp("test_tool_call_reasoning_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
     cpp("test_anthropic_tool_stream_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),
     cpp("test_dsv41_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD + CRYPTO),

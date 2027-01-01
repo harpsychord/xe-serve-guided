@@ -1061,10 +1061,23 @@ public:
                         continue;
                     }
                     ParsedToolCall tc;
+                    // A repeated opening delimiter can precede the body: the model emits
+                    // "<tool_call><tool_call>{...}</tool_call>" and the extra opener is part of the
+                    // captured body. Skip any number of them rather than failing the whole call and
+                    // degrading it to text; the delimiters carry no information the body lacks.
+                    std::string_view body_view{body};
+                    while (true) {
+                        const size_t lead = body_view.find_first_not_of(" \t\r\n");
+                        if (lead == std::string_view::npos) break;
+                        body_view.remove_prefix(lead);
+                        if (body_view.substr(0, open_.size()) != open_) break;
+                        body_view.remove_prefix(open_.size());
+                    }
+                    const std::string trimmed_body(body_view);
                     const bool valid = gemma
-                        ? xe2::parse_gemma_tool_call(body, tc.name, tc.arguments_json) && schemas_.contains(tc.name)
-                        : format_ == ToolFormat::Glm ? parse_glm_tool_call_body(body, schemas_, tc)
-                                                     : parse_tool_call_body(body, schemas_, tc);
+                        ? xe2::parse_gemma_tool_call(trimmed_body, tc.name, tc.arguments_json) && schemas_.contains(tc.name)
+                        : format_ == ToolFormat::Glm ? parse_glm_tool_call_body(trimmed_body, schemas_, tc)
+                                                     : parse_tool_call_body(trimmed_body, schemas_, tc);
                     if (valid) {
                         tc.index = next_index_++;
                         tc.id = make_tool_call_id();
