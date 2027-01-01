@@ -653,3 +653,38 @@ the loop appearing only under --no-prose.
   suppressed it in the runs observed.
 - Whether the model would loop without --no-prose was not tested. If it also
   loops there, this is a general sampling issue rather than a --no-prose one.
+
+---
+
+# Constrained decoding is the trigger (A/B, same binary, same prompt)
+
+Same build, same model, same prompt, same sampling parameters (all penalties
+off). Only `--no-prose` differs. Count of token 248058 (`<tool_call>`) emitted
+per request over 10 runs each.
+
+    unconstrained :  0 0 0 0 0 0 0 0 1 0     -> 1/10 runs, max 1
+    --no-prose    : 163 1 0 2 1 5 2 0 1 1    -> 8/10 runs, max 163
+
+The unconstrained run shows a single stray occurrence once in ten requests.
+Under `--no-prose` the same model repeats the token in 8 of 10 requests, and one
+request burned all 163 remaining tokens on it.
+
+## Reading
+
+The constraint is the trigger. Narrowing the vocabulary to tool-call syntax
+removes the continuations the model would normally use to escape a rut, and
+without repetition pressure it collapses onto the one allowed structure.
+
+This is consistent with the constraint exposing a gap in the model rather than
+the constraint being wrong. It is not proof of a training defect: the same
+behaviour arises whenever a constrained decoder removes the escape routes a
+policy was trained to rely on. Distinguishing "poorly trained for constrained
+decoding" from "any narrow grammar can do this" would need a second model under
+the same constraint, which was not run.
+
+## Practical consequence
+
+Repetition penalties suppress it completely in the runs observed (0 occurrences
+in 3 runs with presence 1.5 / frequency 0.5 / repetition 1.1, versus the
+unpenalised baseline above). For `--no-prose` deployments that is the cheap
+mitigation; the default serve flags currently set all three to neutral.
