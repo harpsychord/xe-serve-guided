@@ -147,6 +147,12 @@ public:
      * The date line appended to the leading system block: a labelled source for the Date field.
      */
     static std::string date_directive();
+
+    /**
+     * Appended under --no-prose. The grammar can enforce the header's shape but cannot tell the
+     * model what the header is for, so without this the model writes its reply into a field.
+     */
+    static std::string no_prose_directive();
 };
 
 /**

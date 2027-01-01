@@ -727,3 +727,57 @@ The vendor settings reduce the loop but do not eliminate it, which is consistent
 with the repetition attractor being a property of the weights that penalties
 damp rather than remove. Separately, any future measurement here needs a token
 budget large enough for the call to finish, or the results measure truncation.
+
+---
+
+# The cap was the wrong fix; reverted (2027-01-01)
+
+## What was tried and rejected
+
+A 120-byte cap on the Scope field. It worked mechanically — content dropped from a
+full fabricated response to ~215 chars — but it made the model worthless: when
+the model wrote prose into Scope, the request died with a 500. That trades one
+failure for another and calls it a fix. Reverted; `git checkout` on all three files.
+
+The deeper error was treating the symptom. Capping a field does not tell the model
+anything. It punishes the behaviour after the fact instead of preventing it.
+
+## What replaced it
+
+An instruction in the system block, gated on --no-prose
+(GuidanceInjector::no_prose_directive, injected in http_server.cpp next to the
+date directive):
+
+    Under --no-prose the reply is a tool call and nothing else. The header is one
+    line: each field holds a short value, never a sentence. Never write prose into
+    a field value, never narrate before or after the call, and never invent a tool
+    result.
+
+Rationale: the grammar constrains the header's shape but cannot tell the model what
+the header is for. The model was using free-text fields as a place to put its reply
+because nothing said otherwise.
+
+## Result: half fixed, and the other half is not cosmetic
+
+The header is now clean. Observed output:
+
+    Status: complete; Responsible owner: Harper Sanford; Author: assistant;
+    Date: 2027-01-01; Scope: list files;
+
+One line, correct fields, no prose smuggled into Scope. That part works.
+
+But the model then stops. finish_reason=stop at 208 chars with no tool call, and
+no rejection in the server log — it is not being blocked, it is choosing to end.
+Raising max_tokens to 3000 changed nothing.
+
+So the instruction fixed the header and did not produce the tool call. Whether
+that is the model failing to continue after a header it was told to write, or the
+no-prose gate suppressing the call, is not yet determined. The absence of a
+rejection in the log argues for the former, but that is one observation.
+
+## Open
+
+- Why the model stops after a well-formed header instead of emitting the call.
+- Whether the instruction is too strong (it says "the reply IS a tool call", which
+  may read as "the header is the reply").
+- No regression test was added for any of this.

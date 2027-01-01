@@ -311,6 +311,15 @@ std::string GuidanceInjector::date_directive() {
            "unavailable rather than guessed.";
 }
 
+std::string GuidanceInjector::no_prose_directive() {
+    // The header grammar constrains the shape of the header; it cannot tell the model why the
+    // header is one line. Without this the model treats the free-text fields as somewhere to
+    // put its reply, and a whole response ends up inside Scope: before the no-prose gate arms.
+    return "Under --no-prose the reply is a tool call and nothing else. The header is one line: "
+           "each field holds a short value, never a sentence. Never write prose into a field "
+           "value, never narrate before or after the call, and never invent a tool result.";
+}
+
 ReplyHeader GuidanceValidator::parse_header(const std::string& reply) {
     ReplyHeader header;
 

@@ -2437,7 +2437,9 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         // so the shared system prefix still matches within a day. The boundary therefore changes once
         // per day, at the date rollover, and the cache is warm again after that.
         if (!cfg.guidance_prefix.empty()) {
-            const std::string dated = cfg.guidance_prefix + "\n\n" + xe2::GuidanceInjector::date_directive();
+            std::string dated = cfg.guidance_prefix + "\n\n" + xe2::GuidanceInjector::date_directive();
+            if (xe2::GuidanceState::no_prose_enabled())
+                dated += "\n\n" + xe2::GuidanceInjector::no_prose_directive();
             size_t n_lead = 0;
             while (n_lead < msgs.size() && (msgs[n_lead].role == "system" || msgs[n_lead].role == "developer")) ++n_lead;
             if (n_lead == 0) {
