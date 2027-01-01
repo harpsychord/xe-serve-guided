@@ -29,16 +29,6 @@ public:
     // Build a grammar whose Date field is the literal `utc_date` (YYYY-MM-DD).
     static HeaderGrammar for_date(const std::string& utc_date);
 
-    // Build a grammar that also constrains the post-header region to a tool call.
-    // After the header releases, the DFA requires:
-    //   <open_delim> ... any bytes ... <close_delim>
-    // The close delimiter must appear exactly once; the grammar dead-ends otherwise.
-    // Pass empty strings to skip the tool call constraint (equivalent to for_date()).
-    static HeaderGrammar for_date_with_tool_call(
-        const std::string& utc_date,
-        const std::string& open_delim,
-        const std::string& close_delim);
-
     // Opaque DFA state. -1 is the dead state. States are dense integers in
     // [0, state_count()); callers must not interpret them. The initial state is
     // whatever the build produced (see for_date()); it is not necessarily 0.
@@ -48,15 +38,9 @@ public:
     // header can continue. Longer views are consumed left to right.
     int consume(int state, std::string_view bytes) const;
 
-    // True once the header line is complete and the constraint is lifted.
-    // When a tool call constraint is active, "released" means the header is done but
-    // the tool call constraint is still active; use is_done() to check if the entire
-    // constraint (header + tool call) is satisfied.
+    // True once the header line is complete and the constraint is lifted. The released
+    // state is absorbing: every later byte keeps it released.
     bool is_released(int state) const;
-
-    // True when the entire constraint (header + optional tool call) is satisfied.
-    // Without a tool call constraint, this is the same as is_released().
-    bool is_done(int state) const;
 
     // Number of DFA states (valid states are [0, state_count()); -1 is the dead state).
     int state_count() const { return static_cast<int>(states_.size()); }
@@ -79,7 +63,6 @@ private:
 
     std::vector<State> states_;
     int released_ = -1;
-    int done_ = -1;  // -1 means no tool call constraint; otherwise the final absorbing state.
     int initial_ = -1;
 
     int add_state() {
