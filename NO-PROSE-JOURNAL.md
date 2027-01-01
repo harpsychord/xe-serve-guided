@@ -541,3 +541,21 @@ propagating it.
   remaining cause of the doubled delimiter.
 - No regression test was added for any of this. The repro is a sampling loop,
   which makes it unsuitable as a CI test without a fixed seed.
+
+## Measured outcome of the parser fixes (n=30, final build)
+
+    PARSED=4  DOUBLE=16  NOCALL=10
+
+The doubling did **not** go away. This contradicts the expectation recorded
+above the fix; the parser-side changes were necessary but are not sufficient,
+exactly as the root-cause section predicted, since the duplicate delimiter is
+created upstream of the parser.
+
+Honest reading: the parser fixes removed one class of failure (the delimiter was
+never recognised at all, so nothing could ever parse), but the dominant remaining
+failure is the generator emitting the delimiter twice. Until that is fixed, the
+doubling will persist regardless of parser behaviour.
+
+PARSED=4/30 is a weak result and should not be read as the parser working; it
+means the fix happens to align with the cases where the model happened to emit
+the delimiter only once.
