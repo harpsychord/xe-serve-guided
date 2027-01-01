@@ -2852,6 +2852,8 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
                 if (sink.on_wait && !sink.on_wait()) { r.client_disconnected = true; return false; }
             }
             std::string raw_tok = tok.decode_token_raw(tid, /*skip_special=*/false);
+            if (getenv("XE_DBG_SAMPLER"))
+                fprintf(stderr, "[samp] tid=%d special=%d raw='%s'\n", tid, (int)tok.is_special_token(tid), raw_tok.c_str());
             const bool keep_reason = is_reasoning_tag_token(raw_tok, cfg.model_family);
             const bool keep_tool = tools_enabled && is_tool_tag_token(raw_tok, tool_format);
             if (tok.is_special_token(tid) && !keep_reason && !keep_tool) {

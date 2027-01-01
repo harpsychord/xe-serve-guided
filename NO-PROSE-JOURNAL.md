@@ -559,3 +559,62 @@ doubling will persist regardless of parser behaviour.
 PARSED=4/30 is a weak result and should not be read as the parser working; it
 means the fix happens to align with the cases where the model happened to emit
 the delimiter only once.
+
+---
+
+# CORRECTION — the doubling is a repetition loop, not a double emission
+
+## What I got wrong
+
+I wrote that "the generator emits the delimiter twice." That was wrong. I inferred
+it from the `[feed]` trace, which showed 248058 followed by `<tool`,`_call`,`>`.
+Those fragments were not a second copy of the delimiter; they were the tail of an
+unrelated decode, and I read two different moments of the stream as one event.
+
+## What the sampler actually does
+
+Instrumenting the sampler callback directly (`XE_DBG_SAMPLER`, logging every `tid`
+handed to the generation callback), one request produced:
+
+    200 sampled tokens total
+    163 of them are tid=248058  ("<tool_call>")
+
+Consecutive run length: 163 identical tokens, then `max_tokens` cut it off. The
+model never emitted the body, the arguments, or the closing tag.
+
+    $ grep -a "\[samp\]" log | awk '{print $2}' | uniq -c | tail -1
+        163 tid=248058
+
+## What this means
+
+This is a **decode repetition loop**, not a formatting bug and not a parser bug:
+
+- The model emits `<tool_call>` and then keeps re-emitting it.
+- Nothing in the response path duplicates anything.
+- The doubled `<tool_call><tool_call>` in the response is simply the first two
+  iterations of that loop surviving into the output.
+
+So the earlier symptom taxonomy was wrong. "Doubled delimiter" was never a
+distinct defect; it is the visible tip of a repetition loop.
+
+## Consequences for the earlier fixes
+
+The parser fixes are still defensible on their own merits (the delimiter really
+does arrive fragmented, and `find_control` really did discard non-matching
+entries), but they were never going to address this. The measured
+PARSED=4 / DOUBLE=16 / NOCALL=10 is consistent with a model that is stuck in a
+loop rather than one whose output is being mangled downstream.
+
+## Open question
+
+Why does decoding collapse onto 248058? Candidate causes, in order of likelihood:
+
+1. Repetition/presence penalties are disabled on this server
+   (`--presence-penalty 0 --frequency-penalty 0 --repetition-penalty 1.0`),
+   so nothing discourages a repeat.
+2. The `--no-prose` gate constrains the vocabulary to tool-call syntax, which may
+   leave the model with very few viable continuations after the first delimiter.
+3. KV-cache or positional state corruption after the header releases.
+
+Testing (1) is cheap: rerun with repetition penalties enabled. That is the next
+step.
