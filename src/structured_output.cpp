@@ -1765,8 +1765,22 @@ StructuredOutput::StructuredOutput(const StructuredConstraintSpec& spec, const T
         // ADR-012 (--no-prose): after the header releases, only a literal tool call may
         // follow. An empty tool_open with no_prose requested fails closed at the first
         // post-header token (the caller supplies the family's delimiter via the spec).
+        
+        // Build the grammar: use the tool-call-constrained version when delimiters are provided.
+        std::shared_ptr<const HeaderGrammar> grammar;
+        if (spec.no_prose_tool_open.has_value() && spec.no_prose_tool_close.has_value()) {
+            grammar = std::make_shared<const HeaderGrammar>(
+                HeaderGrammar::for_date_with_tool_call(
+                    spec.header_date,
+                    spec.no_prose_tool_open.value(),
+                    spec.no_prose_tool_close.value()));
+        } else {
+            grammar = std::make_shared<const HeaderGrammar>(
+                HeaderGrammar::for_date(spec.header_date));
+        }
+        
         header_ = std::make_unique<HeaderState>(
-            std::make_shared<const HeaderGrammar>(HeaderGrammar::for_date(spec.header_date)), tokenizer,
+            std::move(grammar), tokenizer,
             std::move(vocab), thinking, thinking_end, thinking_start, spec.no_prose_tool_open,
             spec.no_prose_tool_close);
         return;
@@ -1817,7 +1831,9 @@ void StructuredOutput::restore_state(const Checkpoint& checkpoint) {
 bool StructuredOutput::complete() const {
     if (header_) {
         const auto& h = *header_;
-        return !h.thinking && h.grammar->is_released(h.state);
+        // Use is_done() instead of is_released() to check if the entire constraint
+        // (header + optional tool call) is satisfied.
+        return !h.thinking && h.grammar->is_done(h.state);
     }
     const auto& s = *state_;
     return !s.thinking && s.grammar.state_flags(s.current).accepting && s.grammar.documents_match(s.text);
@@ -1920,49 +1936,25 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
                 throw std::runtime_error("no valid token can continue the structured response");
             return;
         }
-        if (h.grammar->is_released(h.state)) {
-            // ADR-012 (--no-prose): after release, only a well-formed tool call may follow.
-            // The tool-call delimiters are special tokens and never enter the trie, so the
-            // gate is token-level: post_header_allows() admits a token only while its bytes
-            // keep the opening-delimiter prefix or the call body a viable well-formed call.
-            if (!header_no_prose_active(h)) return; // header complete, no constraint: allow all
+        if (h.grammar->is_done(h.state)) {
             // A well-formed call has completed: allow only EOS so generation stops cleanly
             // instead of running to max_tokens with every token blocked. Fall back to the
             // cached EOS id when the caller supplies none, so a clean stop is always possible.
-            if (h.tool_call_done) {
-                for (int i = 0; i < size; ++i) logits[i] = blocked;
-                bool any_eos = false;
-                for (int id : eos) if (id >= 0 && id < size) { logits[id] = 0.0f; any_eos = true; }
-                if (!any_eos && h.cached_eos_id >= 0 && h.cached_eos_id < size) {
-                    logits[h.cached_eos_id] = 0.0f;
-                    any_eos = true;
-                }
-                if (!any_eos)
-                    throw std::runtime_error("no-prose: tool call complete but no EOS token available");
-                return;
+            for (int i = 0; i < size; ++i) logits[i] = blocked;
+            bool any_eos = false;
+            for (int id : eos) if (id >= 0 && id < size) { logits[id] = 0.0f; any_eos = true; }
+            if (!any_eos && h.cached_eos_id >= 0 && h.cached_eos_id < size) {
+                logits[h.cached_eos_id] = 0.0f;
+                any_eos = true;
             }
-            bool any = false;
-            for (int i = 0; i < size; ++i) {
-                if (h.post_header_allows(i, true) && std::isfinite(logits[i])) {
-                    any = true;
-                } else {
-                    logits[i] = blocked;
-                }
-            }
-            // Let the model decline to call a tool: while no call is in progress and none has
-            // completed, EOS stays admissible so it can simply stop after the header.
-            const bool may_decline = !h.tool_call_started && !h.tool_call_done;
-            for (int id : eos) if (id >= 0 && id < size) logits[id] = blocked;
-            if (may_decline) {
-                for (int id : eos) if (id >= 0 && id < size) logits[id] = 0.0f;
-            }
-            // Cache the first EOS id seen so the done-state can force a clean stop later.
-            if (h.cached_eos_id < 0) {
-                for (int id : eos) if (id >= 0 && id < size) { h.cached_eos_id = id; break; }
-            }
-            if (!any)
-                throw std::runtime_error("no valid token can continue the structured response");
+            if (!any_eos)
+                throw std::runtime_error("no-prose: tool call complete but no EOS token available");
             return;
+        }
+        if (h.grammar->is_released(h.state)) {
+            // Header is complete but tool call constraint is still active.
+            // Use the DFA to constrain what comes next.
+            // Fall through to the DFA-based masking below.
         }
         // Keep only tokens whose bytes keep the DFA alive (see header_allowed_tokens).
         const auto& vocab = *h.vocabulary;
