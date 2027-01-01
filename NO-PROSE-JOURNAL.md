@@ -87,3 +87,75 @@ The no-prose gate (generation-side) is behaving as designed. The remaining
 defects are in (a) ToolCallStreamParser delimiter handling and (b) response
 content assembly. Both are pre-existing and out of scope for the A/B gate work.
 Recommend a separate fix targeting the parser/response path.
+
+---
+
+# The three bugs — written down (2027-01-01)
+
+Earlier entries in this journal described bug 1 and 2 but never recorded bug 3
+as a bug at all. This section states all three explicitly, with what is actually
+established for each versus what is still assumed. Being explicit about the
+difference matters because two of the three were previously described with more
+confidence than the evidence supports.
+
+## Bug 1 — doubled opening delimiter
+
+**Symptom.** Response `content` contains `<tool_call><tool_call>` where the
+generation produced one delimiter.
+
+**Established.**
+- Generation emitted exactly one well-formed call. Captured via accept-level
+  logging: one "DELIM COMPLETE", one body, one close delimiter.
+- The duplication therefore happens after generation, in the response path.
+- Pre-existing: `src/http_server.cpp` is byte-identical between base `d1caef59`
+  and HEAD, so the defect predates the Option A / Option B work.
+
+**Not established.** The exact line or mechanism that emits the second
+`<tool_call>`. Localised to the parser/response layer; not pinned to a line.
+
+## Bug 2 — prose leaks through with no tool call
+
+**Symptom.** Under `--no-prose`, the response sometimes contains ordinary prose
+("I can't directly list files...") and no tool call at all.
+
+**Established.**
+- Reproduces on the same build as bug 1.
+- Pre-existing for the same reason: identical `http_server.cpp`.
+
+**Not established.** Nothing beyond the symptom. No mechanism identified, no
+repro reduction, no instrumentation of the failing path. This is the weakest of
+the three write-ups — it is a symptom report, not an analysis.
+
+## Bug 3 — `tool_calls` is null; the call stays in `content`
+
+**Symptom.** A well-formed tool call is generated, but the OpenAI response has
+`tool_calls: null` and the call sits in `content` as raw `<tool_call>...</tool_call>`
+text. Clients that read `tool_calls` see nothing.
+
+**Established.**
+- Reproduced on the guided server (port 8013), which runs neither Option A nor
+  Option B, so it is not specific to this work.
+- The earlier hypothesis, recorded on 2027-01-01 in the "Option A verified"
+  entry, was that `ToolCallStreamParser` only recognises the delimiter via
+  `note_visible_token(id == 248058)` -> `control_ends_` -> `find_control`, and
+  that when the delimiter arrives as text fragments `control_ends_` stays empty
+  so the call is never extracted.
+
+**Not established, and now doubted.** That hypothesis was written down as a
+finding but never verified. It predicts bug 3 only if the delimiter really
+arrives as fragments; bug 1 shows the delimiter *is* sometimes recognised and
+then duplicated, which is not the same failure. Treating the two as one
+explanation was never checked. Bug 3 currently has a plausible story, not a
+cause.
+
+## Relationship between the three
+
+Not established whether these are three bugs or one. Bug 1 and bug 3 both smell
+like the parser disagreeing with itself about where the delimiter is, and bug 2
+may be the same disagreement seen from the other side. That is a hypothesis
+worth testing, not a finding.
+
+## What would count as done
+
+For each of the three: the emitting line identified, a repro that fails before
+the fix, and a fix whose correctness does not depend on the sampling seed.
