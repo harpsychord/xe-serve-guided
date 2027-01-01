@@ -26,3 +26,20 @@ no doubled delimiter, no infinite loop.
 
 Remaining: tool_calls field is null (call is in content as raw text, not
 parsed into structured tool_calls). Separate issue - parser not extracting.
+
+## 2027-01-01 — Option A verified; tool_calls:null is pre-existing
+
+Option A (correct prefix predicate) works: model emits exactly one well-formed
+tool call, finish_reason=stop, no doubled delimiter, no infinite loop.
+
+Discovered separately: tool_calls field is null (call lands in content as raw
+text). Investigated: the ToolCallStreamParser only recognizes the delimiter via
+note_visible_token(id==248058) -> control_ends_ -> find_control. When the model
+emits <tool_call> as text fragments instead of the special token, control_ends_
+stays empty and the call is never extracted.
+
+CONFIRMED PRE-EXISTING: reproduces on the guided server (8013, no --no-prose,
+no changes from me) too. Not caused by my change. Separate concern from the
+no-prose gate. Left as-is for now.
+
+Moving to Option B on branch no-prose-option-b.
