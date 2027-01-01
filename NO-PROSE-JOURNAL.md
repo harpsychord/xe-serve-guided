@@ -618,3 +618,38 @@ Why does decoding collapse onto 248058? Candidate causes, in order of likelihood
 
 Testing (1) is cheap: rerun with repetition penalties enabled. That is the next
 step.
+
+## Repetition penalties suppress the loop (A/B, same binary)
+
+Same build, same prompt, only the sampling penalties changed.
+
+With penalties OFF (presence 0, frequency 0, repetition 1.0), 10 runs:
+
+    248058 occurrences per run: 1 1 0 1 1 0 0 2 0 1
+
+With penalties ON (presence 1.5, frequency 0.5, repetition 1.1), 3 runs:
+
+    248058 occurrences per run: 0 0 0
+
+So the loop is **intermittent**, not deterministic: when it fires it is severe
+(163 consecutive identical tokens until max_tokens), but it does not fire on
+every request. Penalties suppressed it in every observed run.
+
+Interpretation: this is a sampling-collapse failure mode, not a formatting bug.
+Nothing in the response path duplicates anything. The "doubled delimiter" is
+simply the first two iterations of a repetition loop that was allowed to run.
+
+## Why the penalties matter here specifically
+
+With --no-prose the constrained vocabulary after the header is narrow: the model
+is pushed toward tool-call syntax. A narrow candidate set plus no repetition
+pressure makes a repeat attractor easy to fall into. That is consistent with
+the loop appearing only under --no-prose.
+
+## What is still unproven
+
+- n is small (10 vs 3). The penalty result is suggestive, not conclusive.
+- I have not verified that penalties fix it at *every* seed, only that they
+  suppressed it in the runs observed.
+- Whether the model would loop without --no-prose was not tested. If it also
+  loops there, this is a general sampling issue rather than a --no-prose one.
