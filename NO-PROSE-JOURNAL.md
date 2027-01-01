@@ -688,3 +688,42 @@ Repetition penalties suppress it completely in the runs observed (0 occurrences
 in 3 runs with presence 1.5 / frequency 0.5 / repetition 1.1, versus the
 unpenalised baseline above). For `--no-prose` deployments that is the cheap
 mitigation; the default serve flags currently set all three to neutral.
+
+---
+
+# Vendor-recommended sampling under --no-prose (2027-01-01)
+
+Config: Qwen4 card's non-thinking recommendation —
+`temp=0.7, top_p=0.80, top_k=20, presence_penalty=1.5, repetition_penalty=1.0`,
+with `--reasoning-effort off --no-think` and `--no-prose`.
+
+## Repetition loop: reduced, not eliminated
+
+10 runs, counting token 248058:
+
+    2 1 2 7 0 7 0 0 0 0
+
+Compared with the earlier unpenalised baseline (1 1 0 1 1 0 0 2 0 1, plus one run
+at 163), the catastrophic 163-token run is gone and the worst case dropped from
+163 to 7. But runs 4 and 6 still repeated 7 times. The penalty suppresses the
+severe collapse; it does not remove the attractor.
+
+## A separate problem surfaced: max_tokens
+
+Most of the "no tool call" results were not model failures. With `max_tokens=200`
+the response was truncated before the call completed — `finish_reason: length`,
+`tool_calls: null`. Raising it to 800 produced a correct call:
+
+    finish: tool_calls
+    tool_calls: [{'name': 'bash', 'arguments': '{"command":"ls -la"}'}]
+
+So part of what looked like a tool-calling failure across this whole
+investigation was an artifact of the 200-token cap in the test harness, not of
+the model or the server.
+
+## Reading
+
+The vendor settings reduce the loop but do not eliminate it, which is consistent
+with the repetition attractor being a property of the weights that penalties
+damp rather than remove. Separately, any future measurement here needs a token
+budget large enough for the call to finish, or the results measure truncation.
