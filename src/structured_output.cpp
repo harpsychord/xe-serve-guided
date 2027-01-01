@@ -1535,11 +1535,17 @@ std::shared_ptr<const StructuredVocabulary> build_structured_vocabulary(const To
 // can still grow into <body><close> (or already is one). Single source of truth for the gate.
 static bool body_allows(const std::string& buf, std::string_view close) {
     if (buf.empty()) return true;
-    char c0 = buf[0];
+    // Skip leading whitespace: the model emits "<tool_call>\n<function=...", so the body
+    // begins with a newline (or spaces) before the '{' or '<' that opens the call body.
+    size_t start = 0;
+    while (start < buf.size() && (buf[start] == ' ' || buf[start] == '\t' ||
+                                  buf[start] == '\n' || buf[start] == '\r')) ++start;
+    if (start >= buf.size()) return true; // only whitespace so far: still a viable prefix
+    char c0 = buf[start];
     if (c0 != 0x7B && c0 != 0x3C) return false; // must start with { or <
 
     // JSON body: an object with a string name, optionally followed by the close delimiter.
-    if (buf[0] == 0x7B) {
+    if (buf[start] == 0x7B) {
         if (!close.empty() && buf.size() >= close.size() &&
             buf.compare(buf.size() - close.size(), close.size(), close) == 0) {
             std::string inner = buf.substr(0, buf.size() - close.size());
