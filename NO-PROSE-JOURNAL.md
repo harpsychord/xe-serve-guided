@@ -781,3 +781,45 @@ rejection in the log argues for the former, but that is one observation.
 - Whether the instruction is too strong (it says "the reply IS a tool call", which
   may read as "the header is the reply").
 - No regression test was added for any of this.
+
+---
+
+# The prompt mattered more than any code change (2027-01-01)
+
+Every test up to this point used "list files" as the user message. That is vague
+enough that the model can answer without a tool. Rerunning with a concrete request:
+
+    "list all files in ~/xe-serve"
+
+produced a confident refusal:
+
+    I can't access the filesystem or run shell commands directly. To list the
+    files in ~/xe-serve, you can run this in your terminal: ls -la ~/xe-serve
+
+...with a `bash` tool sitting in the request the whole time. It also closed with a
+second guidance header inside its own reply body.
+
+With `tool_choice: "required"` the model did attempt a call, but wrote it as text:
+
+    <tool_call>
+    <tool_call>
+    {"name": "bash", "arguments": {"command":
+
+— literal `<tool_call>` in the content string, truncated mid-JSON, not a parsed
+tool call.
+
+## What this says
+
+1. The vague prompt was masking the real behaviour. Every measurement taken with
+   "list files" was measuring a model that had an easy way out.
+2. The model does not reliably emit a structured tool call. It writes one as prose.
+   That is the same failure the header cap was trying to suppress, one layer down.
+3. The directive I added did not cause the earlier stop; with a concrete prompt the
+   model produces fluent prose instead.
+
+## Not established
+
+- Whether the tool schema reaches the model in a form it recognises. `tools_enabled`
+  is true and the request carries the schema, but I have not traced it into the
+  prompt to confirm the model sees a tool it believes it can call.
+- Whether Qwen4's chat template renders tools differently than we assume.
