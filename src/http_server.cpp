@@ -777,6 +777,19 @@ bool parse_tool_call_body(const std::string& body,
     return parse_xml_tool_call(trimmed, schemas, out);
 }
 
+// Recover a complete call from a held buffer that still carries its own delimiters.
+// finish() reaches this with hold_ = "<tool_call>\n{...}\n</tool_call>": the opening tag is
+// still present whenever the delimiter arrived as plain text rather than a control token.
+bool parse_json_tool_call(const std::string& held, const std::unordered_map<std::string, ToolParamSchema>& schemas,
+                          ParsedToolCall& out) {
+    std::string_view body = held;
+    while (!body.empty() && (body.front() == '\n' || body.front() == '\r' || body.front() == ' ' || body.front() == '\t'))
+        body.remove_prefix(1);
+    if (body.starts_with("<tool_call>")) body.remove_prefix(11);
+    if (body.ends_with("</tool_call>")) body.remove_suffix(11);
+    return parse_tool_call_body(std::string(body), schemas, out);
+}
+
 // GLM-5.3 XML body: the function name as bare text, then alternating <arg_key>/<arg_value> pairs.
 // String parameters are written raw by the template; non-strings are JSON. The schema decides when both parse.
 bool parse_glm_tool_call_body(const std::string& body,
@@ -963,15 +976,22 @@ public:
 
     // Stop strings can delay or split a tag. Mark its end in visible UTF-8 bytes
     // before filtering and consume it only once all its bytes cleared the filter.
-    void note_visible_token(int32_t id, std::string_view piece) {
+    void note_visible_token(int32_t /*id*/, std::string_view piece) {
         if (open_id_ < 0) return;
         visible_bytes_ += piece.size();
-        if ((id == open_id_ && piece.ends_with(open_)) || (id == close_id_ && piece.ends_with(close_))) {
+        // The delimiter frequently arrives split across tokens ("<tool", "_call", ">"), so
+        // neither the token id nor any single chunk identifies it. Match the delimiter
+        // against the tail of the recently-seen text instead of trusting the token id.
+        tail_.append(piece);
+        if (tail_.size() > 64) tail_.erase(0, tail_.size() - 64);
+        const bool hit = tail_.ends_with(open_) || tail_.ends_with(close_);
+        if (hit) {
             if (next_control_ == control_ends_.size()) {
                 control_ends_.clear();
                 next_control_ = 0;
             }
             control_ends_.push_back(visible_bytes_);
+            tail_.clear();
         }
     }
 
@@ -1030,7 +1050,8 @@ public:
             } else {
                 size_t pos = gemma ? xe2::find_gemma_call_end(hold_, close_)
                            : format_ == ToolFormat::Glm ? hold_.find(close_)
-                           : open_id_ >= 0 ? find_control(close_) : find_text_close();
+                           : open_id_ >= 0 ? find_close_control()
+                           : find_text_close();
                 if (pos != std::string::npos) {
                     std::string body = hold_.substr(0, pos);
                     hold_.erase(0, pos + close_.size());
@@ -1093,8 +1114,16 @@ public:
                 tc.index = next_index_++;
                 tc.id = make_tool_call_id();
                 add_call(out, std::move(tc));
+            } else if (format_ == ToolFormat::Qwen && parse_json_tool_call(hold_, schemas_, tc)) {
+                // Same recovery for the JSON-argument form, which parse_xml_tool_call rejects.
+                tc.index = next_index_++;
+                tc.id = make_tool_call_id();
+                add_call(out, std::move(tc));
             } else if (!(length_limited && format_ == ToolFormat::Qwen)) {
-                add_text(out, open_ + hold_);
+                // hold_ still carries the opening delimiter when the scanner never consumed it
+                // (the delimiter arrived as plain text rather than a control token), so emit it
+                // as-is; prepending open_ here would duplicate it.
+                add_text(out, hold_);
             }
             hold_.clear();
             in_call_ = false;
@@ -1298,13 +1327,29 @@ private:
     }
 
     size_t find_control(std::string_view tag) {
-        while (next_control_ < control_ends_.size() && control_ends_[next_control_] <= received_bytes_) {
-            const size_t end = control_ends_[next_control_++];
+        // Scan without consuming: an entry that does not match the requested tag may still
+        // match a later lookup, so only advance past entries that were actually used.
+        for (size_t i = next_control_; i < control_ends_.size(); ++i) {
+            const size_t end = control_ends_[i];
+            if (end > received_bytes_) break;
             const size_t base = received_bytes_ - hold_.size();
-            if (end >= base + tag.size() && std::string_view(hold_).substr(0, end - base).ends_with(tag))
+            if (end >= base + tag.size() && std::string_view(hold_).substr(0, end - base).ends_with(tag)) {
+                next_control_ = i + 1;
                 return end - base - tag.size();
+            }
         }
         return std::string::npos;
+    }
+
+    // Locate the closing delimiter. Control tracking only records a delimiter when it arrives
+    // as one whole token; the closing tag routinely arrives split across fragments, so no
+    // entry is ever recorded for it and find_control() cannot match. Fall back to scanning
+    // the held text, which sees the delimiter regardless of how it was tokenised.
+    size_t find_close_control() {
+        const size_t ctrl = find_control(close_);
+        if (ctrl != std::string::npos) return ctrl;
+        const size_t text = hold_.find(close_);
+        return text;
     }
 
     void push_mistral_v15(ToolParseOut& out) {
@@ -1410,6 +1455,7 @@ private:
 
     int32_t open_id_ = -1, close_id_ = -1;
     size_t visible_bytes_ = 0, received_bytes_ = 0, next_control_ = 0;
+    std::string tail_;  // recent visible text, so a delimiter split across chunks is still seen
     std::vector<size_t> control_ends_;
     const std::unordered_map<std::string, ToolParamSchema>& schemas_;
     ToolFormat format_;

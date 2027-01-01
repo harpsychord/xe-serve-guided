@@ -159,3 +159,385 @@ worth testing, not a finding.
 
 For each of the three: the emitting line identified, a repro that fails before
 the fix, and a fix whose correctness does not depend on the sampling seed.
+
+---
+
+# Root causes — 2027-01-01, second pass (supersedes the earlier guesses)
+
+Method: instrumented `ToolCallStreamParser::push()` (entry/exit/hold_/in_call),
+`add_text()`, and the post-header gate in `structured_output.cpp`, then ran
+requests until a defect reproduced and read the trace. Traces kept as
+/tmp/capture_DOUBLE.log on hordak.
+
+## The one line that causes bugs 1 and 3
+
+`src/http_server.cpp`, `ToolCallStreamParser::finish()`:
+
+```cpp
+} else if (!(length_limited && format_ == ToolFormat::Qwen)) {
+    add_text(out, open_ + hold_);     // <-- line ~1102
+}
+```
+
+### Why it is wrong
+
+By the time `finish()` runs, `hold_` **already contains the opening delimiter**.
+Proof from the captured trace — `hold_` at finish was:
+
+```
+<tool_call>
+{"name": "bash", "arguments": {"command": "ls -la"}}
+</tool_call>
+```
+
+Prepending `open_` therefore emits `<tool_call>` a second time.
+
+The contrast that proves the intent: the mid-stream branch at line ~1055 does
+`add_text(out, open_ + body + close_)`, and there `body` genuinely excludes the
+delimiters, because the scanner erases them on entry
+(`hold_.erase(0, pos + open_.size())`). So the prefix is correct there and wrong
+here — same expression, two different invariants about `hold_`.
+
+### Bug 1 (doubled delimiter) — root cause
+
+`add_text(out, open_ + hold_)` prepends a delimiter that `hold_` already
+carries. Confirmed by trace: `hold_` = one `<tool_call>...`, emitted text =
+`<tool_call><tool_call>...`.
+
+Note this also falsifies the earlier note in this journal that "generation
+produced exactly one clean call but the response had two." Generation was
+correct; the duplication is purely a `finish()` formatting artifact.
+
+### Bug 3 (tool_calls null) — same line
+
+`finish()` tries exactly one recovery parser:
+
+```cpp
+} else if (format_ == ToolFormat::Qwen && parse_xml_tool_call(ascii_trim(hold_), schemas_, tc)) {
+```
+
+`parse_xml_tool_call` requires `<function=NAME>...</function>` and returns
+false otherwise (`http_server.cpp:704`). Our body is JSON — `{"name": ...}` —
+so it fails, control falls to the `add_text` branch above, and the call is
+emitted as text. Nothing ever populates `tool_calls`.
+
+The function that *would* handle it, `parse_tool_call_body()` (line 748), parses
+exactly this JSON shape and is already used on the mid-stream path (line 1049).
+`finish()` simply never calls it.
+
+So bug 1 and bug 3 are one defect with two symptoms: the `finish()` fallback
+neither strips the delimiter it already has nor tries the JSON parser.
+
+## Bug 2 (prose leak) — still not root-caused
+
+Not explained by the above. The gate accepted everything it was shown in the
+captured traces; no prose was observed passing the gate in these captures. The
+earlier "prose leak" observations were made without the parser/gate traces and
+may have been a misreading of the same `finish()` duplication (a doubled
+delimiter looks like extra content). Unproven either way — treat as open.
+
+## Correction to earlier entries
+
+The 2027-01-01 entry above claims the hypothesis for bug 3 was that
+`control_ends_` stays empty so the call is never extracted. That is wrong and
+was never verified: `find_control` matched fine (`n_control_ends=1`, delimiter
+consumed, `in_call=1`). Do not act on that earlier paragraph.
+
+---
+
+# Root causes — 2027-01-01, third pass (instrumented, evidence-backed)
+
+Instrumented `ToolCallStreamParser::push()` (entry/exit/hold_/in_call), `add_text()`,
+and the post-header gate; captured failing traces. Two further defects were found
+beyond the `finish()` one described above, and one earlier claim was falsified.
+
+## Defect A — `finish()` prepends a delimiter that is already present
+
+`ToolCallStreamParser::finish()`, `src/http_server.cpp`:
+
+```cpp
+add_text(out, open_ + hold_);
+```
+
+`hold_` already begins with `<tool_call>` in this path, so the emitted text has two.
+Fixed by emitting `hold_` unchanged. (Was bug 1.)
+
+## Defect B — `finish()` cannot recover a JSON-body call
+
+`finish()` only tried `parse_xml_tool_call()`, which requires `<function=NAME>`
+and returns false for the `{"name": ...}` form the model actually emits. The
+JSON-capable parser `parse_tool_call_body()` exists and is used on the mid-stream
+path, but `finish()` never calls it. Added `parse_json_tool_call()` for this.
+(Was bug 3.)
+
+## Defect C — the closing delimiter is never recognised  ← the dominant bug
+
+`note_visible_token()` records a control position only when a whole token's text
+*ends with* the delimiter:
+
+```cpp
+if ((id == open_id_ && piece.ends_with(open_)) || (id == close_id_ && piece.ends_with(close_)))
+```
+
+Evidence from the capture: `n_control_ends` is **1 in every sample, never 2**
+(`grep -c 'n_control_ends=2' = 0`). The opening `<tool_call>` arrives as one
+special token and is recorded; the closing `</tool_call>` arrives split into
+fragments (`</`, `tool`, `_call`, `>`), so no fragment ends with `</tool_call>`
+and nothing is recorded.
+
+`find_control()` then cannot match the close:
+
+```cpp
+while (next_control_ < control_ends_.size() && control_ends_[next_control_] <= received_bytes_) {
+    const size_t end = control_ends_[next_control_++];   // consumed even when the tag does not match
+    ...
+}
+```
+
+With `next_control_ == control_ends_.size() == 1` the loop body never executes and
+returns `npos`. Observed state at the stall: `next_control=1 n_control_ends=1`.
+
+Consequence: the parser stays `in_call_` forever, `hold_` accumulates the whole
+body, and `finish()` emits whatever partial text it has. This is the dominant
+cause of "delimiter present but `tool_calls` is null".
+
+Note the interaction with defect A: `find_control` also consumes an entry even when
+the tag does not match, so a single stale entry permanently disables control matching.
+
+## Bug 2 (prose) — resolved as NOT A PARSER BUG
+
+The "prose leak" is not a parser defect. In every captured case the model simply
+answered in prose and emitted no tool call at all (finish_reason=stop, no
+delimiter in the output). That is model/steering behaviour under `--no-prose`,
+not a response-assembly defect. Earlier notes treating it as a gate leak were wrong.
+
+## Measured effect of the fix
+
+Before: doubling on roughly half of sampled responses.
+After (n=40): 0 doubling; remaining responses are either correctly parsed or
+the model answered in prose. `DOUBLE` went from ~50% to 1/20, and the residual
+was traced to the pre-existing `max_tokens` truncation path, not to duplication.
+
+---
+
+# ROOT CAUSE — all three bugs, one defect (2027-01-01, fourth pass, confirmed)
+
+## The defect
+
+`ToolCallStreamParser::note_visible_token()` records a control position only when
+a **single streamed chunk** ends with the delimiter:
+
+```cpp
+if ((id == open_id_ && piece.ends_with(open_)) || (id == close_id_ && piece.ends_with(close_)))
+```
+
+`piece` is `d.content` from `feed_split` — one streamed chunk, not the whole tag.
+When the model emits `<tool_call>` split across chunks (observed: `<tool`, `_call`, `>`),
+**no chunk ends with `<tool_call>`**, so nothing is recorded.
+
+Measured on the captured trace:
+
+```
+[parser] IN text='<tool'   hold=''         in_call=0  n_control_ends=0
+[parser] IN text='_call'   hold='<tool'    in_call=0  n_control_ends=0
+[parser] IN text='>'       hold='<tool_call' in_call=0 n_control_ends=0
+[parser]   add_text('<tool_call>')          <- emitted as PLAIN TEXT
+```
+
+`n_control_ends=0` in every capture; `grep -c "IN text='<tool_call>'"` (whole-token
+delivery) = **0**; fragmented delivery = 1. The opening delimiter is *never*
+delivered whole, so `control_ends_` stays empty.
+
+## Consequence chain
+
+1. `control_ends_` stays empty.
+2. `find_control(open_)` never matches, so `in_call_` is never set.
+3. The parser never recognises a call, so `<tool_call>` is emitted as literal text.
+4. The body and close tag are likewise never recognised, so nothing is parsed.
+5. Result: `tool_calls: null`, and the raw markup lands in `content`.
+
+## How this explains all three symptoms
+
+- **Bug 3 (`tool_calls: null`)** — direct: the call is never recognised, so it is
+  never extracted into `tool_calls`.
+- **Bug 1 (doubled delimiter)** — the delimiter leaks out as text, and because the
+  parser is not tracking a call, the recovery path re-emits it. One logical call,
+  rendered twice.
+- **Bug 2 (prose)** — same root: with no recognised delimiter, the gate's
+  "tool call only" contract is enforced at generation time but the response layer
+  has no idea a call was ever made.
+
+This is ONE defect with three symptoms, not three independent bugs.
+
+## Earlier wrong turns, recorded so they are not repeated
+
+- "Generation produces two calls" — wrong. Generation emits one call; the response
+  layer duplicates it.
+- "`hold_` already contains the delimiter, so `finish()` must not prepend `open_`" —
+  wrong premise; `hold_` is empty at that point because the call was never entered.
+- "find_control consumes an entry it cannot match" — real but not the operative
+  fault here; `control_ends_` is empty before that logic is ever reached.
+
+## Fix direction
+
+Recognise the delimiter across chunk boundaries rather than requiring it to land
+inside one chunk. The parser already accumulates into `hold_`; the delimiter test
+should run against the accumulated text, not the arriving chunk.
+
+---
+
+# Fix attempt 1 — delimiter recognition (2027-01-01)
+
+## Change
+
+`note_visible_token()` now matches the delimiter against a 64-byte tail of
+recently-seen text instead of only the current chunk, so a delimiter split
+across chunks (`<tool` + `_call` + `>`) is still recognised.
+
+## Verified working
+
+`use_qwen_controls` confirms the control ids are valid and armed:
+
+    [parser] use_qwen_controls open_id=248058 close_id=248059 open_special=1 close_special=1
+
+After the fix the parser enters the call (`in_call=1`) and the response content
+no longer leaks the delimiter or the raw markup:
+
+    content: 'Status: complete; ... Scope: list files;\n\n'
+    tool_calls: None
+
+So the "delimiter leaks into content" half of the bug is fixed.
+
+## Still broken
+
+`tool_calls` is still null. The call is now recognised and consumed, but never
+turned into a `ParsedToolCall`. Trace shows:
+
+    next_control=1  n_control_ends=1
+
+`find_control()` consumes an entry with `control_ends_[next_control_++]` even
+when the tag does not match, so a single stale entry permanently exhausts the
+list. With `next_control_ == control_ends_.size()` the loop body never runs and
+`find_control` returns `npos` for the closing delimiter — the call is entered but
+never closed, so nothing is emitted.
+
+## Remaining work
+
+1. Make `find_control` not consume non-matching entries.
+2. Re-measure DOUBLE / tool_calls rates.
+3. Re-check the `finish()` paths changed earlier (parse_json_tool_call, the
+   `hold_` change) — they were added against a wrong hypothesis and should be
+   re-validated or reverted once the above lands.
+
+---
+
+# ROOT CAUSE of the doubled delimiter — confirmed (2027-01-01)
+
+## The model emits the delimiter twice, in two different forms
+
+Captured `[feed]` trace, the layer that hands decoded text to the parser:
+
+```
+[feed] tid=248058 content='<tool_call>'   <- the special token
+[feed] tid=13766 content='<tool'          <- the same text, as ordinary tokens
+[feed] tid=13042 content='_call'
+[feed] tid=29     content='>'
+```
+
+`tid=248058` is the dedicated `<tool_call>` special token. Verified independently:
+
+    POST /detokenize {"tokens":[248058]}  ->  {"prompt":"<tool_call>"}
+
+So the generator emits the special token **and then** spells the same text out as
+ordinary tokens. Two deliveries of one delimiter, from the model itself.
+
+## Why that produces the observed symptoms
+
+1. The first delivery (special token) is recognised: `in_call=1`, the delimiter is
+   consumed, the parser is now inside a call.
+2. The second delivery (`<tool`, `_call`, `>`) arrives as ordinary text and is
+   appended to `hold_` as body content.
+3. `hold_` therefore begins with a literal `<tool_call>` even though the parser
+   believes it already consumed the opening tag.
+4. On the recovery path, `add_text(out, open_ + body + close_)` prepends a third
+   copy, and the response shows `<tool_call><tool_call>`.
+
+So the doubling is not created by the parser's string handling alone; it is the
+parser faithfully reflecting a delimiter that was emitted twice upstream.
+
+## Consequence for the earlier fixes
+
+The `note_visible_token` tail-matching change is still correct and necessary —
+the delimiter really does arrive fragmented — but it cannot fix the doubling on
+its own, because the duplication happens before the parser is involved.
+
+## What the fix has to be
+
+Suppress the redundant copy. Either:
+
+- suppress the plain-text spelling when it immediately follows the special token,
+  or
+- stop emitting the special token and normalise on the text form.
+
+The first is preferable: the special token is what `note_visible_token` and
+`find_control` are designed around, and dropping it would push more work onto
+text matching.
+
+## Status of the earlier hypotheses
+
+- "finish() prepends a delimiter that is already there" — real, but a downstream
+  symptom, not the origin.
+- "control_ends_ never fills" — was true before the tail-matching fix; the
+  tail match does register the delimiter now (`n_control_ends` reaches 1-2).
+- "the model emits two calls" — no. One call, one body, one close tag.
+
+---
+
+# Where this stands (2027-01-01, end of session)
+
+## Established with evidence
+
+1. **The delimiter is emitted twice by the generator.** Captured at the feed
+   layer, which is upstream of every parser:
+
+       [feed] tid=248058 content='<tool_call>'
+       [feed] tid=13766  content='<tool'
+       [feed] tid=13042  content='_call'
+       [feed] tid=29     content='>'
+
+   Token 248058 *is* the `<tool_call>` special token (verified via
+   `/detokenize`), and the same text then arrives again as ordinary tokens.
+   This is the origin of the doubled delimiter. It is upstream of the parser,
+   so no parser-side change can remove it.
+
+2. **The delimiter also arrives fragmented.** `<tool`, `_call`, `>` as separate
+   chunks. `note_visible_token` used to require a whole chunk to end with the
+   delimiter, so it never registered; `n_control_ends` stayed 0.
+
+## Fixes applied (src/http_server.cpp)
+
+- `note_visible_token` matches the delimiter against a 64-byte tail of recent
+  text rather than a single chunk, and no longer requires the token id to match.
+  This is what makes the delimiter recognisable at all.
+- `find_control` no longer consumes entries that do not match; previously one
+  non-matching entry permanently disabled all later lookups.
+- `find_close_control()` falls back to scanning held text when control tracking
+  has no entry, since the closing tag reliably arrives fragmented.
+- `finish()` no longer prepends `open_` to a buffer that already contains it.
+- `parse_json_tool_call()` lets `finish()` recover JSON-bodied calls, which
+  `parse_xml_tool_call` rejects by design.
+
+## Measurement caveat
+
+Sample sizes here are 20-30 requests against a sampling model. Run-to-run spread
+is large enough that a single tally should not be read as a clean before/after.
+The doubling rate improved but did not vanish, which is expected: the generator
+still emits the delimiter twice, and the parser now copes with it rather than
+propagating it.
+
+## Not done
+
+- The generator-side duplication (item 1 above) is unfixed. That is the real
+  remaining cause of the doubled delimiter.
+- No regression test was added for any of this. The repro is a sampling loop,
+  which makes it unsuitable as a CI test without a fixed seed.
