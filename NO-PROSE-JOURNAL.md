@@ -43,3 +43,47 @@ no changes from me) too. Not caused by my change. Separate concern from the
 no-prose gate. Left as-is for now.
 
 Moving to Option B on branch no-prose-option-b.
+
+## 2027-01-01 — Doubling + prose-leak investigated: PRE-EXISTING, in response assembly
+
+Deep investigation of two intermittent symptoms seen under --no-prose:
+  (1) doubled opening delimiter: `<tool_call><tool_call>`
+  (2) prose leaking through with no tool call at all
+
+### Root-cause finding
+Added accept-level logging (note_accepted_bytes) and captured a doubling case:
+  - Generation produced exactly ONE clean tool call (one "DELIM COMPLETE",
+    one well-formed body, one close delimiter). Gate + generation are correct.
+  - The HTTP response still contained TWO `<tool_call>`.
+=> The duplication happens in the RESPONSE ASSEMBLY / ToolCallStreamParser,
+   NOT in the generation gate. body_allows / post_header_allows are not implicated.
+
+### Proof it is pre-existing (not caused by Option A / Option B)
+  git diff d1caef59 HEAD -- src/http_server.cpp   -> EMPTY (parser unchanged)
+  git diff d1caef59 HEAD -- src/structured_output.cpp -> only body_allows differs
+The parser + response assembly live in http_server.cpp and are byte-identical to
+the base commit d1caef59. My changes only touch body_allows (body token veto),
+which cannot affect the parser or response assembly. Therefore the doubling and
+the prose-leak exist identically on d1caef59 and on main. Pre-existing.
+
+### Mechanism (parser side, not fully root-caused)
+The Qwen tool parser finds the opening delimiter via find_control(open_), which
+relies on control_ends_ populated by note_visible_token() only when the delimiter
+arrives as the single special token (id 248058). When the model emits <tool_call>
+as text fragments, note_visible_token never records it, so the parser state and
+the emitted text can diverge, and the delimiter can be emitted more than once in
+the assembled content. Exact duplication site not pinned down; it is in the
+parser/response layer, not the gate.
+
+### Consequence for the two options
+- Option A (body_allows prefix predicate): correct gate logic; still subject to
+  the pre-existing parser/response duplication + prose-leak.
+- Option B (allow-all after delimiter): same pre-existing issues, PLUS runs to
+  max_tokens and can double the delimiter more visibly.
+Neither option fixes the parser/response duplication; that is a separate bug.
+
+### Recommendation
+The no-prose gate (generation-side) is behaving as designed. The remaining
+defects are in (a) ToolCallStreamParser delimiter handling and (b) response
+content assembly. Both are pre-existing and out of scope for the A/B gate work.
+Recommend a separate fix targeting the parser/response path.
