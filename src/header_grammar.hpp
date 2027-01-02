@@ -48,10 +48,10 @@ public:
 private:
     // One DFA state.
     struct State {
-        enum class Kind { Literal, Free, Released } kind;
+        enum class Kind { Literal, Free, Class, Released } kind;
         // Literal: the single byte this state matches.
         unsigned char byte = 0;
-        // Free: the terminator being scanned for, how many of its bytes are matched
+        // Free/Class: the terminator being scanned for, how many of its bytes are matched
         // so far (the substate index), and where to go on a mismatch (KMP failure).
         std::string term;
         unsigned matched = 0;

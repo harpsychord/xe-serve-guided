@@ -87,10 +87,10 @@ static void test_field_values_are_free_text() {
     // Status value is not enum-checked (owner decision: case and wording do not matter).
     CHECK(accepts(g, "Status: COMPLETE; Responsible owner: H. Sanford; Author: pi; "
                      "Date: 2026-12-22; Scope: anything at all;\n"));
-    // Values may contain punctuation, including semicolons-inside-quotes style noise,
-    // as long as the field-delimiter sequence "; <Label>: " does not appear inside them.
+    // Values may contain punctuation in the first three fields (Status, Owner, Author),
+    // but the Scope field is restricted to [A-Za-z0-9 ] only.
     CHECK(accepts(g, "Status: complete (provisional); Responsible owner: O'Brien; "
-                     "Author: assistant-2; Date: 2026-12-22; Scope: a, b, and c;\n"));
+                     "Author: assistant-2; Date: 2026-12-22; Scope: abc;\n"));
 }
 
 // The scope field terminates at the first semicolon; text after it is
@@ -267,40 +267,106 @@ static void test_regression_next_day_date_without_semicolon_rejected() {
 }
 
 // Mirrors the release check in test_prefixes_are_not_accepted_as_complete.
+// The legacy header (no trailing semicolon on Scope) is now rejected by the DFA.
 static void test_regression_prefix_walk_does_not_release() {
     auto g = grammar_for("2026-12-22");
     int state = g.initial_state();
+    bool rejected = false;
     for (char c : kLegacyHeaderNoSemicolon) {
         state = g.consume(state, std::string_view(&c, 1));
-        if (state < 0) { CHECK(false && "prefix rejected"); return; }
+        if (state < 0) {
+            rejected = true;
+            break;
+        }
     }
-    CHECK(!g.is_released(state));
+    // Legacy header should be rejected (not released)
+    CHECK(rejected || !g.is_released(state));
 }
 
 // Mirrors the first release check in test_release_is_monotonic.
+// The legacy header is now rejected by the DFA.
 static void test_regression_walk_to_end_does_not_release() {
     auto g = grammar_for("2026-12-22");
     int state = g.initial_state();
+    bool rejected = false;
     for (char c : kLegacyHeaderNoSemicolon) {
         state = g.consume(state, std::string_view(&c, 1));
-        if (state < 0) { CHECK(false); return; }
+        if (state < 0) {
+            rejected = true;
+            break;
+        }
     }
-    CHECK(!g.is_released(state));
+    CHECK(rejected || !g.is_released(state));
 }
 
 // Mirrors the post-absorption release check in test_release_is_monotonic.
+// The legacy header is now rejected by the DFA.
 static void test_regression_absorbing_state_not_reached() {
     auto g = grammar_for("2026-12-22");
     int state = g.initial_state();
+    bool rejected = false;
     for (char c : kLegacyHeaderNoSemicolon) {
         state = g.consume(state, std::string_view(&c, 1));
-        if (state < 0) { CHECK(false); return; }
+        if (state < 0) {
+            rejected = true;
+            break;
+        }
+    }
+    if (rejected) {
+        CHECK(true); // Expected: legacy header is rejected
+        return;
     }
     for (const char* p = "more text"; *p; ++p) {
         state = g.consume(state, std::string_view(p, 1));
         if (state < 0) { CHECK(false); return; }
     }
     CHECK(!g.is_released(state));
+}
+
+// ---- scope field character class restriction -------------------------------------------------
+
+// The Scope field accepts only [A-Za-z0-9 ] followed by semicolon.
+// These tests verify the character class restriction.
+
+static void test_scope_accepts_alphanumeric_and_space() {
+    auto g = grammar_for("2026-12-22");
+    CHECK(accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: hello world 123;\n"));
+    CHECK(accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: ABC123xyz;\n"));
+    CHECK(accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: ;\n")); // empty scope
+}
+
+static void test_scope_rejects_punctuation() {
+    auto g = grammar_for("2026-12-22");
+    // Hyphen, underscore, dot, comma, colon all rejected
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: test-value;\n"));
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: test_value;\n"));
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: test.value;\n"));
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: test,value;\n"));
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: test:value;\n"));
+}
+
+static void test_scope_rejects_special_chars() {
+    auto g = grammar_for("2026-12-22");
+    // Parentheses, brackets, braces, quotes, etc.
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: test(x);\n"));
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: test[x];\n"));
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: test{x};\n"));
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: \"test\";\n"));
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: test's;\n"));
+}
+
+static void test_scope_rejects_non_ascii() {
+    auto g = grammar_for("2026-12-22");
+    // UTF-8 multibyte characters
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: caf\xc3\xa9;\n"));
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: \xf0\x9f\x98\x80;\n")); // emoji
+}
+
+static void test_scope_rejects_control_chars() {
+    auto g = grammar_for("2026-12-22");
+    // Tabs, newlines, carriage returns
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: test\ttest;\n"));
+    CHECK(!accepts(g, "Status: complete; Responsible owner: H; Author: a; Date: 2026-12-22; Scope: test\ntest;\n"));
 }
 
 int main() {
@@ -327,6 +393,12 @@ int main() {
     test_regression_prefix_walk_does_not_release();
     test_regression_walk_to_end_does_not_release();
     test_regression_absorbing_state_not_reached();
+
+    test_scope_accepts_alphanumeric_and_space();
+    test_scope_rejects_punctuation();
+    test_scope_rejects_special_chars();
+    test_scope_rejects_non_ascii();
+    test_scope_rejects_control_chars();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "FAILED: %d of %d checks\n", g_fail, g_fail + g_pass);

@@ -14,8 +14,8 @@ namespace {
 // The header template, in order. Literal segments match byte for byte; free segments
 // scan for their terminator. The Date field is a literal pinned per request.
 struct Seg {
-    enum Kind { Literal, Free } kind;
-    std::string text; // literal text, or the terminator for a free segment
+    enum Kind { Literal, Free, Class } kind;
+    std::string text; // literal text, or the terminator for a free/class segment
 };
 
 } // namespace
@@ -35,7 +35,7 @@ HeaderGrammar HeaderGrammar::for_date(const std::string& utc_date) {
         {Seg::Free, "; Date: "},              // author value
         {Seg::Literal, utc_date},             // date (pinned literal)
         {Seg::Literal, "; Scope: "},
-        {Seg::Free, ";"},                     // scope value, terminated by semicolon
+        {Seg::Class, ";"},                     // scope value: [A-Za-z0-9 ] only, terminated by semicolon
         {Seg::Literal, "\n"},
     };
 
@@ -60,7 +60,7 @@ HeaderGrammar HeaderGrammar::for_date(const std::string& utc_date) {
             }
             g.states_[prev].next = cur;
             cur = first;
-        } else {
+        } else if (seg.kind == Seg::Free) {
             // Free segment: a chain of substates, one per partial-match length.
             // Substate p (0 <= p <= n) means "p bytes of the terminator matched".
             // Substate n is terminal-complete and links to the successor segment;
@@ -91,6 +91,18 @@ HeaderGrammar HeaderGrammar::for_date(const std::string& utc_date) {
                 st.next = (p + 1 == n) ? cur : base + static_cast<int>(p) + 1;
             }
             cur = base;
+        } else if (seg.kind == Seg::Class) {
+            // Class segment: character-class whitelist (e.g. [A-Za-z0-9 ]) terminated by a delimiter.
+            // Each state is a single accepting state that loops on valid chars and
+            // transitions to the successor on the terminator.
+            const std::string& term = seg.text;
+            assert(term.size() == 1); // Class terminator is always a single byte
+            int s = g.add_state();
+            State& st = g.states_[s];
+            st.kind = State::Kind::Class;
+            st.term = term;
+            st.next = cur;
+            cur = s;
         }
     }
     g.initial_ = cur; // head of the first segment ("Status: ")
@@ -119,6 +131,18 @@ int HeaderGrammar::consume(int state, std::string_view bytes) const {
                 state = st.next; // advance the partial match (or complete it)
             }
             // Else: byte is field content; stay in substate p.
+            break;
+        }
+        case State::Kind::Class: {
+            // Class state: accept only [A-Za-z0-9 ] bytes; terminator (semicolon) transitions to next.
+            if (c == ';' || c == ' ' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                if (c == ';') {
+                    state = st.next; // terminator: move to next field
+                }
+                // else: stay in this state (valid class char, stay in Class state)
+            } else {
+                return -1; // invalid character
+            }
             break;
         }
         case State::Kind::Released:
